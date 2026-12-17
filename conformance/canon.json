@@ -1,0 +1,116 @@
+{
+  "contract": 1,
+  "about": "Canonical forms (SPEC section 5). Tool names are NFKC-normalised then lower-cased. When the canonical name differs from the raw name and matching it (against rules whose keys are canonicalised the same way, strictest rule winning on a key collision) gives a different rule than matching the raw name, the call is denied with reason name.noncanonical. Paths: UNC, device and NUL forms are refused with the given reason code; anything else is accepted (its canonical form depends on the machine, so it is not listed). A case with \"os\": \"windows\" is refused only on Windows, where reserved device names (CON, NUL, AUX.rs) open a device; on other systems it is accepted.",
+  "names": [
+    {
+      "raw": "files__read",
+      "canonical": "files__read"
+    },
+    {
+      "raw": "Files__READ",
+      "canonical": "files__read"
+    },
+    {
+      "raw": "ｆｉｌｅｓ__ｒｅａｄ",
+      "canonical": "files__read"
+    },
+    {
+      "raw": "files__ﬁnd",
+      "canonical": "files__find"
+    }
+  ],
+  "decide": [
+    {
+      "name": "canonical name uses the rules as written",
+      "rules": {
+        "files__*": "allow",
+        "files__delete": "deny"
+      },
+      "tool": "files__read",
+      "expect": "allow",
+      "reason": null
+    },
+    {
+      "name": "full-width spelling of a denied tool is denied",
+      "rules": {
+        "files__*": "allow",
+        "files__delete": "deny"
+      },
+      "tool": "files__ｄｅｌｅｔｅ",
+      "expect": "deny",
+      "reason": "name.noncanonical"
+    },
+    {
+      "name": "mixed case reaching the same rule keeps it",
+      "rules": {
+        "files__*": "allow"
+      },
+      "tool": "files__Read",
+      "expect": "allow",
+      "reason": null
+    },
+    {
+      "name": "mixed case that would change the rule is denied",
+      "rules": {
+        "github__getfile": "allow"
+      },
+      "tool": "github__GetFile",
+      "expect": "deny",
+      "reason": "name.noncanonical"
+    },
+    {
+      "name": "mixed case matching an exact mixed-case rule",
+      "rules": {
+        "github__GetFile": "deny"
+      },
+      "tool": "github__GetFile",
+      "expect": "deny",
+      "reason": null
+    }
+  ],
+  "paths": [
+    {
+      "input": "/home/me/notes.txt",
+      "refused": null
+    },
+    {
+      "input": "/srv/a/../b/./c.txt",
+      "refused": null
+    },
+    {
+      "input": "\\\\server\\share\\x",
+      "refused": "path.unc"
+    },
+    {
+      "input": "//server/share/x",
+      "refused": "path.unc"
+    },
+    {
+      "input": "\\\\?\\C:\\x",
+      "refused": "path.device"
+    },
+    {
+      "input": "\\\\.\\PhysicalDrive0",
+      "refused": "path.device"
+    },
+    {
+      "input": "C:\\temp\\nul.txt",
+      "refused": "path.device",
+      "os": "windows"
+    },
+    {
+      "input": "/tmp/CON",
+      "refused": "path.device",
+      "os": "windows"
+    },
+    {
+      "input": "/home/me/proj/src/aux.rs",
+      "refused": "path.device",
+      "os": "windows"
+    },
+    {
+      "input": "/a/b\u0000c",
+      "refused": "path.nul"
+    }
+  ]
+}

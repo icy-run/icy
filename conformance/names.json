@@ -1,0 +1,36 @@
+{
+  "contract": 1,
+  "about": "Tools are exposed to agents as `upstream__tool`. A name splits at the first `__`; a name without `__` routes nowhere (`expect` is null).",
+  "separator": "__",
+  "cases": [
+    {
+      "name": "files__read_file",
+      "expect": {
+        "upstream": "files",
+        "tool": "read_file"
+      }
+    },
+    {
+      "name": "github__get__file",
+      "expect": {
+        "upstream": "github",
+        "tool": "get__file"
+      }
+    },
+    {
+      "name": "my-server__x",
+      "expect": {
+        "upstream": "my-server",
+        "tool": "x"
+      }
+    },
+    {
+      "name": "noseparator",
+      "expect": null
+    },
+    {
+      "name": "single_underscore",
+      "expect": null
+    }
+  ]
+}

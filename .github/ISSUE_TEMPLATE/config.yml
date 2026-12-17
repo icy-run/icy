@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security issue
+    url: https://github.com/icy-run/icy/security/policy
+    about: Please do not report security problems in public issues. Follow the security policy instead.

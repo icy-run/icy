@@ -1,0 +1,114 @@
+{
+  "contract": 1,
+  "about": "Whether a tool counts as outbound (a credential in its arguments then asks). In order: per-tool config (tool), per-server config (server); a remote (url) server (remote: true) is outbound; on a local server a tool whose openWorldHint (annotation) is true is outbound, otherwise the owner's stored answer (answer) decides (a hint of false alone never makes a tool local: the command may wrap a remote server); otherwise outbound. null = not set.",
+  "cases": [
+    {
+      "name": "nothing known",
+      "annotation": null,
+      "answer": null,
+      "expect": true,
+      "source": "unknown"
+    },
+    {
+      "name": "owner answered local",
+      "annotation": null,
+      "answer": false,
+      "expect": false,
+      "source": "owner_answer"
+    },
+    {
+      "name": "owner answered outbound",
+      "annotation": null,
+      "answer": true,
+      "expect": true,
+      "source": "owner_answer"
+    },
+    {
+      "name": "hint local alone does not make a tool local",
+      "annotation": false,
+      "answer": null,
+      "expect": true,
+      "source": "unknown"
+    },
+    {
+      "name": "hint outbound beats answer local",
+      "annotation": true,
+      "answer": false,
+      "expect": true,
+      "source": "annotation"
+    },
+    {
+      "name": "server config beats hint",
+      "server": true,
+      "annotation": false,
+      "answer": null,
+      "expect": true,
+      "source": "server_config"
+    },
+    {
+      "name": "server config local",
+      "server": false,
+      "annotation": null,
+      "answer": true,
+      "expect": false,
+      "source": "server_config"
+    },
+    {
+      "name": "tool config beats everything",
+      "tool": false,
+      "server": true,
+      "annotation": true,
+      "answer": true,
+      "expect": false,
+      "source": "tool_config"
+    },
+    {
+      "name": "tool config outbound",
+      "tool": true,
+      "server": false,
+      "annotation": false,
+      "answer": false,
+      "expect": true,
+      "source": "tool_config"
+    },
+    {
+      "name": "answer outbound beats hint local",
+      "annotation": false,
+      "answer": true,
+      "expect": true,
+      "source": "owner_answer"
+    },
+    {
+      "name": "remote ignores a local hint",
+      "remote": true,
+      "annotation": false,
+      "answer": null,
+      "expect": true,
+      "source": "remote"
+    },
+    {
+      "name": "remote ignores a local answer",
+      "remote": true,
+      "annotation": null,
+      "answer": false,
+      "expect": true,
+      "source": "remote"
+    },
+    {
+      "name": "remote with server config local",
+      "remote": true,
+      "server": false,
+      "annotation": null,
+      "answer": null,
+      "expect": false,
+      "source": "server_config"
+    },
+    {
+      "name": "hint local with owner answer local",
+      "annotation": false,
+      "answer": false,
+      "expect": false,
+      "source": "owner_answer"
+    }
+  ]
+}

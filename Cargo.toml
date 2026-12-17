@@ -1,0 +1,48 @@
+[package]
+name = "icy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "I check, you run. A local gateway that checks every MCP tool call your always-on agents make."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/icy-run/icy"
+homepage = "https://icy.run"
+documentation = "https://icy.run/docs/"
+keywords = ["mcp", "agents", "gateway", "approval", "security"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["assets/", ".github/"]
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = "0.8"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+hmac = "0.13.0"
+process-wrap = { version = "10", features = ["tokio1"] }
+regex = "1.13.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rmcp = { version = "3.11", features = ["server", "client", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-server-session", "transport-streamable-http-client-reqwest", "reqwest"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+shlex = "2.0.1"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["limit"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+strip = true

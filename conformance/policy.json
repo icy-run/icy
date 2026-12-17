@@ -1,0 +1,131 @@
+{
+  "contract": 1,
+  "about": "Which rule applies to a tool call. Given the agent's rules (pattern -> allow|ask|deny) and a namespaced tool name, an implementation must return `expect`.",
+  "cases": [
+    {
+      "name": "unlisted tool is ask",
+      "rules": {},
+      "tool": "files__read",
+      "expect": "ask"
+    },
+    {
+      "name": "exact name beats a matching glob",
+      "rules": {
+        "files__*": "deny",
+        "files__read": "allow"
+      },
+      "tool": "files__read",
+      "expect": "allow"
+    },
+    {
+      "name": "exact name beats a longer glob",
+      "rules": {
+        "files__read": "deny",
+        "files__rea*": "allow"
+      },
+      "tool": "files__read",
+      "expect": "deny"
+    },
+    {
+      "name": "longer glob wins",
+      "rules": {
+        "github__*": "allow",
+        "github__delete_*": "deny"
+      },
+      "tool": "github__delete_repo",
+      "expect": "deny"
+    },
+    {
+      "name": "shorter glob still applies where the longer one does not match",
+      "rules": {
+        "github__*": "allow",
+        "github__delete_*": "deny"
+      },
+      "tool": "github__list_issues",
+      "expect": "allow"
+    },
+    {
+      "name": "tie on length: deny beats allow",
+      "rules": {
+        "*__delete*": "ask",
+        "github__*": "deny"
+      },
+      "tool": "github__delete_repo",
+      "expect": "deny"
+    },
+    {
+      "name": "tie on length: ask beats allow",
+      "rules": {
+        "files__*": "allow",
+        "*__write": "ask"
+      },
+      "tool": "files__write",
+      "expect": "ask"
+    },
+    {
+      "name": "star alone matches everything",
+      "rules": {
+        "*": "deny"
+      },
+      "tool": "files__read",
+      "expect": "deny"
+    },
+    {
+      "name": "any longer pattern beats star alone",
+      "rules": {
+        "*": "allow",
+        "files__delete": "deny"
+      },
+      "tool": "files__read",
+      "expect": "allow"
+    },
+    {
+      "name": "star in the middle",
+      "rules": {
+        "*__delete*": "deny"
+      },
+      "tool": "files__delete_all",
+      "expect": "deny"
+    },
+    {
+      "name": "literal parts must appear in order",
+      "rules": {
+        "*__delete*": "deny"
+      },
+      "tool": "files__undelete",
+      "expect": "ask"
+    },
+    {
+      "name": "glob is anchored at the start",
+      "rules": {
+        "files__*": "allow"
+      },
+      "tool": "myfiles__read",
+      "expect": "ask"
+    },
+    {
+      "name": "glob is anchored at the end",
+      "rules": {
+        "*__read": "allow"
+      },
+      "tool": "files__read_all",
+      "expect": "ask"
+    },
+    {
+      "name": "prefix and suffix may not overlap",
+      "rules": {
+        "ab*ba": "allow"
+      },
+      "tool": "aba",
+      "expect": "ask"
+    },
+    {
+      "name": "pattern without a star matches only that exact name",
+      "rules": {
+        "files__rea": "allow"
+      },
+      "tool": "files__read",
+      "expect": "ask"
+    }
+  ]
+}

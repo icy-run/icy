@@ -1,0 +1,82 @@
+# A complete example. Copy to ~/.icy/icy.toml and adjust.
+listen = "127.0.0.1:8737"
+
+# A local MCP server that icy starts and stops for you.
+# On Windows, npm-based servers run through cmd.
+[upstreams.files]
+command = "cmd"
+args = ["/c", "npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/Users/me/projects"]
+env_allow = []
+# Local files only: credentials in its arguments don't need approval. Without this line, a
+# local server's tools follow your answer to `icy upstream review` (a tool whose
+# openWorldHint is true stays outbound); a remote (url) server's tools are always outbound;
+# a tool nothing decides counts as outbound. Single tools can be set too: outbound_tools = { write_file = false }.
+outbound = false
+
+# A remote MCP server. The token comes from the environment, never this file.
+[upstreams.github]
+url = "https://example-mcp.invalid/mcp"
+token_env = "ICY_UPSTREAM_GITHUB_TOKEN"
+
+# Rules for the agent named claude-code (create it with `icy agent add claude-code`).
+# Most specific match wins; on a tie, deny beats ask beats allow. Unlisted = ask.
+[agents.claude-code.tools]
+"files__read_*" = "allow"
+"files__list_*" = "allow"
+"files__search_files" = "allow"
+"files__write_file" = "ask"
+"files__move_file" = "ask"
+"github__list_*" = "allow"
+"github__get_*" = "allow"
+"github__create_issue" = "ask"
+"*__delete*" = "deny"
+"*" = "ask"
+
+# Conditions on argument values. They can only tighten (rule = "ask" or "deny"); a missing or
+# unreadable argument asks. Tests: equals, glob, regex, in, not_in, domain_of, path_under.
+[[agents.claude-code.when]]
+tool = "files__write_file"
+arg = "path"
+path_under = ["/home/me/projects"]   # on Windows, e.g. "C:/Users/me/projects"
+not = true                  # writing anywhere else is denied
+rule = "deny"
+
+[approvals]
+adapters = ["discord"]
+timeout_seconds = 120
+
+# Your own bot in a private channel: nothing goes through an icy server.
+[adapters.discord]
+token_env = "ICY_DISCORD_TOKEN"
+channel_id = "000000000000000000"
+approver_ids = ["000000000000000000"]   # only these users can answer
+
+# To approve by text through your own Bird account, add "sms" to approvals.adapters and fill in:
+# [adapters.sms]
+# api_key_env = "ICY_BIRD_API_KEY"
+# from = "+15550000001"        # a number your Bird workspace owns
+# to = ["+15550000002"]        # only these numbers can answer
+
+# icy's own checks. url_guard refuses URL arguments that point at this machine, the local
+# network, cloud metadata services or icy itself: "deny" (default), "ask" or "off".
+[checks]
+url_guard = "deny"
+# Tools whose whole http/https URL argument is rewritten to the IP icy checked and resolved
+# (closes DNS rebinding for fetch-style tools; an https certificate check may then fail).
+# pin_resolved_ip = ["web__fetch"]
+# Session budgets ("off", "ask" or "deny"). Rate has no limit unless rate_per_minute is set.
+# rate_per_minute = 60
+# rate = "ask"
+loop_guard = "ask"            # same tool, identical arguments, more than loop_repeats times
+loop_repeats = 5
+loop_window_seconds = 60
+repeat_after_deny = "ask"     # after a block, same tool aimed at a different target
+repeat_after_deny_seconds = 120
+
+# Audit head anchoring: publish the chain head to somewhere the agent can't write.
+# [audit]
+# anchor = "optional"           # "off" (default), "optional" or "required" (refuse to serve if it fails)
+# anchor_file = "/path/outside/the/agents/reach/icy-anchors.txt"
+# anchor_url = "https://example.invalid/icy-anchor"   # must be https; may be signed with anchor_secret_env
+# anchor_secret_env = "ICY_ANCHOR_SECRET"
+# anchor_interval_seconds = 300

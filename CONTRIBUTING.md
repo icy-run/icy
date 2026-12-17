@@ -13,7 +13,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same checks on Linux, macOS and Windows, plus `cargo deny`. Please make sure they pass before you open a pull request.
+CI runs the same checks on Linux and Windows on every pull request, plus `cargo deny`; macOS runs them nightly (`macos.yml`). Please make sure they pass before you open a pull request.
 
 ## Making a change
 

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Verdict",
+  "description": "Security verdict ordered from least restrictive (`Allow`) to most restrictive (`Deny`).",
+  "type": "string",
+  "enum": [
+    "allow",
+    "ask",
+    "deny"
+  ]
+}

@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuditRow",
+  "description": "Append-only audit log entry persisted locally and batched to `icy-cloud`.",
+  "type": "object",
+  "properties": {
+    "call_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "agent_id": {
+      "type": "string"
+    },
+    "task_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "namespaced_tool": {
+      "type": "string"
+    },
+    "canonical_args_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "ring0_verdict": {
+      "$ref": "#/$defs/Verdict"
+    },
+    "pdp_verdict": {
+      "$ref": "#/$defs/Verdict"
+    },
+    "jev_probs": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "number",
+        "format": "double"
+      }
+    },
+    "second_judge_verdict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Verdict"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "final_verdict": {
+      "$ref": "#/$defs/Verdict"
+    },
+    "decision_status": {
+      "$ref": "#/$defs/DecisionStatus",
+      "default": "staged"
+    },
+    "taint_state": {
+      "$ref": "#/$defs/TaintState"
+    },
+    "latency_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "approved_by": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sealed_handles_count": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 0
+    },
+    "canary_tripped": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CanaryEvent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "call_id",
+    "session_id",
+    "agent_id",
+    "namespaced_tool",
+    "canonical_args_sha256",
+    "ring0_verdict",
+    "pdp_verdict",
+    "final_verdict",
+    "taint_state",
+    "latency_ms",
+    "created_at"
+  ],
+  "$defs": {
+    "Verdict": {
+      "description": "Security verdict ordered from least restrictive (`Allow`) to most restrictive (`Deny`).",
+      "type": "string",
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "DecisionStatus": {
+      "description": "Explicit evaluation outcome status distinguishing live enforcement, dry-run simulation,\nand fail-closed errors in audit logs and UI telemetry.",
+      "oneOf": [
+        {
+          "description": "Call was explicitly permitted by policy and forwarded.",
+          "type": "string",
+          "const": "allowed_policy"
+        },
+        {
+          "description": "Call was denied by Ring-0, Cedar PDP, freeze latch, canary, or human reviewer.",
+          "type": "string",
+          "const": "denied"
+        },
+        {
+          "description": "Call was staged for human approval (`Ask`) or defaulted fail-closed to staged.",
+          "type": "string",
+          "const": "staged"
+        },
+        {
+          "description": "Call was allowed by live policy, while a `dry_run = true` rule would have denied it.",
+          "type": "string",
+          "const": "dry_run_would_deny"
+        },
+        {
+          "description": "Call was allowed by live policy, while a `dry_run = true` rule would have staged (`Ask`) it.",
+          "type": "string",
+          "const": "dry_run_would_ask"
+        },
+        {
+          "description": "Evaluation encountered an internal or upstream error and failed closed.",
+          "type": "string",
+          "const": "errored_fail_closed"
+        }
+      ]
+    },
+    "TaintState": {
+      "description": "Cumulative session or artifact taint state across both lattice axes.",
+      "type": "object",
+      "properties": {
+        "trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "sens": {
+          "$ref": "#/$defs/SensitivityLevel"
+        },
+        "tainted_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "trust",
+        "sens",
+        "tainted_sources"
+      ]
+    },
+    "TrustLevel": {
+      "description": "Integrity / trust lattice ordered from most trusted (`Trusted`) to least trusted (`Untrusted`).",
+      "type": "string",
+      "enum": [
+        "trusted",
+        "sanitized",
+        "derived",
+        "untrusted"
+      ]
+    },
+    "SensitivityLevel": {
+      "description": "Confidentiality / sensitivity lattice ordered `Public < Sensitive`.",
+      "type": "string",
+      "enum": [
+        "public",
+        "sensitive"
+      ]
+    },
+    "CanaryEvent": {
+      "description": "Audit event recorded when an outbound tool call matches a planted canary token.",
+      "type": "object",
+      "properties": {
+        "canary_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "namespaced_tool": {
+          "type": "string"
+        },
+        "encoding_matched": {
+          "description": "Encoding in which the canary token matched (`\"raw\"`, `\"base64\"`, or `\"hex\"`).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "canary_id",
+        "session_id",
+        "namespaced_tool",
+        "encoding_matched"
+      ]
+    }
+  }
+}

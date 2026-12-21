@@ -1,0 +1,33 @@
+[package]
+name = "icy-intent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Trusted intent compiler for icy: TrustedPromptInput type isolation, ROPE T1/T2/T3, IntentIR compiler, SymCC containment prover"
+
+[lints]
+workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+cedar-policy-symcc.workspace = true
+chrono.workspace = true
+icy-config.workspace = true
+icy-pdp.workspace = true
+icy-types.workspace = true
+iso_currency.workspace = true
+psl.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+trybuild.workspace = true

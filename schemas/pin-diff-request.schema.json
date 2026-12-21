@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PinDiffRequest",
+  "description": "Device → Cloud request emitted when an upstream MCP server changes its pinned tool catalog.",
+  "type": "object",
+  "properties": {
+    "pin_request_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "upstream": {
+      "type": "string"
+    },
+    "added_tools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ToolSchemaDiff"
+      }
+    },
+    "removed_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "changed_schemas": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ToolSchemaDiff"
+      }
+    },
+    "new_bundle_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "pin_request_id",
+    "upstream",
+    "added_tools",
+    "removed_tools",
+    "changed_schemas",
+    "new_bundle_sha256",
+    "expires_at"
+  ],
+  "$defs": {
+    "ToolSchemaDiff": {
+      "description": "Canonical, ASPI-safe diff entry for a single MCP tool schema change.\nContains zero agent-authored prose.",
+      "type": "object",
+      "properties": {
+        "namespaced_tool": {
+          "type": "string"
+        },
+        "previous_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64,
+          "default": null
+        },
+        "new_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "canonical_schema_diff": {
+          "description": "Canonical JSON diff of `(description, inputSchema)` rendered by `icy-canon`."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "namespaced_tool",
+        "new_sha256",
+        "canonical_schema_diff"
+      ]
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PinApprovalDecision",
+  "description": "Cloud → Device signed decision authorizing or rejecting a remote MCP pin update.",
+  "type": "object",
+  "properties": {
+    "pin_request_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "upstream": {
+      "type": "string"
+    },
+    "approved": {
+      "type": "boolean"
+    },
+    "new_bundle_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "auth_strength": {
+      "$ref": "#/$defs/AuthStrength"
+    },
+    "decided_by": {
+      "type": "string"
+    },
+    "decided_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "cloud_sig": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$",
+      "minLength": 128,
+      "maxLength": 128
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "pin_request_id",
+    "upstream",
+    "approved",
+    "new_bundle_sha256",
+    "auth_strength",
+    "decided_by",
+    "decided_at",
+    "cloud_sig"
+  ],
+  "$defs": {
+    "AuthStrength": {
+      "description": "Verified authentication channel strength attached by `icy-cloud` to every\nsigned `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.\n\nDefaults fail-closed to [`AuthStrength::Sms`] (lowest assurance; cannot mint leases or approve\nremote MCP pin updates).",
+      "type": "string",
+      "enum": [
+        "sms",
+        "discord",
+        "totp",
+        "passkey"
+      ]
+    }
+  }
+}

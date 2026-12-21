@@ -1,0 +1,35 @@
+[package]
+name = "icy-pdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic Policy Decision Point for icy: Cedar v4.16.0, SQLite temporal predicates, 2-axis taint lattice, Rule-of-Two"
+
+[lints]
+workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+chrono.workspace = true
+icy-config.workspace = true
+icy-store-sqlite.workspace = true
+icy-types.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "pdp_bench"
+harness = false

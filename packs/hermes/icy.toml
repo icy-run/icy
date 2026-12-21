@@ -1,0 +1,125 @@
+# icy Starter Pack: Hermes (Autonomous Inbox & Coding Agent)
+#
+# Defaults inbox and PR workflows to non-egress draft sinks (`gmail__create_draft`,
+# `github__create_pr_draft`) for ALLOW while gating outbound sends and merges to
+# ASK / STAGE (via `rule_of_two_mode = "stage"`) and denying arbitrary shell execution.
+#
+# IMPORTANT: Replace the synthetic placeholder `token_sha256` below by running
+# `icy init` (which generates a 256-bit random bearer token and writes its lowercase
+# SHA-256 hex digest here: `printf '%s' "$ICY_AGENT_TOKEN" | sha256sum`).
+
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+rule_of_two_mode = "stage"
+on_ask_timeout = "deny"
+require_passkey_for_leases = true
+allow_totp_for_leases = false
+
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
+
+[agents.hermes]
+# Synthetic placeholder digest for `icy-placeholder-hermes-token-replace-via-icy-init`.
+# Run `icy init` to mint a real per-agent bearer token and update `token_sha256`.
+token_sha256 = "724b13697fee83d541abe2106fc736815d7c562b742fdf4b1fd6eb8ffa22fa12"
+# Fail-closed: autonomous agents must not self-rotate `X-Icy-Task` to clear taint.
+trusted_harness = false
+
+[spend_caps]
+currency = "USD"
+per_session_max = "25.00"
+per_agent_daily_max = "100.00"
+new_payee_requires_ask = true
+
+[upstreams.files]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+allowed_roots = ["/workspace"]
+mutating_tools = ["write_file", "delete_file"]
+
+[upstreams.gmail]
+transport = "http"
+url = "https://mcp-gmail.example.com/mcp"
+egress_tools = ["send"]
+mutating_tools = ["send", "create_draft"]
+
+[upstreams.github]
+transport = "http"
+url = "https://mcp-github.example.com/mcp"
+egress_tools = ["merge_pr", "push_branch", "create_comment"]
+mutating_tools = ["merge_pr", "push_branch", "create_pr_draft"]
+
+[sealed_handles]
+enabled = true
+kinds = ["api_key", "aws_key", "bearer_token", "private_key", "email", "credit_card", "ssn"]
+redact_fields = [
+  "gmail__send.body",
+  "gmail__create_draft.body",
+  "files__write.content",
+]
+
+[sealed_handles.allowed_sinks]
+"http__request" = ["$.headers.Authorization"]
+
+[canary_tokens]
+enabled = true
+auto_seed_env = true
+
+# Read-only workspace, inbox, and PR inspection plus non-egress draft sinks -> ALLOW.
+[[rules]]
+name = "hermes_read_and_draft_sinks"
+agent = "hermes"
+tools = [
+  "files__read_file",
+  "files__list_directory",
+  "gmail__list_messages",
+  "gmail__get_message",
+  "gmail__create_draft",
+  "github__list_prs",
+  "github__get_pr",
+  "github__get_diff",
+  "github__create_pr_draft",
+]
+verdict = "allow"
+
+# Real outbound egress and state-mutating actions require human ASK (or STAGE under Rule-of-Two).
+[[rules]]
+name = "hermes_gate_egress_and_merges"
+agent = "hermes"
+tools = [
+  "gmail__send",
+  "github__merge_pr",
+  "github__push_branch",
+  "github__create_comment",
+  "files__write_file",
+]
+verdict = "ask"
+
+# Hard-deny arbitrary shell execution and destructive deletes.
+[[rules]]
+name = "hermes_deny_shell_and_destructive"
+agent = "*"
+tools = [
+  "shell__exec",
+  "files__delete_file",
+  "github__delete_repo",
+]
+verdict = "deny"
+
+# Rate-limit draft/outbound bursts over a rolling 5-minute window.
+[[temporal_rules]]
+name = "hermes_outbound_burst_guard"
+agent = "hermes"
+tools = ["gmail__send", "github__merge_pr"]
+watch_tools = ["gmail__send", "gmail__create_draft", "github__merge_pr"]
+window_secs = 300
+threshold = 10
+scope = "session"
+verdict = "ask"

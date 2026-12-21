@@ -1,0 +1,28 @@
+[package]
+name = "icy-approve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "ASPI-safe approval controller for icy: canonical diff rendering, 15-min fatigue cap, timeout-to-DENY state machine, Ed25519 verification"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+ed25519-dalek.workspace = true
+icy-types.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

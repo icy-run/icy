@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AskTimeoutBehavior",
+  "description": "Action taken when a synchronous `ASK` hits `approval_timeout_secs`.",
+  "oneOf": [
+    {
+      "description": "Fail closed immediately (strict default).",
+      "type": "string",
+      "const": "deny"
+    },
+    {
+      "description": "Demote timed-out call into the Morning Outbox (`STAGE`) for non-STAGE-aware clients.",
+      "type": "string",
+      "const": "stage"
+    }
+  ]
+}

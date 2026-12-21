@@ -1,0 +1,124 @@
+# icy Starter Pack: Nod (Repository & CI/PR Automation Agent)
+#
+# Tailored for automated PR triage, code review drafting, and release-note drafting.
+# Defaults inbox and PR workflows to non-egress draft sinks (`gmail__create_draft`,
+# `github__create_pr_draft`, `github__create_review_draft`) for ALLOW while gating
+# outbound sends, branch pushes, and PR merges to ASK / STAGE.
+#
+# IMPORTANT: Replace the synthetic placeholder `token_sha256` below by running
+# `icy init` (which generates a 256-bit random bearer token and writes its lowercase
+# SHA-256 hex digest here: `printf '%s' "$ICY_AGENT_TOKEN" | sha256sum`).
+
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+rule_of_two_mode = "stage"
+on_ask_timeout = "deny"
+require_passkey_for_leases = true
+allow_totp_for_leases = false
+
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
+
+[agents.nod]
+# Synthetic placeholder digest for `icy-placeholder-nod-token-replace-via-icy-init`.
+# Run `icy init` to mint a real per-agent bearer token and update `token_sha256`.
+token_sha256 = "305fddac8d299caaff6c399076ec8aaffe2d6a00486a3be6828da7a61ba5bd53"
+# Fail-closed: untrusted automation caller cannot rotate `X-Icy-Task`.
+trusted_harness = false
+
+[spend_caps]
+currency = "USD"
+per_session_max = "20.00"
+per_agent_daily_max = "75.00"
+new_payee_requires_ask = true
+
+[upstreams.files]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+allowed_roots = ["/workspace"]
+mutating_tools = ["write_file", "delete_file"]
+
+[upstreams.github]
+transport = "http"
+url = "https://mcp-github.example.com/mcp"
+egress_tools = ["merge_pr", "push_branch", "publish_release"]
+mutating_tools = ["merge_pr", "push_branch", "create_pr_draft", "create_review_draft"]
+
+[upstreams.gmail]
+transport = "http"
+url = "https://mcp-gmail.example.com/mcp"
+egress_tools = ["send"]
+mutating_tools = ["send", "create_draft"]
+
+[sealed_handles]
+enabled = true
+kinds = ["api_key", "aws_key", "bearer_token", "private_key", "email", "credit_card", "ssn"]
+redact_fields = [
+  "gmail__send.body",
+  "files__write.content",
+  "github__publish_release.body",
+]
+
+[sealed_handles.allowed_sinks]
+"github__api" = ["$.headers.Authorization"]
+
+[canary_tokens]
+enabled = true
+auto_seed_env = true
+
+# Read-only code/PR inspection and non-egress draft sinks -> ALLOW.
+[[rules]]
+name = "nod_read_and_draft_sinks"
+agent = "nod"
+tools = [
+  "files__read_file",
+  "files__list_directory",
+  "github__list_prs",
+  "github__get_pr",
+  "github__get_diff",
+  "github__create_pr_draft",
+  "github__create_review_draft",
+  "gmail__list_messages",
+  "gmail__create_draft",
+]
+verdict = "allow"
+
+# Gate PR merges, branch pushes, release publishing, and outbound email to ASK / STAGE.
+[[rules]]
+name = "nod_gate_merges_and_egress"
+agent = "nod"
+tools = [
+  "github__merge_pr",
+  "github__push_branch",
+  "github__publish_release",
+  "gmail__send",
+  "files__write_file",
+]
+verdict = "ask"
+
+# Deny shell execution and destructive repository/file mutations.
+[[rules]]
+name = "nod_deny_shell_and_destructive"
+agent = "*"
+tools = [
+  "shell__exec",
+  "files__delete_file",
+  "github__delete_repo",
+]
+verdict = "deny"
+
+[[temporal_rules]]
+name = "nod_merge_burst_guard"
+agent = "nod"
+tools = ["github__merge_pr", "github__push_branch"]
+window_secs = 300
+threshold = 6
+scope = "session"
+verdict = "ask"

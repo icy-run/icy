@@ -1,0 +1,432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CloudToDevice",
+  "description": "Frames sent from `icy-cloud` to `icy-local`.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "auth_challenge"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "nonce": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "nonce"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "approval_decision"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "call_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict"
+            },
+            "body_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "auth_strength": {
+              "$ref": "#/$defs/AuthStrength",
+              "default": "sms"
+            },
+            "decided_by": {
+              "type": "string"
+            },
+            "decided_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "grant": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalGrant"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "cloud_sig": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{128}$",
+              "minLength": 128,
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "call_id",
+            "verdict",
+            "body_sha256",
+            "decided_by",
+            "decided_at",
+            "cloud_sig"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "freeze_command"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "$ref": "#/$defs/FreezeScope"
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "issued_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "cloud_sig": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{128}$",
+              "minLength": 128,
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "active",
+            "issued_at",
+            "cloud_sig"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "policy_sync"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "policy_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "toml_patch": {
+              "type": "string"
+            },
+            "body_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "issued_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "cloud_sig": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{128}$",
+              "minLength": 128,
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "policy_id",
+            "toml_patch",
+            "body_sha256",
+            "issued_at",
+            "cloud_sig"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "pin_approval_decision"
+        },
+        "payload": {
+          "$ref": "#/$defs/PinApprovalDecision"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "Verdict": {
+      "description": "Security verdict ordered from least restrictive (`Allow`) to most restrictive (`Deny`).",
+      "type": "string",
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "AuthStrength": {
+      "description": "Verified authentication channel strength attached by `icy-cloud` to every\nsigned `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.\n\nDefaults fail-closed to [`AuthStrength::Sms`] (lowest assurance; cannot mint leases or approve\nremote MCP pin updates).",
+      "type": "string",
+      "enum": [
+        "sms",
+        "discord",
+        "totp",
+        "passkey"
+      ]
+    },
+    "ApprovalGrant": {
+      "description": "Optional scoped approval grant cryptographically committed to by `ApprovalDecision.cloud_sig`.",
+      "type": "object",
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/GrantScope"
+        },
+        "namespaced_tool": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "target_pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "max_uses": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "auth_strength": {
+          "$ref": "#/$defs/AuthStrength",
+          "default": "sms"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "grant_id",
+        "scope",
+        "namespaced_tool",
+        "expires_at"
+      ]
+    },
+    "GrantScope": {
+      "description": "Scope governing how a reusable human-issued [`ApprovalGrant`] applies to subsequent calls.",
+      "oneOf": [
+        {
+          "description": "Applies to invocations of `namespaced_tool`.",
+          "type": "string",
+          "const": "tool"
+        },
+        {
+          "description": "Applies to invocations of `namespaced_tool` matching `target_pattern`.",
+          "type": "string",
+          "const": "tool_and_target"
+        },
+        {
+          "description": "Applies to invocations bound to a specific `task_id`.",
+          "type": "string",
+          "const": "task"
+        },
+        {
+          "description": "Applies across the current session.",
+          "type": "string",
+          "const": "session"
+        }
+      ]
+    },
+    "FreezeScope": {
+      "description": "Target scope of a signed freeze/thaw command pushed from `icy-cloud`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "global"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "device"
+            },
+            "device_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "device_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            },
+            "agent_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "agent_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "session_id"
+          ]
+        }
+      ]
+    },
+    "PinApprovalDecision": {
+      "description": "Cloud → Device signed decision authorizing or rejecting a remote MCP pin update.",
+      "type": "object",
+      "properties": {
+        "pin_request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "upstream": {
+          "type": "string"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "new_bundle_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "auth_strength": {
+          "$ref": "#/$defs/AuthStrength"
+        },
+        "decided_by": {
+          "type": "string"
+        },
+        "decided_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "cloud_sig": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$",
+          "minLength": 128,
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pin_request_id",
+        "upstream",
+        "approved",
+        "new_bundle_sha256",
+        "auth_strength",
+        "decided_by",
+        "decided_at",
+        "cloud_sig"
+      ]
+    }
+  }
+}

@@ -1,48 +1,148 @@
-[package]
-name = "icy"
+[workspace]
+resolver = "2"
+members = [
+    "crates/icy-types",
+    "crates/icy-canon",
+    "crates/icy-store-sqlite",
+    "crates/icy-config",
+    "crates/icy-pdp",
+    "crates/icy-approve",
+    "bins/icy-local",
+    "crates/icy-decider",
+    "crates/icy-intent",
+    "crates/icy-vault",
+    "crates/icy-ml-types",
+    "crates/icy-ml-fixtures",
+    "crates/icy-mdl",
+    "crates/icy-governor",
+    "crates/icy-vsa",
+    "crates/icy-esn",
+    "crates/icy-vega",
+    "crates/icy-dream",
+    "crates/icy-auditd",
+    "crates/icy-ml-bench",
+    "crates/icy-local-stack",
+    "crates/icy-sandbox",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
-description = "I check, you run. A local gateway that checks every MCP tool call your always-on agents make."
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-readme = "README.md"
-repository = "https://github.com/icy-run/icy"
+repository = "https://github.com/icy-run/icy-monorepo"
 homepage = "https://icy.run"
-documentation = "https://icy.run/docs/"
-keywords = ["mcp", "agents", "gateway", "approval", "security"]
-categories = ["command-line-utilities", "development-tools"]
-exclude = ["assets/", ".github/"]
 
-[dependencies]
-anyhow = "1.0.105"
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates (Phase 0A–4)
+icy-approve = { version = "0.1.0", path = "crates/icy-approve" }
+icy-canon = { version = "0.1.0", path = "crates/icy-canon" }
+icy-config = { version = "0.1.0", path = "crates/icy-config" }
+icy-decider = { version = "0.1.0", path = "crates/icy-decider" }
+icy-intent = { version = "0.1.0", path = "crates/icy-intent" }
+icy-pdp = { version = "0.1.0", path = "crates/icy-pdp" }
+icy-sandbox = { version = "0.1.0", path = "crates/icy-sandbox" }
+icy-store-sqlite = { version = "0.1.0", path = "crates/icy-store-sqlite" }
+icy-types = { version = "0.1.0", path = "crates/icy-types" }
+icy-vault = { version = "0.1.0", path = "crates/icy-vault" }
+
+# Internal workspace ML crates (icy-local prototype Wave 0-2)
+icy-auditd = { path = "crates/icy-auditd" }
+icy-dream = { path = "crates/icy-dream" }
+icy-esn = { path = "crates/icy-esn" }
+icy-governor = { path = "crates/icy-governor" }
+icy-local-stack = { path = "crates/icy-local-stack" }
+icy-mdl = { path = "crates/icy-mdl" }
+icy-ml-fixtures = { path = "crates/icy-ml-fixtures" }
+icy-ml-types = { path = "crates/icy-ml-types" }
+icy-vega = { path = "crates/icy-vega" }
+icy-vsa = { path = "crates/icy-vsa" }
+
+# External crates (Phase 0A–4 + icy-local ML & Spec 2)
+aho-corasick = "1.1.5"
 async-trait = "0.1.92"
-axum = "0.8"
-clap = { version = "4.6.10", features = ["derive"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-getrandom = "0.4.3"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+brush-parser = "0.5.0"
+cedar-policy = "=4.16.0"
+cedar-policy-symcc = "=0.10.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+criterion = { version = "0.8.2", features = ["async_tokio"] }
+dashmap = "6"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem", "zeroize"] }
+futures-util = { version = "0.3.34", features = ["sink"] }
+half = { version = "2.7.1", features = ["serde"] }
+hex = "0.4"
 hmac = "0.13.0"
-process-wrap = { version = "10", features = ["tokio1"] }
+http = "1.6.0"
+idna = "1.1.0"
+iso_currency = { version = "0.7.1", features = ["with-serde", "with-schemars"] }
+model2vec-rs = { version = "=0.6.1", default-features = false, features = ["fancy-regex", "local-only"] }
+landlock = "0.4.8"
+libc = "0.2.191"
+proptest = "1.12.0"
+psl = "2.1.281"
+rand = "0.10.5"
 regex = "1.13.2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-rmcp = { version = "3.11", features = ["server", "client", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-server-session", "transport-streamable-http-client-reqwest", "reqwest"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
-shlex = "2.0.1"
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
-tokio-util = "0.7.20"
-toml = "1.2.3"
-tower-http = { version = "0.7.1", features = ["limit"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-unicode-normalization = "0.1.26"
-url = "2.5.9"
-
-[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json"] }
+rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+schemars = { version = "1.2.3", features = ["derive", "chrono04", "rust_decimal1", "uuid1", "url2", "preserve_order"] }
+seccompiler = "0.5.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-aws-lc-rs", "migrate", "macros", "json", "chrono", "uuid"] }
+subtle = "2.6.1"
 tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "process", "fs", "signal"] }
+tokio-tungstenite = { version = "0.30.0", features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+toml = "1.2.3"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["limit", "trace", "timeout", "set-header", "sensitive-headers", "csrf"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+trybuild = "1.0.128"
+url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
+zstd = "0.14.5"
 
-[profile.release]
+# The profile that 'cargo-dist' / 'dist' builds distributable release binaries with.
+[profile.dist]
+inherits = "release"
 lto = "thin"
-strip = true
+
+# Configuration for 'cargo-dist' / 'dist' (Phase 5 Packaging & Release).
+[workspace.metadata.dist]
+# Preferred cargo-dist version for CI release builds.
+cargo-dist-version = "0.34.0"
+packages = ["icy-local"]
+# GitHub Actions release workflow backend.
+ci = ["github"]
+# Standalone shell installer (verifying SHA-256) and Homebrew tap formula.
+installers = ["shell", "homebrew"]
+# Homebrew tap repository (`brew install icy-run/tap/icy`); uncomment publish-jobs once
+# `icy-run/homebrew-tap` exists and `HOMEBREW_TAP_TOKEN` is added to repo secrets.
+tap = "icy-run/homebrew-tap"
+# publish-jobs = ["homebrew"]
+# Emit SLSA Build Level 2 GitHub Artifact Attestations (`actions/attest-build-provenance`).
+github-attestations = true
+# Static Linux musl and macOS target triples.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+# Archive format and checksums for Unix release tarballs.
+unix-archive = ".tar.xz"
+checksum = "sha256"
+# Plan-only on PRs.
+pr-run-mode = "plan"
+

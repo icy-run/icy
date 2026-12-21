@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AskMode",
+  "description": "Delivery mode for `Verdict::Ask` escalations.",
+  "oneOf": [
+    {
+      "description": "Hold synchronously waiting for live human approval (`ASK`).",
+      "type": "string",
+      "const": "live"
+    },
+    {
+      "description": "Queue asynchronously into the Morning Outbox (`STAGE`) without incrementing live fatigue.",
+      "type": "string",
+      "const": "stage"
+    }
+  ]
+}

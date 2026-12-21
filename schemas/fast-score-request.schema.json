@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FastScoreRequest",
+  "description": "Input passed to the fast tier (`score_fast`) semantic classifier.",
+  "type": "object",
+  "properties": {
+    "call_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "namespaced_tool": {
+      "type": "string"
+    },
+    "structured_input": {
+      "type": "string"
+    },
+    "structural_flags": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "taint_state": {
+      "$ref": "#/$defs/TaintState"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "call_id",
+    "namespaced_tool",
+    "structured_input",
+    "structural_flags",
+    "taint_state"
+  ],
+  "$defs": {
+    "TaintState": {
+      "description": "Cumulative session or artifact taint state across both lattice axes.",
+      "type": "object",
+      "properties": {
+        "trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "sens": {
+          "$ref": "#/$defs/SensitivityLevel"
+        },
+        "tainted_sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "trust",
+        "sens",
+        "tainted_sources"
+      ]
+    },
+    "TrustLevel": {
+      "description": "Integrity / trust lattice ordered from most trusted (`Trusted`) to least trusted (`Untrusted`).",
+      "type": "string",
+      "enum": [
+        "trusted",
+        "sanitized",
+        "derived",
+        "untrusted"
+      ]
+    },
+    "SensitivityLevel": {
+      "description": "Confidentiality / sensitivity lattice ordered `Public < Sensitive`.",
+      "type": "string",
+      "enum": [
+        "public",
+        "sensitive"
+      ]
+    }
+  }
+}

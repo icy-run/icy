@@ -1,0 +1,33 @@
+[package]
+name = "icy-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "OS-level child process confinement (Linux Landlock + seccomp-bpf + mount-ns fallback, macOS Seatbelt)"
+
+# Note: intentionally does NOT inherit workspace `unsafe_code = "deny"` because OS
+# pre_exec confinement requires narrowly scoped `unsafe` around `CommandExt::pre_exec`,
+# `prctl`, `unshare`/`mount`/`pivot_root`, and `landlock_restrict_self`. The crate root
+# still enforces `#![deny(unsafe_code)]` with per-function `#[allow(unsafe_code)]` and
+# mandatory `// SAFETY:` invariants.
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Intentionally empty: crate root enforces `#![deny(unsafe_code)]` with narrowly scoped
+# `#[allow(unsafe_code)]` around OS pre_exec / prctl / namespace / Landlock syscalls.
+[lints]
+

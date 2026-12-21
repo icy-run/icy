@@ -1,0 +1,33 @@
+[package]
+name = "icy-dream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Method 1: Dream-Cycle CN2/RIPPER rule inducer, Cedar v4.16.0 compiler, and SymCC v0.10.0 containment verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+cedar-policy-symcc.workspace = true
+chrono.workspace = true
+hex.workspace = true
+icy-ml-types.workspace = true
+icy-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+icy-ml-fixtures.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

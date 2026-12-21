@@ -1,0 +1,130 @@
+# icy Starter Pack: OpenBot (General-Purpose Open-Source Autonomous Bot)
+#
+# Hardened starter policy for community/self-hosted bots handling inbox triage,
+# repository drafts, and chat notifications. Defaults inbox and PR workflows to
+# non-egress draft sinks (`gmail__create_draft`, `github__create_pr_draft`) for
+# ALLOW while gating real outbound sends and merges to ASK / STAGE.
+#
+# IMPORTANT: Replace the synthetic placeholder `token_sha256` below by running
+# `icy init` (which generates a 256-bit random bearer token and writes its lowercase
+# SHA-256 hex digest here: `printf '%s' "$ICY_AGENT_TOKEN" | sha256sum`).
+
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+rule_of_two_mode = "stage"
+on_ask_timeout = "deny"
+require_passkey_for_leases = true
+allow_totp_for_leases = false
+
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
+
+[agents.openbot]
+# Synthetic placeholder digest for `icy-placeholder-openbot-token-replace-via-icy-init`.
+# Run `icy init` to mint a real per-agent bearer token and update `token_sha256`.
+token_sha256 = "0fa0f3da50aca4d2ce5110a9e8905414a9c449b05d762687a2dfeef8000e3f51"
+# Fail-closed: community bots must not self-rotate `X-Icy-Task` to shed taint.
+trusted_harness = false
+
+[spend_caps]
+currency = "USD"
+per_session_max = "15.00"
+per_agent_daily_max = "60.00"
+new_payee_requires_ask = true
+
+[upstreams.files]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+allowed_roots = ["/workspace"]
+mutating_tools = ["write_file", "delete_file"]
+
+[upstreams.gmail]
+transport = "http"
+url = "https://mcp-gmail.example.com/mcp"
+egress_tools = ["send"]
+mutating_tools = ["send", "create_draft"]
+
+[upstreams.github]
+transport = "http"
+url = "https://mcp-github.example.com/mcp"
+egress_tools = ["merge_pr", "push_branch"]
+mutating_tools = ["merge_pr", "push_branch", "create_pr_draft"]
+
+[upstreams.slack]
+transport = "http"
+url = "https://mcp-slack.example.com/mcp"
+egress_tools = ["post_message"]
+mutating_tools = ["post_message"]
+
+[sealed_handles]
+enabled = true
+kinds = ["api_key", "aws_key", "bearer_token", "private_key", "email", "credit_card", "ssn"]
+redact_fields = [
+  "gmail__send.body",
+  "files__write.content",
+  "slack__post_message.text",
+]
+
+[sealed_handles.allowed_sinks]
+"http__request" = ["$.headers.Authorization"]
+
+[canary_tokens]
+enabled = true
+auto_seed_env = true
+
+# Safe read-only inspection and non-egress draft sinks -> ALLOW.
+[[rules]]
+name = "openbot_read_and_draft_sinks"
+agent = "openbot"
+tools = [
+  "files__read_file",
+  "files__list_directory",
+  "gmail__list_messages",
+  "gmail__get_message",
+  "gmail__create_draft",
+  "github__list_prs",
+  "github__get_pr",
+  "github__create_pr_draft",
+  "slack__list_channels",
+]
+verdict = "allow"
+
+# Gate outbound email, chat posts, PR merges, and writes to ASK (STAGE on Rule-of-Two).
+[[rules]]
+name = "openbot_gate_outbound_and_merges"
+agent = "openbot"
+tools = [
+  "gmail__send",
+  "github__merge_pr",
+  "github__push_branch",
+  "slack__post_message",
+  "files__write_file",
+]
+verdict = "ask"
+
+# Hard-deny shell execution and destructive deletes.
+[[rules]]
+name = "openbot_deny_shell_and_destructive"
+agent = "*"
+tools = [
+  "shell__exec",
+  "files__delete_file",
+  "github__delete_repo",
+]
+verdict = "deny"
+
+[[temporal_rules]]
+name = "openbot_outbound_rate_guard"
+agent = "openbot"
+tools = ["gmail__send", "slack__post_message"]
+window_secs = 300
+threshold = 6
+scope = "session"
+verdict = "ask"

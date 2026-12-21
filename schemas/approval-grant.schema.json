@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalGrant",
+  "description": "Optional scoped approval grant cryptographically committed to by `ApprovalDecision.cloud_sig`.",
+  "type": "object",
+  "properties": {
+    "grant_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "scope": {
+      "$ref": "#/$defs/GrantScope"
+    },
+    "namespaced_tool": {
+      "type": "string"
+    },
+    "task_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "target_pattern": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "max_uses": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "default": null
+    },
+    "auth_strength": {
+      "$ref": "#/$defs/AuthStrength",
+      "default": "sms"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "grant_id",
+    "scope",
+    "namespaced_tool",
+    "expires_at"
+  ],
+  "$defs": {
+    "GrantScope": {
+      "description": "Scope governing how a reusable human-issued [`ApprovalGrant`] applies to subsequent calls.",
+      "oneOf": [
+        {
+          "description": "Applies to invocations of `namespaced_tool`.",
+          "type": "string",
+          "const": "tool"
+        },
+        {
+          "description": "Applies to invocations of `namespaced_tool` matching `target_pattern`.",
+          "type": "string",
+          "const": "tool_and_target"
+        },
+        {
+          "description": "Applies to invocations bound to a specific `task_id`.",
+          "type": "string",
+          "const": "task"
+        },
+        {
+          "description": "Applies across the current session.",
+          "type": "string",
+          "const": "session"
+        }
+      ]
+    },
+    "AuthStrength": {
+      "description": "Verified authentication channel strength attached by `icy-cloud` to every\nsigned `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.\n\nDefaults fail-closed to [`AuthStrength::Sms`] (lowest assurance; cannot mint leases or approve\nremote MCP pin updates).",
+      "type": "string",
+      "enum": [
+        "sms",
+        "discord",
+        "totp",
+        "passkey"
+      ]
+    }
+  }
+}

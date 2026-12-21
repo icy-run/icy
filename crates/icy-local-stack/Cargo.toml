@@ -1,0 +1,41 @@
+[package]
+name = "icy-local-stack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Wave 2 fused Tier-0.5 local decision engine wiring icy-canon, icy-vsa, icy-mdl, icy-esn, icy-vega, icy-governor, icy-dream, icy-auditd, and icy-decider"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+icy-auditd.workspace = true
+icy-canon.workspace = true
+icy-decider.workspace = true
+icy-dream.workspace = true
+icy-esn.workspace = true
+icy-governor.workspace = true
+icy-mdl.workspace = true
+icy-ml-types.workspace = true
+icy-types.workspace = true
+icy-vega.workspace = true
+icy-vsa.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+icy-ml-fixtures.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

@@ -1,0 +1,17 @@
+error[E0277]: the trait bound `TrustedPromptInput: TryFrom<UntrustedObservation>` is not satisfied
+ --> tests/compile_fail/trusted_from_untrusted_try_from.rs:8:20
+  |
+8 |     let _trusted = TrustedPromptInput::try_from(obs);
+  |                    ^^^^^^^^^^^^^^^^^^ the trait `From<UntrustedObservation>` is not implemented for `TrustedPromptInput`
+  |
+  = note: required for `UntrustedObservation` to implement `Into<TrustedPromptInput>`
+  = note: required for `TrustedPromptInput` to implement `TryFrom<UntrustedObservation>`
+
+error[E0277]: the trait bound `TrustedPromptInput: From<UntrustedObservation>` is not satisfied
+ --> tests/compile_fail/trusted_from_untrusted_try_from.rs:8:20
+  |
+8 |     let _trusted = TrustedPromptInput::try_from(obs);
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `From<UntrustedObservation>` is not implemented for `TrustedPromptInput`
+  |
+  = note: required for `UntrustedObservation` to implement `Into<TrustedPromptInput>`
+  = note: required for `TrustedPromptInput` to implement `TryFrom<UntrustedObservation>`

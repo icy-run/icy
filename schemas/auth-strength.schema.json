@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuthStrength",
+  "description": "Verified authentication channel strength attached by `icy-cloud` to every\nsigned `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.\n\nDefaults fail-closed to [`AuthStrength::Sms`] (lowest assurance; cannot mint leases or approve\nremote MCP pin updates).",
+  "type": "string",
+  "enum": [
+    "sms",
+    "discord",
+    "totp",
+    "passkey"
+  ]
+}

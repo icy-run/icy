@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `TrustedPromptInput: From<UntrustedObservation>` is not satisfied
+ --> tests/compile_fail/trusted_from_untrusted_into.rs:8:44
+  |
+8 |     let _trusted: TrustedPromptInput = obs.into();
+  |                                            ^^^^ the trait `From<UntrustedObservation>` is not implemented for `TrustedPromptInput`
+  |
+  = note: required for `UntrustedObservation` to implement `Into<TrustedPromptInput>`

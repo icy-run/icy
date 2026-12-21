@@ -1,0 +1,249 @@
+//! Wave H1 Worker 1 adversarial tests for canonical diff redaction (`crates/icy-vault/src/redact.rs`).
+//!
+//! Asserts zero plaintext leakage in serialized `CanonicalDiff` JSON across:
+//! - Exact tool.field rules (`gmail__send.body`, `files__write.content`)
+//! - Wildcard tool rules (`*.password`, `*__send.body`)
+//! - Nested objects, arrays (`items[].secret`), and bare field rules
+//! - Case-variation and dotted-key smuggling bypass attempts
+//! - Deterministic `{{ICY_REF:redacted:<sha256_prefix>}}` tokens + `byte_len` & `sha256` previews
+//! - Composition with `SealedVault` and fail-closed invalid rule rejection.
+
+use icy_types::CanonicalDiff;
+use icy_vault::{
+    DiffRedactor, REDACTED_TOKEN_PREFIX, RedactionMode, SealedVault, VaultError,
+    redact_canonical_diff, redact_canonical_diff_with_vault,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn sample_diff(upstream: &str, tool: &str, canonical_args: serde_json::Value) -> CanonicalDiff {
+    CanonicalDiff {
+        namespaced_tool: format!("{upstream}__{tool}"),
+        upstream: upstream.to_owned(),
+        tool: tool.to_owned(),
+        canonical_args,
+        resolved_paths: Vec::new(),
+        resolved_urls: Vec::new(),
+        money: None,
+    }
+}
+
+#[test]
+fn redact_exact_tool_fields_zero_plaintext_leak_with_metadata() {
+    let secret_body = "Confidential board merger memo: wire $0 synthetic payload to example.com";
+    let diff = sample_diff(
+        "gmail",
+        "send",
+        json!({
+            "to": "alice@example.com",
+            "subject": "Quarterly update",
+            "body": secret_body
+        }),
+    );
+
+    let rules = vec![
+        "gmail__send.body".to_owned(),
+        "files__write.content".to_owned(),
+    ];
+    let redacted = redact_canonical_diff(&diff, &rules).expect("redact diff");
+
+    assert!(redacted.is_redacted());
+    assert_eq!(redacted.redacted_count(), 1);
+
+    let expected_sha = hex::encode(Sha256::digest(secret_body.as_bytes()));
+    let expected_token = format!("{REDACTED_TOKEN_PREFIX}{}}}}}", &expected_sha[..16]);
+
+    assert_eq!(redacted.redactions[0].json_path, "$.body");
+    assert_eq!(redacted.redactions[0].matched_rule, "gmail__send.body");
+    assert_eq!(redacted.redactions[0].byte_len, secret_body.len());
+    assert_eq!(redacted.redactions[0].sha256, expected_sha);
+    assert_eq!(redacted.redactions[0].token, expected_token);
+
+    // Non-redacted fields remain intact.
+    assert_eq!(redacted.diff.canonical_args["to"], "alice@example.com");
+    assert_eq!(redacted.diff.canonical_args["subject"], "Quarterly update");
+
+    // Structured preview metadata is embedded in canonical_args.
+    let body_preview = &redacted.diff.canonical_args["body"];
+    assert_eq!(body_preview["redacted"], true);
+    assert_eq!(body_preview["token"], expected_token);
+    assert_eq!(body_preview["byte_len"], secret_body.len() as u64);
+    assert_eq!(body_preview["sha256"], expected_sha);
+
+    // Zero-leak assertion across the entire serialized CanonicalDiff JSON!
+    let serialized = serde_json::to_string(&redacted.diff).expect("serialize diff");
+    assert!(
+        !serialized.contains(secret_body),
+        "plaintext body must NEVER appear in serialized CanonicalDiff"
+    );
+    assert!(!serialized.contains("board merger memo"));
+    assert!(serialized.contains(&expected_token));
+}
+
+#[test]
+fn redact_wildcard_nested_objects_arrays_and_bare_fields() {
+    let pw1 = "Hunter2SyntheticPasswordOne!";
+    let pw2 = "Hunter2SyntheticPasswordTwo!";
+    let auth_hdr = "Bearer synthetic-header-token-99887766";
+    let nested_content = "PRIVATE_FILE_SOURCE_BYTES_XYZ";
+
+    let diff = sample_diff(
+        "api",
+        "batch_call",
+        json!({
+            "endpoint": "https://api.example.com/v1/sync",
+            "headers": {
+                "Authorization": auth_hdr,
+                "Accept": "application/json"
+            },
+            "accounts": [
+                { "user": "u1", "credentials": { "password": pw1 } },
+                { "user": "u2", "credentials": { "password": pw2 } }
+            ],
+            "payload": {
+                "content": nested_content
+            }
+        }),
+    );
+
+    let rules = vec![
+        "*.password".to_owned(),
+        "api__batch_call.headers.authorization".to_owned(),
+        "content".to_owned(),
+    ];
+    let redacted = redact_canonical_diff(&diff, &rules).expect("redact nested");
+    assert_eq!(redacted.redacted_count(), 4);
+
+    let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
+    for forbidden in [pw1, pw2, auth_hdr, nested_content] {
+        assert!(
+            !serialized.contains(forbidden),
+            "plaintext '{forbidden}' leaked into serialized CanonicalDiff: {serialized}"
+        );
+    }
+
+    // Non-sensitive fields preserved
+    assert_eq!(
+        redacted.diff.canonical_args["endpoint"],
+        "https://api.example.com/v1/sync"
+    );
+    assert_eq!(
+        redacted.diff.canonical_args["headers"]["Accept"],
+        "application/json"
+    );
+    assert_eq!(redacted.diff.canonical_args["accounts"][0]["user"], "u1");
+}
+
+#[test]
+fn redact_defeats_dotted_key_smuggling_and_case_bypass_and_structured_values() {
+    let smuggled = "SMUGGLED_SECRET_VALUE_9911";
+    let structured_secret = "NESTED_ARRAY_SECRET_BLOB";
+
+    let diff = sample_diff(
+        "files",
+        "write",
+        json!({
+            "path": "/workspace/app.txt",
+            "CONTENT": {
+                "chunks": [structured_secret, "MORE_PRIVATE_BYTES"],
+                "encoding": "utf-8"
+            },
+            "meta.password": smuggled
+        }),
+    );
+
+    let rules = vec![
+        "files__write.content".to_owned(),
+        "*.meta.password".to_owned(),
+    ];
+    let redacted = redact_canonical_diff(&diff, &rules).expect("redact bypass attempts");
+    assert_eq!(redacted.redacted_count(), 2);
+
+    let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
+    assert!(!serialized.contains(smuggled));
+    assert!(!serialized.contains(structured_secret));
+    assert!(!serialized.contains("MORE_PRIVATE_BYTES"));
+    assert_eq!(redacted.diff.canonical_args["path"], "/workspace/app.txt");
+}
+
+#[test]
+fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
+    let secret = "DeterministicPayload12345";
+    let diff = sample_diff(
+        "files",
+        "write",
+        json!({ "path": "a.txt", "content": secret }),
+    );
+
+    let redactor = DiffRedactor::new(["files__write.content"]).expect("redactor");
+    let first = redactor.redact_diff(&diff);
+    let second = redactor.redact_diff(&diff);
+    assert_eq!(first, second, "redaction tokens must be deterministic");
+
+    // Idempotency: redacting an already-redacted diff leaves it unchanged.
+    let re_redacted = redactor.redact_diff(&first.diff);
+    assert_eq!(re_redacted.diff, first.diff);
+    assert_eq!(re_redacted.redacted_count(), 0);
+
+    // TokenOnly mode replaces matched value directly with {{ICY_REF:redacted:...}} string.
+    let token_only = DiffRedactor::new(["files__write.content"])
+        .expect("redactor")
+        .with_mode(RedactionMode::TokenOnly)
+        .redact_diff(&diff);
+    let val_str = token_only.diff.canonical_args["content"]
+        .as_str()
+        .expect("token string");
+    assert!(val_str.starts_with(REDACTED_TOKEN_PREFIX));
+    assert!(val_str.ends_with("}}"));
+    assert_eq!(token_only.redactions[0].byte_len, secret.len());
+
+    let serialized = serde_json::to_string(&token_only.diff).expect("serialize");
+    assert!(!serialized.contains(secret));
+}
+
+#[test]
+fn redact_composes_with_sealed_vault_for_unconfigured_secrets() {
+    let vault = SealedVault::new();
+    let body_text = "Confidential email body for example.com";
+    let synthetic_api_key = "sk-synthetic1234567890abcdef";
+
+    let diff = sample_diff(
+        "gmail",
+        "send",
+        json!({
+            "to": "ops@example.com",
+            "subject": format!("Using key {synthetic_api_key}"),
+            "body": body_text
+        }),
+    );
+
+    let rules = vec!["gmail__send.body".to_owned()];
+    let redacted = redact_canonical_diff_with_vault(&diff, &rules, &vault, "sess-redact-1")
+        .expect("redact with vault");
+
+    let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
+    assert!(!serialized.contains(body_text));
+    assert!(!serialized.contains(synthetic_api_key));
+    assert!(serialized.contains("{{ICY_REF:redacted:"));
+    assert!(serialized.contains("{{ICY_REF:api_key_01}}"));
+}
+
+#[test]
+fn redact_fails_closed_on_malformed_patterns() {
+    for bad in [
+        "",
+        "   ",
+        ".body",
+        "gmail__send.",
+        "gmail__send..body",
+        "*",
+        "gmail__send.body extra",
+        "gmail__send.\nbody",
+    ] {
+        let err = DiffRedactor::new([bad]);
+        assert!(
+            matches!(err, Err(VaultError::InvalidRedactionPattern { .. })),
+            "expected malformed pattern '{bad:?}' to fail closed, got {err:?}"
+        );
+    }
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolSchemaDiff",
+  "description": "Canonical, ASPI-safe diff entry for a single MCP tool schema change.\nContains zero agent-authored prose.",
+  "type": "object",
+  "properties": {
+    "namespaced_tool": {
+      "type": "string"
+    },
+    "previous_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64,
+      "default": null
+    },
+    "new_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "canonical_schema_diff": {
+      "description": "Canonical JSON diff of `(description, inputSchema)` rendered by `icy-canon`."
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "namespaced_tool",
+    "new_sha256",
+    "canonical_schema_diff"
+  ]
+}

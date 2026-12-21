@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StatePrecondition",
+  "description": "Precondition snapshot captured when an action is `STAGE`d and re-verified\nimmediately before `ReleaseStaged` (\"Ship\" / \"Ship All\") executes.",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/StatePreconditionKind"
+    },
+    "target": {
+      "description": "Repo path, canonical file path, or thread/object identifier.",
+      "type": "string"
+    },
+    "expected_hash": {
+      "description": "Hex-encoded SHA-256, git commit OID, or canonical count digest.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "target",
+    "expected_hash"
+  ],
+  "$defs": {
+    "StatePreconditionKind": {
+      "description": "Kind of state precondition captured when an action is `STAGE`d.",
+      "type": "string",
+      "enum": [
+        "git_head",
+        "file_sha256",
+        "thread_count"
+      ]
+    }
+  }
+}

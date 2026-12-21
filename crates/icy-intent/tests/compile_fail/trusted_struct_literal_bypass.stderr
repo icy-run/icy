@@ -1,0 +1,17 @@
+error: cannot construct `TrustedPromptInput` with struct literal syntax due to private fields
+  --> tests/compile_fail/trusted_struct_literal_bypass.rs:30:19
+   |
+30 |     let _forged = TrustedPromptInput {
+   |                   ^^^^^^^^^^^^^^^^^^
+31 |         owner,
+   |         ----- private field
+32 |         request: req,
+   |         ------------ private field
+33 |         tool_schemas: vec![schema],
+   |         -------------------------- private field
+34 |         named_sources: vec![],
+   |         --------------------- private field
+35 |         input_sha256: [0u8; 32],
+   |         ----------------------- private field
+   |
+   = note: ...and other private field `_seal` that was not provided

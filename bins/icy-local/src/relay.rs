@@ -1,0 +1,746 @@
+//! Outbound persistent WebSocket (`wss://` / loopback `ws://`) relay client to `icy-cloud`.
+//!
+//! Security invariants:
+//! - Only connects to `wss://` endpoints (or explicit loopback `ws://127.0.0.1:` / `ws://[::1]:`
+//!   for local/e2e testing).
+//! - Authenticates every connection via Ed25519 challenge-response (`CloudToDevice::AuthChallenge`
+//!   → `DeviceToCloud::AuthChallengeResponse`) before sending any approvals or audit batches.
+//! - Delegates incoming `ApprovalDecision` and `FreezeCommand` frames to [`RelayHandler`], which
+//!   MUST verify `cloud_sig` (and `body_sha256` for approvals) with the configured cloud
+//!   `VerifyingKey` before applying.
+//! - Fails closed on disconnect: invokes [`RelayHandler::on_disconnected`] so all active pending
+//!   approvals immediately fail closed to `Verdict::Deny` (never `Allow`), and reconnects using
+//!   bounded exponential backoff with jitter (`rand::RngExt::random_range`).
+
+use std::collections::VecDeque;
+use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use icy_types::{
+    ApprovalEvent, AuditRow, CloudToDevice, DeviceToCloud, PinDiffRequest, RelayFrame,
+};
+use rand::RngExt;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::error::{LocalError, LocalResult};
+
+/// Default interval between outbound `DeviceToCloud::Heartbeat` frames.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default maximum reconnect backoff in milliseconds (30 seconds).
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Default maximum number of audit rows batched per `DeviceToCloud::AuditBatch` frame.
+pub const DEFAULT_AUDIT_BATCH_SIZE: usize = 16;
+
+/// Default periodic audit batch flush interval.
+pub const DEFAULT_AUDIT_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Default handshake timeout waiting for `CloudToDevice::AuthChallenge`.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MAX_BUFFERED_AUDIT_ROWS: usize = 512;
+const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+
+/// Computes bounded exponential backoff with jitter in milliseconds.
+#[must_use]
+pub fn reconnect_backoff_ms(attempt: u32, max_ms: u64) -> u64 {
+    let cap = max_ms.max(1);
+    let exp = 250u64.saturating_mul(1u64.checked_shl(attempt.min(16)).unwrap_or(u64::MAX));
+    let capped = exp.min(cap);
+    let jitter = rand::rng().random_range(0..=capped / 4);
+    capped.saturating_add(jitter).min(cap)
+}
+
+/// Validates that `relay_url` uses `wss://` with a non-empty host (no userinfo or backslashes)
+/// or an explicit literal loopback `ws://127.0.0.1[:port]` / `ws://[::1][:port]` endpoint for
+/// local testing.
+pub fn validate_relay_url(relay_url: &str) -> LocalResult<()> {
+    if relay_url.is_empty()
+        || relay_url.contains('\\')
+        || relay_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(LocalError::Relay(
+            "relay_url must be non-empty without whitespace, control chars, or backslashes"
+                .to_owned(),
+        ));
+    }
+
+    let Some((raw_scheme, rest)) = relay_url.split_once("://") else {
+        return Err(LocalError::Relay(format!(
+            "relay_url '{relay_url}' must include a wss:// or loopback ws:// scheme"
+        )));
+    };
+    let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if raw_authority.is_empty() || raw_authority.contains('@') {
+        return Err(LocalError::Relay(format!(
+            "relay_url '{relay_url}' has an empty authority or forbidden userinfo"
+        )));
+    }
+
+    let parsed = url::Url::parse(relay_url)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LocalError::Relay(
+            "relay_url must not contain userinfo".to_owned(),
+        ));
+    }
+
+    match parsed.scheme() {
+        "wss" => {
+            if !raw_scheme.eq_ignore_ascii_case("wss") || parsed.host().is_none() {
+                return Err(LocalError::Relay(format!(
+                    "wss relay_url '{relay_url}' must specify a non-empty host"
+                )));
+            }
+            Ok(())
+        }
+        "ws" => {
+            let is_literal_loopback = is_raw_literal_loopback_authority(raw_authority)
+                && matches!(
+                    parsed.host(),
+                    Some(url::Host::Ipv4(v4)) if v4 == std::net::Ipv4Addr::LOCALHOST
+                )
+                || (is_raw_literal_loopback_v6_authority(raw_authority)
+                    && matches!(
+                        parsed.host(),
+                        Some(url::Host::Ipv6(v6)) if v6 == std::net::Ipv6Addr::LOCALHOST
+                    ));
+            if !raw_scheme.eq_ignore_ascii_case("ws") || !is_literal_loopback {
+                return Err(LocalError::Relay(format!(
+                    "plaintext ws:// relay_url '{relay_url}' is only permitted for literal loopback 127.0.0.1 or [::1]"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(LocalError::Relay(format!(
+            "relay_url '{relay_url}' must use wss:// (or literal loopback ws://127.0.0.1 / ws://[::1])"
+        ))),
+    }
+}
+
+fn is_raw_literal_loopback_authority(raw_authority: &str) -> bool {
+    if raw_authority == "127.0.0.1" {
+        return true;
+    }
+    if let Some(port) = raw_authority.strip_prefix("127.0.0.1:") {
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_raw_literal_loopback_v6_authority(raw_authority: &str) -> bool {
+    if raw_authority == "[::1]" {
+        return true;
+    }
+    if let Some(port) = raw_authority.strip_prefix("[::1]:") {
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Configuration for the outbound persistent WSS relay client.
+#[derive(Clone, Debug)]
+pub struct RelayClientConfig {
+    /// Cloud relay URL (`wss://...` in prod or `ws://127.0.0.1:...` in tests).
+    pub relay_url: String,
+    /// Stable local device identifier.
+    pub device_id: String,
+    /// Interval between `Heartbeat` frames.
+    pub heartbeat_interval: Duration,
+    /// Maximum reconnect backoff duration in milliseconds.
+    pub max_backoff_ms: u64,
+    /// Timeout waiting for `AuthChallenge` after TCP/WS connect.
+    pub handshake_timeout: Duration,
+    /// Audit batch flush threshold.
+    pub audit_batch_size: usize,
+    /// Periodic audit batch flush interval.
+    pub audit_flush_interval: Duration,
+}
+
+impl RelayClientConfig {
+    /// Creates a [`RelayClientConfig`] with production-safe defaults.
+    #[must_use]
+    pub fn new(relay_url: impl Into<String>, device_id: impl Into<String>) -> Self {
+        Self {
+            relay_url: relay_url.into(),
+            device_id: device_id.into(),
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            audit_batch_size: DEFAULT_AUDIT_BATCH_SIZE,
+            audit_flush_interval: DEFAULT_AUDIT_FLUSH_INTERVAL,
+        }
+    }
+}
+
+/// Callback boundary implemented by the gateway to perform Ed25519 signing/verification and
+/// fail-closed handling of cloud frames and disconnects.
+pub trait RelayHandler: Send + Sync + Debug {
+    /// Signs an `AuthChallenge` `(device_id, nonce)` using the device's Ed25519 private key.
+    fn sign_auth_challenge(&self, device_id: &str, nonce: &[u8; 32]) -> [u8; 64];
+
+    /// Handles an incoming `CloudToDevice::ApprovalDecision` (MUST verify `cloud_sig` +
+    /// `body_sha256` before accepting).
+    fn on_approval_decision(&self, frame: CloudToDevice);
+
+    /// Handles an incoming `CloudToDevice::FreezeCommand` (MUST verify `cloud_sig` before
+    /// updating [`crate::freeze::FreezeLatch`] and cancelling pending approvals).
+    fn on_freeze_command(&self, frame: CloudToDevice);
+
+    /// Handles an incoming `CloudToDevice::PolicySync` (MUST verify `cloud_sig`, `body_sha256`,
+    /// and SymCC floor containment before atomically swapping live policies).
+    fn on_policy_sync(&self, _frame: CloudToDevice) {}
+
+    /// Handles an incoming `CloudToDevice::PinApprovalDecision` (MUST verify `cloud_sig`,
+    /// `new_bundle_sha256`, `auth_strength`, and `expires_at` before updating `tool_schema_pins`).
+    fn on_pin_approval_decision(&self, _frame: CloudToDevice) {}
+
+    /// Invoked whenever the active WSS connection drops so pending approvals fail closed to `Deny`.
+    fn on_disconnected(&self);
+}
+
+#[derive(Debug)]
+enum OutboundCommand {
+    ApprovalRequest(Box<ApprovalEvent>),
+    AuditRow(Box<AuditRow>),
+    SessionPaused { session_id: String, reason: String },
+    PinDiffRequest(Box<PinDiffRequest>),
+}
+
+/// Cloneable handle for submitting frames to the outbound WSS relay client.
+#[derive(Clone, Debug)]
+pub struct RelayHandle {
+    connected: Arc<AtomicBool>,
+    connected_rx: watch::Receiver<bool>,
+    outbound_tx: Option<mpsc::Sender<OutboundCommand>>,
+}
+
+impl RelayHandle {
+    /// Returns a disabled/offline [`RelayHandle`] for local-only mode (`cloud.enabled = false`).
+    ///
+    /// Approval dispatches fail closed immediately because no cloud relay is connected.
+    #[must_use]
+    pub fn disabled() -> Self {
+        let (_tx, rx) = watch::channel(false);
+        Self {
+            connected: Arc::new(AtomicBool::new(false)),
+            connected_rx: rx,
+            outbound_tx: None,
+        }
+    }
+
+    /// Spawns the background outbound WSS relay task with reconnect backoff and returns
+    /// `(RelayHandle, RelayTaskHandle)`.
+    pub fn spawn(
+        config: RelayClientConfig,
+        handler: Arc<dyn RelayHandler>,
+    ) -> LocalResult<(Self, RelayTaskHandle)> {
+        validate_relay_url(&config.relay_url)?;
+
+        let connected = Arc::new(AtomicBool::new(false));
+        let (connected_tx, connected_rx) = watch::channel(false);
+        let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_connected = Arc::clone(&connected);
+        let task = tokio::spawn(async move {
+            run_relay_loop(
+                config,
+                handler,
+                loop_connected,
+                connected_tx,
+                outbound_rx,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let handle = Self {
+            connected,
+            connected_rx,
+            outbound_tx: Some(outbound_tx),
+        };
+        let task_handle = RelayTaskHandle {
+            shutdown_tx,
+            task: Some(task),
+        };
+        Ok((handle, task_handle))
+    }
+
+    /// Returns `true` when the outbound WSS relay is authenticated and connected.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for the relay to reach the authenticated connected state.
+    pub async fn wait_connected(&self, timeout: Duration) -> bool {
+        if self.is_connected() {
+            return true;
+        }
+        let mut rx = self.connected_rx.clone();
+        let fut = async move {
+            loop {
+                if *rx.borrow_and_update() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.unwrap_or(false)
+    }
+
+    /// Dispatches an `ApprovalRequest(ApprovalEvent)` over the active WSS relay.
+    ///
+    /// Fails closed with [`LocalError::Relay`] if the relay is disabled or disconnected.
+    pub async fn send_approval_request(&self, event: ApprovalEvent) -> LocalResult<()> {
+        if !self.is_connected() {
+            return Err(LocalError::Relay(
+                "cloud relay disconnected; failing closed on approval request".to_owned(),
+            ));
+        }
+        let Some(tx) = &self.outbound_tx else {
+            return Err(LocalError::Relay(
+                "cloud relay disabled; failing closed on approval request".to_owned(),
+            ));
+        };
+        tx.send(OutboundCommand::ApprovalRequest(Box::new(event)))
+            .await
+            .map_err(|_| {
+                LocalError::Relay("outbound relay channel closed; failing closed".to_owned())
+            })
+    }
+
+    /// Enqueues an [`AuditRow`] for async `DeviceToCloud::AuditBatch` upload (best-effort; row is
+    /// already durably persisted in local SQLite).
+    pub fn enqueue_audit(&self, row: AuditRow) {
+        if let Some(tx) = &self.outbound_tx
+            && let Err(err) = tx.try_send(OutboundCommand::AuditRow(Box::new(row)))
+        {
+            tracing::warn!(error = %err, "dropping async cloud audit batch enqueue (channel full/closed)");
+        }
+    }
+
+    /// Sends a `DeviceToCloud::SessionPaused` notification (e.g. fatigue cap exceeded or decider storm).
+    pub fn send_session_paused(&self, session_id: String, reason: String) {
+        if let Some(tx) = &self.outbound_tx
+            && let Err(err) = tx.try_send(OutboundCommand::SessionPaused { session_id, reason })
+        {
+            tracing::warn!(error = %err, "failed to enqueue SessionPaused frame");
+        }
+    }
+
+    /// Sends a `DeviceToCloud::PinDiffRequest` notification when upstream MCP tool schema drift
+    /// or rug-pull is detected so the owner can review and approve remotely via Passkey/TOTP.
+    pub fn send_pin_diff_request(&self, req: PinDiffRequest) {
+        if let Some(tx) = &self.outbound_tx
+            && let Err(err) = tx.try_send(OutboundCommand::PinDiffRequest(Box::new(req)))
+        {
+            tracing::warn!(error = %err, "failed to enqueue PinDiffRequest frame");
+        }
+    }
+}
+
+/// Lifecycle handle for cleanly shutting down the background WSS relay task.
+#[derive(Debug)]
+pub struct RelayTaskHandle {
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl RelayTaskHandle {
+    /// Signals graceful shutdown and awaits termination of the background relay task.
+    pub async fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RelayTaskHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+async fn run_relay_loop(
+    config: RelayClientConfig,
+    handler: Arc<dyn RelayHandler>,
+    connected: Arc<AtomicBool>,
+    connected_tx: watch::Sender<bool>,
+    mut outbound_rx: mpsc::Receiver<OutboundCommand>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut attempt: u32 = 0;
+    let mut pending_audits: VecDeque<AuditRow> = VecDeque::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        match connect_and_run_session(
+            &config,
+            &handler,
+            &connected,
+            &connected_tx,
+            &mut outbound_rx,
+            &mut shutdown_rx,
+            &mut pending_audits,
+        )
+        .await
+        {
+            Ok(SessionExit::Shutdown) => break,
+            Ok(SessionExit::Disconnected { was_authenticated }) => {
+                set_connected(&connected, &connected_tx, false);
+                if was_authenticated {
+                    attempt = 0;
+                    handler.on_disconnected();
+                }
+            }
+            Err(err) => {
+                let was_connected = connected.swap(false, Ordering::AcqRel);
+                let _ = connected_tx.send(false);
+                if was_connected {
+                    handler.on_disconnected();
+                }
+                tracing::warn!(
+                    relay_url = %config.relay_url,
+                    attempt,
+                    error = %err,
+                    "WSS relay connection failed; scheduling reconnect with backoff"
+                );
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let delay_ms = reconnect_backoff_ms(attempt, config.max_backoff_ms);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    set_connected(&connected, &connected_tx, false);
+}
+
+enum SessionExit {
+    Shutdown,
+    Disconnected { was_authenticated: bool },
+}
+
+async fn connect_and_run_session(
+    config: &RelayClientConfig,
+    handler: &Arc<dyn RelayHandler>,
+    connected: &Arc<AtomicBool>,
+    connected_tx: &watch::Sender<bool>,
+    outbound_rx: &mut mpsc::Receiver<OutboundCommand>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    pending_audits: &mut VecDeque<AuditRow>,
+) -> LocalResult<SessionExit> {
+    let (ws_stream, _resp) = tokio::select! {
+        res = connect_async(&config.relay_url) => res?,
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() {
+                return Ok(SessionExit::Shutdown);
+            }
+            return Ok(SessionExit::Disconnected { was_authenticated: false });
+        }
+    };
+
+    let (mut sink, mut stream) = ws_stream.split();
+
+    // 1. Wait for CloudToDevice::AuthChallenge and reply with signed AuthChallengeResponse.
+    let challenge_nonce = tokio::time::timeout(config.handshake_timeout, async {
+        while let Some(msg_res) = stream.next().await {
+            let msg = msg_res?;
+            match msg {
+                Message::Text(text) => {
+                    let frame = decode_cloud_frame(text.as_str())?;
+                    if let CloudToDevice::AuthChallenge { nonce } = frame {
+                        return Ok(nonce);
+                    }
+                    return Err(LocalError::Relay(
+                        "expected AuthChallenge as first cloud frame".to_owned(),
+                    ));
+                }
+                Message::Binary(bin) => {
+                    let text = std::str::from_utf8(&bin).map_err(|e| {
+                        LocalError::Relay(format!("non-UTF8 binary auth challenge: {e}"))
+                    })?;
+                    let frame = decode_cloud_frame(text)?;
+                    if let CloudToDevice::AuthChallenge { nonce } = frame {
+                        return Ok(nonce);
+                    }
+                    return Err(LocalError::Relay(
+                        "expected AuthChallenge as first cloud frame".to_owned(),
+                    ));
+                }
+                Message::Ping(payload) => {
+                    sink.send(Message::Pong(payload)).await?;
+                }
+                Message::Pong(_) => {}
+                Message::Close(_) => {
+                    return Err(LocalError::Relay(
+                        "relay closed connection before AuthChallenge".to_owned(),
+                    ));
+                }
+                Message::Frame(_) => {}
+            }
+        }
+        Err(LocalError::Relay(
+            "relay stream ended before AuthChallenge".to_owned(),
+        ))
+    })
+    .await
+    .map_err(|_| LocalError::Timeout("timed out waiting for cloud AuthChallenge".to_owned()))??;
+
+    let device_sig = handler.sign_auth_challenge(&config.device_id, &challenge_nonce);
+    let auth_resp = DeviceToCloud::AuthChallengeResponse {
+        device_id: config.device_id.clone(),
+        nonce: challenge_nonce,
+        device_sig,
+    };
+    send_device_frame(&mut sink, auth_resp).await?;
+
+    set_connected(connected, connected_tx, true);
+    tracing::info!(
+        relay_url = %config.relay_url,
+        device_id = %config.device_id,
+        "authenticated to icy-cloud WSS relay"
+    );
+
+    // Flush any audit rows buffered while disconnected.
+    flush_audit_batch(&mut sink, pending_audits, config.audit_batch_size).await?;
+
+    let mut heartbeat = tokio::time::interval(config.heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip immediate initial tick.
+    heartbeat.tick().await;
+
+    let mut audit_flush = tokio::time::interval(config.audit_flush_interval);
+    audit_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    audit_flush.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = flush_audit_batch(&mut sink, pending_audits, usize::MAX).await;
+                    let _ = sink.send(Message::Close(None)).await;
+                    return Ok(SessionExit::Shutdown);
+                }
+            }
+            _ = heartbeat.tick() => {
+                send_device_frame(
+                    &mut sink,
+                    DeviceToCloud::Heartbeat {
+                        device_id: config.device_id.clone(),
+                        sent_at: Utc::now(),
+                    },
+                ).await?;
+            }
+            _ = audit_flush.tick() => {
+                if !pending_audits.is_empty() {
+                    flush_audit_batch(&mut sink, pending_audits, config.audit_batch_size).await?;
+                }
+            }
+            maybe_cmd = outbound_rx.recv() => {
+                match maybe_cmd {
+                    Some(OutboundCommand::ApprovalRequest(event)) => {
+                        send_device_frame(&mut sink, DeviceToCloud::ApprovalRequest(*event)).await?;
+                    }
+                    Some(OutboundCommand::AuditRow(row)) => {
+                        if pending_audits.len() >= MAX_BUFFERED_AUDIT_ROWS {
+                            pending_audits.pop_front();
+                        }
+                        pending_audits.push_back(*row);
+                        if pending_audits.len() >= config.audit_batch_size {
+                            flush_audit_batch(&mut sink, pending_audits, config.audit_batch_size).await?;
+                        }
+                    }
+                    Some(OutboundCommand::SessionPaused { session_id, reason }) => {
+                        send_device_frame(
+                            &mut sink,
+                            DeviceToCloud::SessionPaused { session_id, reason },
+                        ).await?;
+                    }
+                    Some(OutboundCommand::PinDiffRequest(req)) => {
+                        send_device_frame(
+                            &mut sink,
+                            DeviceToCloud::PinDiffRequest(*req),
+                        ).await?;
+                    }
+                    None => {
+                        let _ = flush_audit_batch(&mut sink, pending_audits, usize::MAX).await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        return Ok(SessionExit::Shutdown);
+                    }
+                }
+            }
+            maybe_msg = stream.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        handle_cloud_text(text.as_str(), handler);
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        match std::str::from_utf8(&bin) {
+                            Ok(text) => handle_cloud_text(text, handler),
+                            Err(err) => tracing::warn!(error = %err, "ignoring non-UTF8 relay binary frame"),
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        sink.send(Message::Pong(payload)).await?;
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Ok(SessionExit::Disconnected { was_authenticated: true });
+                    }
+                    Some(Err(err)) => {
+                        return Err(LocalError::from(err));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_cloud_text(text: &str, handler: &Arc<dyn RelayHandler>) {
+    match decode_cloud_frame(text) {
+        Ok(frame @ CloudToDevice::ApprovalDecision { .. }) => {
+            handler.on_approval_decision(frame);
+        }
+        Ok(frame @ CloudToDevice::FreezeCommand { .. }) => {
+            handler.on_freeze_command(frame);
+        }
+        Ok(frame @ CloudToDevice::PolicySync { .. }) => {
+            handler.on_policy_sync(frame);
+        }
+        Ok(frame @ CloudToDevice::PinApprovalDecision(_)) => {
+            handler.on_pin_approval_decision(frame);
+        }
+        Ok(CloudToDevice::AuthChallenge { .. }) => {
+            tracing::warn!("ignoring unexpected mid-session AuthChallenge frame");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "rejecting malformed cloud relay frame (fail-closed)");
+        }
+    }
+}
+
+/// Decodes an incoming JSON relay text payload strictly into [`CloudToDevice`].
+///
+/// Accepts the canonical [`RelayFrame::CloudToDevice`] envelope (and rejects `DeviceToCloud`,
+/// unknown fields, or malformed JSON fail-closed).
+pub fn decode_cloud_frame(text: &str) -> LocalResult<CloudToDevice> {
+    let frame: RelayFrame = serde_json::from_str(text)?;
+    match frame {
+        RelayFrame::CloudToDevice(inner) => Ok(inner),
+        RelayFrame::DeviceToCloud(_) => Err(LocalError::Relay(
+            "unexpected device_to_cloud frame received from cloud relay".to_owned(),
+        )),
+    }
+}
+
+/// Encodes a [`DeviceToCloud`] frame inside the canonical [`RelayFrame`] wire envelope.
+pub fn encode_device_frame(frame: DeviceToCloud) -> LocalResult<String> {
+    Ok(serde_json::to_string(&RelayFrame::DeviceToCloud(frame))?)
+}
+
+async fn send_device_frame<S>(sink: &mut S, frame: DeviceToCloud) -> LocalResult<()>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let text = encode_device_frame(frame)?;
+    sink.send(Message::text(text)).await?;
+    Ok(())
+}
+
+async fn flush_audit_batch<S>(
+    sink: &mut S,
+    pending: &mut VecDeque<AuditRow>,
+    max_batch: usize,
+) -> LocalResult<()>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let take_n = pending.len().min(max_batch.max(1));
+    let mut batch = Vec::with_capacity(take_n);
+    for _ in 0..take_n {
+        if let Some(row) = pending.pop_front() {
+            batch.push(row);
+        }
+    }
+    if let Err(err) = send_device_frame(sink, DeviceToCloud::AuditBatch(batch.clone())).await {
+        // Requeue at front so rows are not lost on transient socket drop.
+        for row in batch.into_iter().rev() {
+            if pending.len() < MAX_BUFFERED_AUDIT_ROWS {
+                pending.push_front(row);
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn set_connected(flag: &AtomicBool, tx: &watch::Sender<bool>, val: bool) {
+    flag.store(val, Ordering::Release);
+    let _ = tx.send(val);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_relay_url_schemes_fail_closed() {
+        assert!(validate_relay_url("wss://app.icy.run/v1/relay").is_ok());
+        assert!(validate_relay_url("ws://127.0.0.1:9999/v1/relay").is_ok());
+        assert!(validate_relay_url("ws://[::1]:9999/v1/relay").is_ok());
+        assert!(validate_relay_url("ws://app.icy.run/v1/relay").is_err());
+        assert!(validate_relay_url("http://127.0.0.1:9999/v1/relay").is_err());
+        assert!(validate_relay_url("").is_err());
+
+        // Adversarial authority-spoofing, obfuscated loopback, and empty-host rejections.
+        assert!(validate_relay_url("ws://127.0.0.1:@evil.example/v1/relay").is_err());
+        assert!(validate_relay_url("ws://127.0.0.1:80@evil.example/v1/relay").is_err());
+        assert!(validate_relay_url(r"ws://127.0.0.1:80\@evil.example/v1/relay").is_err());
+        assert!(validate_relay_url("ws://127.1:9999/v1/relay").is_err());
+        assert!(validate_relay_url("ws://2130706433:9999/v1/relay").is_err());
+        assert!(validate_relay_url("ws://0x7f000001:9999/v1/relay").is_err());
+        assert!(validate_relay_url("wss://").is_err());
+        assert!(validate_relay_url("wss:///v1/relay").is_err());
+        assert!(validate_relay_url("wss://user:pass@app.icy.run/v1/relay").is_err());
+    }
+
+    #[test]
+    fn backoff_is_bounded_and_nonzero() {
+        for attempt in 0..20 {
+            let ms = reconnect_backoff_ms(attempt, 5_000);
+            assert!((250..=5_000).contains(&ms), "attempt={attempt} ms={ms}");
+        }
+    }
+}

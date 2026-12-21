@@ -1,0 +1,37 @@
+[package]
+name = "icy-auditd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Ephemeral idle-burst witness daemon (AC/RAM/idle guards + optional feature-gated burst-julia auditor)"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional heavy burst witness auditor (SupersonicLabs/Julia-1 via ONNX Runtime).
+# Kept default-OFF and trait-gated to avoid pre-release `ort-sys` native binary downloads during offline `--locked` builds.
+burst-julia = []
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+icy-ml-types.workspace = true
+icy-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+icy-ml-fixtures.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

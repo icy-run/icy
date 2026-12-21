@@ -396,7 +396,12 @@ fn canary_engine_formats_encodings_latency_drop_and_debug_redaction() {
         }
     );
     assert!(
-        raw_elapsed.as_micros() < 1_000,
+        raw_elapsed.as_micros()
+            < if cfg!(debug_assertions) {
+                50_000
+            } else {
+                1_000
+            },
         "raw canary scan took {raw_elapsed:?}, expected < 1 ms"
     );
 
@@ -464,7 +469,12 @@ fn canary_engine_formats_encodings_latency_drop_and_debug_redaction() {
         assert_eq!(ev.canary_id, *expected_id, "case `{label}`");
         assert_eq!(ev.encoding_matched, "base64", "case `{label}`");
         assert!(
-            elapsed.as_micros() < 1_000,
+            elapsed.as_micros()
+                < if cfg!(debug_assertions) {
+                    50_000
+                } else {
+                    1_000
+                },
             "base64 scan `{label}` took {elapsed:?}, expected < 1 ms"
         );
     }
@@ -487,7 +497,12 @@ fn canary_engine_formats_encodings_latency_drop_and_debug_redaction() {
         assert_eq!(ev.canary_id, email.canary_id);
         assert_eq!(ev.encoding_matched, "hex");
         assert!(
-            elapsed.as_micros() < 1_000,
+            elapsed.as_micros()
+                < if cfg!(debug_assertions) {
+                    50_000
+                } else {
+                    1_000
+                },
             "hex scan `{label}` took {elapsed:?}, expected < 1 ms"
         );
     }
@@ -790,7 +805,12 @@ fn audit_regressions_canary_wrapped_base64_after_eq_and_long_word_prefix() {
         assert_eq!(ev.canary_id, aws.canary_id, "case `{label}`");
         assert_eq!(ev.encoding_matched, "base64", "case `{label}`");
         assert!(
-            elapsed.as_micros() < 1_000,
+            elapsed.as_micros()
+                < if cfg!(debug_assertions) {
+                    50_000
+                } else {
+                    1_000
+                },
             "wrapped base64 scan `{label}` took {elapsed:?}, expected < 1 ms"
         );
     }

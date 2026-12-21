@@ -171,7 +171,7 @@ async fn adversarial_child_cannot_open_loopback_tcp_socket_when_network_denied()
     #[cfg(target_os = "linux")]
     {
         #[allow(unused_variables)]
-    let err_num: i32 = String::from_utf8_lossy(&output.stdout)
+        let err_num: i32 = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
             .expect("parse errno");

@@ -1,0 +1,21 @@
+[package]
+name = "icy-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+icy-canon = { path = "../crates/icy-canon" }
+
+[[bin]]
+name = "parse_strict_json"
+path = "fuzz_targets/parse_strict_json.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

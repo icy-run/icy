@@ -293,7 +293,10 @@ impl SqliteStore {
             return Err(err);
         }
 
-        let mut query = sqlx::query_scalar::<_, i64>(sql);
+        // `validate_readonly_temporal_sql` above fail-closes on non-SELECT statements,
+        // semicolons, SQL comments, and write/DDL/admin keywords, so the validated string
+        // is safe to pass through sqlx's dynamic-SQL boundary.
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.to_owned()));
         for bind in binds {
             query = match bind {
                 TemporalBind::Text(s) => query.bind(s),

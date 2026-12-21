@@ -16,8 +16,8 @@
 #   - Optional runtime env: `ICY_CLOUD_PUBKEY_HEX`, `ICY_ADMIN_TOKEN`, `RUST_LOG`
 #   - Inbound MCP endpoint: `POST/GET /mcp` and health check `GET /healthz` on port 8737
 
-ARG RUST_IMAGE=rust:1-bookworm
-ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian12:nonroot
+ARG RUST_IMAGE=rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build static musl `icy` binary (`x86_64-unknown-linux-musl`)

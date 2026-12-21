@@ -17,8 +17,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "workspace"
 ignore = [
-    { id = "RUSTSEC-2026-0459", reason = "Transitive libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6 (CVE-2026-119375 requires opening an attacker-crafted DB + mismatched -wal file; icy-local only opens its own owner-local icy.db). Tracked for sqlx 0.9 upgrade prior to GATE-A." },
-    { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained notice on chrono 0.4.x (required by sqlx 0.8 and schemars 1.2; no security vulnerability)." },
+    { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained notice on chrono 0.4.x (used directly across the workspace and required by sqlx 0.9 and schemars 1.2; no security vulnerability and no drop-in replacement yet)." },
 ]
 
 [licenses]

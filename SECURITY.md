@@ -81,6 +81,12 @@ Every commit and pull request on `main` is gated by strict automated checks unde
 
 ---
 
+## Acknowledgments
+
+We thank **Rein** for responsibly reporting the special-use IPv4/IPv6 URL guard classification gaps (CWE-918) and providing the reproducible probe addresses that hardened the SSRF classifier.
+
+---
+
 ## Out of Scope
 
 * Attacks requiring existing root or administrator compromise of the host OS running `icy-local`.

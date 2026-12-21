@@ -14,3 +14,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Security
 - Enforced fail-closed defaults, strict unknown-field rejection, kernel-backed path confinement, URL/SSRF validation, and RAM-only secret vaulting.
 - Documented private vulnerability reporting and response SLAs in `SECURITY.md`.
+- Hardened IPv4/IPv6 special-use URL guard classification against CWE-918 SSRF bypasses (RFC 6890 ranges, IPv4-mapped and IPv4-translated SIIT, NAT64, 6to4, Teredo, site-local, SRv6, documentation `3fff::/20`, and other non-global IPv6 blocks) in `crates/icy-canon` and the legacy `src/target.rs` guard. Credit: **Rein**.

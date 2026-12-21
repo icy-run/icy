@@ -623,4 +623,83 @@ mod tests {
         assert!(pin_requested(&["web__*".to_string()], "web__fetch"));
         assert!(!pin_requested(&["web__fetch".to_string()], "files__read"));
     }
+
+    #[tokio::test]
+    async fn special_use_rein_probes_are_refused_via_dns_and_redirects() {
+        let denied = [
+            "fec0::1",
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "2001::7f00:1",
+            "5f00::1",
+            "192.0.0.192",
+            "198.18.0.1",
+            "192.88.99.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+        ];
+        for (i, probe) in denied.iter().enumerate() {
+            let host = format!("rein-dns-{i}.example");
+            let n = net(&[(host.as_str(), &[probe])], &[]);
+            let a = args(json!({"url": format!("https://{host}/")}));
+            let v = check(Some(&a), listen(), Rule::Deny, &n).await.verdicts;
+            assert!(
+                v.iter().any(|(rule, _)| *rule == Rule::Deny),
+                "DNS answer {probe} must be denied, got {v:?}"
+            );
+        }
+
+        for (host, control) in [
+            ("rein-ok-v4.example", "8.8.8.8"),
+            ("rein-ok-v6.example", "2606:4700:4700::1111"),
+        ] {
+            let n = net(&[(host, &[control])], &[]);
+            let a = args(json!({"url": format!("https://{host}/")}));
+            let v = check(Some(&a), listen(), Rule::Deny, &n).await.verdicts;
+            assert!(
+                v.is_empty(),
+                "public DNS control {control} must pass, got {v:?}"
+            );
+        }
+
+        let n = net(
+            &[("ok.example", &["93.184.216.34"])],
+            &[
+                ("https://ok.example/to-fec0", "https://[fec0::1]/"),
+                (
+                    "https://ok.example/to-siit",
+                    "https://[::ffff:0:a9fe:a9fe]/",
+                ),
+                ("https://ok.example/to-teredo", "https://[2001::7f00:1]/"),
+                ("https://ok.example/to-srv6", "https://[5f00::1]/"),
+                ("https://ok.example/to-doc", "https://[3fff::1]/"),
+                (
+                    "https://ok.example/to-public",
+                    "https://[2606:4700:4700::1111]/",
+                ),
+            ],
+        );
+        for (start, want_denied) in [
+            ("https://ok.example/to-fec0", true),
+            ("https://ok.example/to-siit", true),
+            ("https://ok.example/to-teredo", true),
+            ("https://ok.example/to-srv6", true),
+            ("https://ok.example/to-doc", true),
+            ("https://ok.example/to-public", false),
+        ] {
+            let a = args(json!({"url": start}));
+            let v = check(Some(&a), listen(), Rule::Deny, &n).await.verdicts;
+            if want_denied {
+                assert!(
+                    v.iter().any(|(rule, _)| *rule == Rule::Deny),
+                    "redirect {start} must be denied, got {v:?}"
+                );
+            } else {
+                assert!(v.is_empty(), "public redirect {start} must pass, got {v:?}");
+            }
+        }
+    }
 }

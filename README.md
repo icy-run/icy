@@ -9,6 +9,11 @@
 
 <h1 align="center">icy</h1>
 
+[![CI](https://github.com/icydotrun/icy/actions/workflows/ci.yml/badge.svg)](https://github.com/icydotrun/icy/actions/workflows/ci.yml)
+[![cargo-deny](https://github.com/icydotrun/icy/actions/workflows/deny.yml/badge.svg)](https://github.com/icydotrun/icy/actions/workflows/deny.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/icydotrun/icy/badge)](https://scorecard.dev/viewer/?uri=github.com/icydotrun/icy)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18487/badge)](https://www.bestpractices.dev/projects/18487)
+
 <p align="center"><strong>Trust but verify your agentic workflows.</strong><br>Define, build, and own the notification layer.</p>
 
 <p align="center">
@@ -20,7 +25,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/icy-run/icy/actions/workflows/ci.yml"><img src="https://github.com/icy-run/icy/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
   <a href="./Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Minimum Rust version 1.88"></a>
 </p>

@@ -16,6 +16,8 @@ name: 'Scorecard supply-chain security'
     - cron: '15 14 * * 0'
   push:
     branches: ['main']
+  # Allow manual re-scans from the Actions tab or `gh workflow run scorecard.yml`.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

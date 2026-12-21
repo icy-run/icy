@@ -1,123 +1,85 @@
 # Security Policy
 
-## Architecture & Trust Boundaries
-
-`icy` is split into two binaries with strict cryptographic and network boundaries:
-
-1. **`icy-local` (Open Source — runs on your laptop or VPS):**
-   - Binds strictly to `127.0.0.1:8737` (loopback only; refuses `0.0.0.0` unless explicitly overridden).
-   - Holds all local filesystem access, MCP upstream credentials, `icy-vault` ephemeral secrets, and the local SQLite WAL audit database.
-   - Opens an **outbound-only** TLS WebSocket tunnel (`wss://app.icy.run/v1/relay`) authenticated via local Ed25519 device keys (`0600` permissions). Zero inbound firewall ports are required.
-2. **`icy-cloud` (`app.icy.run` — Managed Control Plane):**
-   - Never receives your MCP API keys, raw LLM prompts, plaintext `icy-vault` secrets/canaries, or local files unless an agent explicitly passes unredacted text as arguments to an escalated `ASK`/`STAGE` tool call (which you can prevent per-field via `[sealed_handles].redact_fields`).
-   - Receives canonicalized action diffs (`canonical_diff`) for `ASK`/`STAGE` approvals, audit metadata, and `FREEZE` commands when `[cloud].enabled = true`.
-   - Signs every `ApprovalDecision`, `ApprovalGrant`, `FreezeCommand`, and `PolicySync` with its Ed25519 key; `icy-local` verifies both `cloud_sig` and the exact `body_sha256` match against the call held in memory before executing.
-
----
-
-## Privacy & Data-Flow Scope
-
-### Cloud Approval Metadata Scope
-When `[cloud].enabled = true` (paired with `app.icy.run`), **`canonical_diff` tool arguments for `ASK` and `STAGE` calls traverse `app.icy.run`**—and are forwarded to **Discord** and/or **Twilio SMS** if you have enabled those notification channels—so the human owner can inspect the exact action being approved or released from the Morning Outbox.
-
-- **What crosses the relay on `ASK`/`STAGE`:** Tool name, agent/session identifiers, raw provenance entries, and the canonicalized tool arguments (`canonical_diff`) for that escalated call (subject to `[sealed_handles].redact_fields` below).
-- **What never leaves `icy-local`:** Upstream MCP API keys/tokens, raw LLM conversation prompts, `ALLOW`-only read results, plaintext `icy-vault` secrets or canary values, and any tool argument field configured under `[sealed_handles].redact_fields`.
-- **Offline / Local-Only Mode:** Setting `[cloud].enabled = false` disables the outbound WSS relay entirely so zero approval metadata leaves the local host.
-
-### Field Redaction (`redact_fields`)
-To keep sensitive payloads (such as outbound email bodies or file write contents) strictly on your local machine even when a call is escalated to `ASK` or `STAGE`, configure `[sealed_handles].redact_fields` in `icy.toml`:
-
-```toml
-[sealed_handles]
-enabled = true
-redact_fields = [
-  "gmail__send.body",
-  "files__write.content",
-]
-```
-
-Before an `ApprovalRequest` or `StagedAction` leaves `icy-local`, every matching field is replaced in `canonical_diff` with a local opaque handle (`{{ICY_REF:redacted:...}}`) accompanied only by its byte length and SHA-256 digest preview. The plaintext value stays strictly in `icy-local` RAM and never traverses `app.icy.run`, Discord, or Twilio SMS.
-
----
-
-## Same-UID Local Threat Model
-
-`icy-local` enforces policy, taint, Ring-0 canonicalization, and secret sealing as a user-space local security gateway. **It cannot isolate itself from an arbitrary local bash or code-execution agent running as the exact same OS UID without OS-level confinement.** If an untrusted local process shares your exact OS UID without a sandbox:
-
-- It can read files owned by your UID under `~/.icy/` (including `icy.toml`, local SQLite audit DB `icy.db`, Ed25519 device keys, and agent bearer tokens).
-- It can send OS signals (such as `SIGKILL`) to terminate `icy-local` or attempt to bypass the gateway by invoking upstream tools directly.
-
-**Recommended OS Isolation Defenses for Untrusted Local Bash Agents:**
-- **Separate OS UID + `SO_PEERCRED`:** Run untrusted agents under a dedicated unprivileged OS user account (distinct UID from the user running `icy-local`), bind `[agents.<id>].allowed_uid` over the Unix domain socket, and restrict `~/.icy/` permissions to `0700`/`0600`.
-- **Linux Landlock & Seccomp (`icy-sandbox`):** Confine agent child processes with Linux Landlock filesystem rules and seccomp syscall filters so they cannot access `~/.icy/` or open direct outbound sockets.
-- **macOS Seatbelt:** Wrap untrusted local agents in a Seatbelt sandbox profile denying reads to `~/.icy/` and direct network egress.
-- **MicroVM Isolation (`boxd.sh`):** For fully untrusted autonomous coding or bash agents, run the agent inside a `boxd.sh` microVM and expose only the authenticated `icy-local` gateway endpoint across the VM boundary.
-
----
-
-## Verifiable Guarantees (Enforced in CI)
-
-Every claim below is gated by automated tests in the workspace:
-
-- **Fail-Closed Execution:** Parse errors, JSON-RPC batch arrays, empty resource lists, approval TTL expirations, and lost relay connections default strictly to `DENY`.
-- **Strict TLS Verification:** All outbound HTTP and WebSocket connections use `rustls` (`openssl-sys` and `native-tls` are banned via `deny.toml`). Automated tests assert certificate validation is never weakened (`danger_accept_invalid_certs` is forbidden).
-- **Zero-Exfil Relay Frame Proof:** Integration tests capture every outbound `DeviceToCloud` WSS frame and assert that zero raw prompts, zero upstream credentials, and zero plaintext `icy-vault` secrets or canary strings leave `icy-local`.
-- **Zero-Exposure Vault & Canaries:** Sealed handles (`{{ICY_REF:...}}`) and active canary tokens live strictly in RAM wrapped in `zeroize::Zeroizing<String>` and are wiped on session close or `FREEZE`. Only one-way SHA-256 hashes (`value_sha256`) of canaries are stored in SQLite.
-- **Ring-0 Confinement & Pinning:** Filesystem checks use kernel `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux (strict component-wise `lstat` walk on macOS), URLs/IPs are validated at connect time and on every redirect hop, financial limits use exact `rust_decimal` + ISO-4217 math, and upstream MCP tool schemas are SHA-256 pinned against rug pulls.
-- **ASPI-Safe Approvals:** Approval cards and Outbox items render strictly from canonicalized tool arguments and raw provenance—never agent-written prose.
-
----
-
-## Verifying Release Binaries
-
-Every official `icy-local` release is built with `cargo-dist` and signed with **SLSA Build Level 2** GitHub Artifact Attestations alongside SHA-256 checksums:
-
-```bash
-# Verify SLSA provenance with GitHub CLI
-gh attestation verify icy-local-*.tar.xz --owner icy-run
-
-# Verify SHA-256 checksum
-sha256sum -c sha256sums.txt
-```
-
-You can also audit your local host configuration for unguarded or bypassing MCP servers at any time without modifying files:
-
-```bash
-icy doctor
-```
-
----
+`icy` is a fail-closed local Reference Monitor and Runtime Authorization engine for autonomous AI agents. Security invariants are treated as release-blocking engineering requirements.
 
 ## Supported Versions
 
-Security fixes are applied to the latest minor release on `main`.
-
 | Version | Supported |
-| --- | --- |
-| `0.1.x` (latest) | Yes |
-| `< 0.1.0` | No |
-
----
+| :--- | :--- |
+| `main` (active development) | Yes |
+| `0.1.x` (upcoming public release) | Yes |
 
 ## Reporting a Vulnerability
 
-Do not open a public GitHub issue for security vulnerabilities.
+Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
-Report vulnerabilities privately via:
-- **GitHub Security Advisories:** https://github.com/icy-run/icy/security/advisories/new
-- **Email:** security@icy.run
+Use **GitHub Private Vulnerability Reporting** directly on this repository:
+1. Open the **Security** tab on `github.com/icydotrun/icy`.
+2. Click **Report a vulnerability** (powered by `.github/VULNERABILITY_REPORT.yml`).
 
 ### What to Include
-- Affected component (`icy-canon`, `icy-pdp`, `icy-vault`, `icy-sandbox`, `icy-local`, `icy-cloud`, etc.) and version/commit hash.
-- Minimal reproduction steps, adversarial payload, or proof-of-concept test case.
-- Impact assessment (e.g., Ring-0 path/SSRF bypass, taint escape, signature bypass, secret leak).
+* Affected component (`icy-canon`, `icy-pdp`, `icy-vault`, `icy-config`, `icy-approve`, `icy-local`, etc.) and exact version or commit SHA.
+* Threat model assumptions (what input the attacker controls and what boundary is crossed).
+* Minimal reproduction steps, `icy.toml` snippet, adversarial payload, or Rust test case.
+* Concrete impact assessment (e.g., Ring-0 escape, SSRF bypass, taint reset, signature forgery, secret leak).
 
 ### Response Commitments
-- **Acknowledgment:** Within 48 hours.
-- **Triage & Severity Assessment:** Within 5 business days.
-- **Fix & Coordinated Disclosure:** Critical bypasses (Ring-0 escape, signature forgery, secret exfiltration) are prioritized for patch release within 72 hours of confirmation.
+* **Acknowledgment:** Within 48 hours.
+* **Triage & Severity Assessment:** Within 5 business days.
+* **Fix & Coordinated Disclosure:** Confirmed critical bypasses (Ring-0 escape, signature forgery, secret or canary exfiltration, fail-open regression) are prioritized for a patch release within 72 hours of confirmation. Reporters are credited in release notes and commit trailers (`Reported-by:`) unless anonymity is requested.
 
-### Out of Scope
-- Attacks requiring root/administrator compromise of the host OS running `icy-local`.
-- Vulnerabilities in third-party upstream MCP servers that do not bypass `icy-local`'s policy, taint, or confinement boundaries.
-- Social engineering against `icy.run` maintainers or denial-of-service against local loopback sockets by an already-privileged local user.
+---
+
+## Verifying Release Artifacts & Supply Chain
+
+All public releases of `icydotrun/icy` are published with **GitHub Immutable Releases** enabled, SHA-256 checksums, SLSA build provenance attestations, and embedded dependency trees built via `cargo auditable`.
+
+```bash
+# 1. Verify SLSA build provenance generated by GitHub Actions
+gh attestation verify icy-local-<target>.tar.gz --repo icydotrun/icy
+
+# 2. Verify SHA-256 checksum
+sha256sum -c icy-local-<target>.tar.gz.sha256
+
+# 3. Audit the exact Rust dependency graph embedded inside the shipped binary
+cargo audit bin ./icy-local
+```
+
+---
+
+## Privacy Scope & Data Boundaries
+
+We aim to be completely explicit about what stays local and what traverses the network:
+
+* **Routine `ALLOW` calls stay 100% local:** `icy-local` binds exclusively to loopback (`127.0.0.1:8737` or local Unix domain socket) and evaluates Ring-0 canonicalization, Cedar policies, SQLite spend/taint ledgers, and secret/canary checks locally with zero outbound network calls.
+* **Human-in-the-loop `ASK` / `STAGE` payloads:** When paired with the managed control plane (`app.icy.run`), canonicalized tool-call diffs (`canonical_diff`) for `ASK` and `STAGE` events traverse `app.icy.run` (and any approval channel you explicitly enable, such as Discord or SMS) so you can inspect and approve or edit exact arguments.
+* **Field Redaction (`redact_fields`):** Configure `redact_fields` in `icy.toml` for tools carrying sensitive bodies so plaintext field bytes never leave the local host in outbound approval frames.
+* **Zero Plaintext Secret / Canary Persistence:** Sealed Handles (`{{ICY_REF:...}}`) and decoy canary strings live exclusively in RAM (`zeroize`-backed buffers). Only one-way cryptographic hashes are stored in SQLite; raw secrets and canary strings never appear in SQLite tables, `AuditRow` records, `FixHint` strings, or tracing output.
+
+---
+
+## Threat Model & Local Confinement Boundary
+
+* `icy-local` enforces deterministic authorization, canonicalization, taint tracking, spend caps, and secret isolation on every tool call routed through it.
+* **Same-UID Local Process Limit:** If you grant an untrusted local bash agent direct shell execution under the **same OS user account (UID)** as `icy-local`, a malicious local script executing outside `icy-local`'s hook path could attempt to access files readable by that UID. For untrusted shell workloads, run the agent under a dedicated low-privilege OS UID, Linux Landlock/seccomp confinement, or an isolated microVM (such as `boxd.sh`).
+
+---
+
+## Automated Security Invariants (Enforced in CI)
+
+Every commit and pull request on `main` is gated by strict automated checks under `RUSTFLAGS="-D warnings"`:
+
+* **Verdict Monotonicity (`proptest`):** Randomized property testing across 10,000 `(ring0, pdp, taint, freeze, canary)` tuples proving verdicts strictly follow `Allow < Stage/Ask < Deny` and can never be downgraded by downstream layers.
+* **Offline Floor Containment (`cedar-policy-symcc`):** SMT verification via `cvc5` proving dynamic rules and delegated sub-agent scopes cannot relax the configured safety floor (`pi_0`).
+* **Compile-Fail Isolation (`trybuild`):** Verifies control-plane internals cannot be bypassed or forged across crate boundaries.
+* **Zero-Network Embedded Core (`cargo tree`):** Verifies the embeddable policy/vault core introduces zero HTTP/TLS client crates on its default local path.
+* **Strict Deserialization:** External and wire-boundary structs enforce `#[serde(deny_unknown_fields)]` to block undeclared argument injection (e.g., `bypass_check`, forged `task_id`).
+* **Continuous Hygiene:** Full-history `gitleaks` scanning, daily scheduled `cargo deny check advisories licenses bans sources`, weekly Dependabot updates, SHA-pinned GitHub Actions, and least-privilege `permissions: contents: read`.
+
+---
+
+## Out of Scope
+
+* Attacks requiring existing root or administrator compromise of the host OS running `icy-local`.
+* Vulnerabilities in third-party upstream MCP servers that do not bypass `icy-local`'s policy, taint, or confinement boundaries.
+* Social engineering targeting maintainers or denial-of-service against local loopback sockets by an already-privileged local user.

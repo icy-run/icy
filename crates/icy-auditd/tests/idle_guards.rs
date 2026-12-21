@@ -48,8 +48,14 @@ async fn open_temp_sqlite() -> (NamedTempFile, SqlitePool) {
 }
 
 async fn count_rows(pool: &SqlitePool, table: &str) -> i64 {
-    let sql = format!("SELECT COUNT(*) FROM {table}");
-    let row = sqlx::query(&sql)
+    let sql = match table {
+        "episodes" => "SELECT COUNT(*) FROM episodes",
+        "tool_dicts" => "SELECT COUNT(*) FROM tool_dicts",
+        "dream_proposals" => "SELECT COUNT(*) FROM dream_proposals",
+        "burst_witnesses" => "SELECT COUNT(*) FROM burst_witnesses",
+        other => panic!("unsupported table in count_rows: {other}"),
+    };
+    let row = sqlx::query(sql)
         .fetch_one(pool)
         .await
         .expect("count table rows");

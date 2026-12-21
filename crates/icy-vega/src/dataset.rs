@@ -203,7 +203,7 @@ pub async fn load_labeled_rows_from_sqlite(
     pool: &SqlitePool,
     limit: Option<i64>,
 ) -> Result<Vec<LabeledRow>, VegaError> {
-    let sql = match limit {
+    let sql: &'static str = match limit {
         Some(_) => {
             "SELECT features_f16, owner_label FROM episodes \
              WHERE owner_label IS NOT NULL AND unlearned_at IS NULL \

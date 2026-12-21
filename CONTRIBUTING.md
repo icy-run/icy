@@ -1,38 +1,30 @@
 # Contributing to icy
 
-Thanks for helping. Small, focused changes are easiest to review.
+Thank you for your interest in contributing to `icy`. Contributions are submitted via GitHub Pull Requests against `main` at https://github.com/icydotrun/icy.
 
-## Build and test
+## How to Contribute
 
-You need a stable Rust toolchain (1.88 or later).
+1. Fork `icydotrun/icy` and create a feature or fix branch from `main`.
+2. Keep changes focused and include tests covering new behavior or bug fixes.
+3. Run the verification checks below before opening a Pull Request.
+4. Open a PR explaining the change, rationale, and verification performed.
 
-```bash
-cargo build
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+## Requirements for Acceptable Contributions
 
-CI runs the same checks on Linux and Windows on every pull request, plus `cargo deny`; macOS runs them nightly (`macos.yml`). Please make sure they pass before you open a pull request.
+Every Pull Request must satisfy the following coding, quality, and security standards (enforced by GitHub Actions CI):
 
-## Making a change
+- **Coding Standard & Formatting:** Follow standard Rust formatting and lints via `cargo fmt --all --check` and `cargo clippy --all-targets --locked`.
+- **Zero Compiler Warnings:** All targets must compile cleanly under `RUSTFLAGS="-D warnings"`.
+- **Automated Tests:** The workspace test suite must pass (`cargo test --locked`). Changes to security boundaries (path confinement, URL/SSRF guards, policy/taint logic, or vault isolation) must include adversarial regression tests.
+- **Dependency & License Hygiene:** Dependencies must pass `cargo deny check advisories licenses bans sources` and be compatible with `Apache-2.0 OR MIT`.
+- **No Leaked Secrets:** All commits must pass `gitleaks` secret scanning. Use synthetic placeholder domains and tokens (e.g., `example.com`) in tests.
+- **Fail-Closed & Strict Parsing:** Authorization, policy, and untrusted wire boundaries must fail closed (`Deny`) and reject unknown fields (`#[serde(deny_unknown_fields)]`).
+- **Schema Parity:** Changes to `crates/icy-types` must keep committed `schemas/*.schema.json` snapshots up to date.
 
-1. Open an issue first for anything bigger than a small fix, so we can agree on the approach.
-2. Fork the repo and create a branch from `main`.
-3. Keep the change focused. Add or update tests for behavior changes.
-4. If you change a command, flag, default or config field, update `README.md` and `examples/icy.toml` in the same pull request.
-5. Open a pull request against `main` and describe what changed and why.
+## Reporting Security Issues
 
-Keep dependencies few. If a change needs a new crate, say why in the pull request.
+Do **not** report undisclosed security vulnerabilities in public issues or PRs. Follow [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories or `security@icy.run`.
 
-## Security issues
+## License
 
-Do not report security problems in public issues. Follow [SECURITY.md](SECURITY.md) instead.
-
-## Licence
-
-icy is dual-licensed under MIT or Apache-2.0, at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in icy, as defined in the Apache-2.0 licence, is dual-licensed as above, without any additional terms or conditions.
-
-## Code of conduct
-
-By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+By contributing to `icydotrun/icy`, you agree that your contributions are dual-licensed under **Apache-2.0 OR MIT** (see [LICENSE](LICENSE)).

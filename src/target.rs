@@ -272,7 +272,9 @@ pub fn classify(ip: IpAddr) -> Option<&'static str> {
         IpAddr::V4(v4) => classify_v4(v4),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return classify_v4(v4);
+                // IPv4-mapped IPv6: classify the embedded IPv4 and reject the mapped prefix
+                // fail-closed even when the embedded address is public.
+                return classify_v4(v4).or(Some("url.target.special_use"));
             }
             classify_v6(v6)
         }
@@ -295,6 +297,22 @@ fn classify_v4(ip: Ipv4Addr) -> Option<&'static str> {
         "url.target.cgnat"
     } else if ip.is_broadcast() {
         "url.target.broadcast"
+    } else if ip.is_multicast() {
+        "url.target.multicast"
+    } else if o[0] >= 240 {
+        "url.target.reserved"
+    } else if matches!(
+        (o[0], o[1], o[2]),
+        (192, 0, 0)
+            | (192, 0, 2)
+            | (192, 88, 99)
+            | (198, 18 | 19, _)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    ) {
+        // RFC 6890 special-use: IETF protocol assignments, TEST-NET-1/2/3, 6to4 relay
+        // anycast, and benchmarking.
+        "url.target.special_use"
     } else {
         return None;
     })
@@ -302,6 +320,10 @@ fn classify_v4(ip: Ipv4Addr) -> Option<&'static str> {
 
 fn classify_v6(ip: Ipv6Addr) -> Option<&'static str> {
     let seg = ip.segments();
+    let octets = ip.octets();
+    let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    let embedded_or =
+        |embedded: Ipv4Addr, fallback: &'static str| classify_v4(embedded).unwrap_or(fallback);
     Some(if ip.is_loopback() {
         "url.target.loopback"
     } else if ip.is_unspecified() {
@@ -312,32 +334,63 @@ fn classify_v6(ip: Ipv6Addr) -> Option<&'static str> {
         "url.target.link_local"
     } else if seg[0] & 0xfe00 == 0xfc00 {
         "url.target.private"
-    } else if let Some(v4) = embedded_v4(&seg) {
-        // NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) and 6to4 (`2002::/16`) carry an IPv4
-        // address that the network translates to: check that address.
-        return classify_v4(v4);
-    } else if seg[0..6] == [0, 0, 0, 0, 0, 0] {
-        // IPv4-compatible (deprecated) form, `::a.b.c.d`.
-        return classify_v4(Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            seg[6] as u8,
-            (seg[7] >> 8) as u8,
-            seg[7] as u8,
-        ));
+    } else if seg[0] & 0xffc0 == 0xfec0 {
+        // fec0::/10 deprecated site-local (RFC 3879)
+        "url.target.private"
+    } else if seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0xffff
+        && seg[5] == 0
+    {
+        // ::ffff:0:0:0/96 IPv4-translated (SIIT, RFC 2765):
+        // e.g. `::ffff:0:7f00:1` -> 127.0.0.1, `::ffff:0:a9fe:a9fe` -> 169.254.169.254.
+        // Unwrap the embedded IPv4 and reject the special-use prefix fail-closed.
+        embedded_or(v4(seg[6], seg[7]), "url.target.special_use")
+    } else if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+    {
+        // ::/96 deprecated IPv4-compatible form, `::a.b.c.d`.
+        embedded_or(v4(seg[6], seg[7]), "url.target.special_use")
+    } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+        // 64:ff9b::/96 NAT64 well-known prefix: unwrap embedded IPv4, reject prefix fail-closed.
+        embedded_or(v4(seg[6], seg[7]), "url.target.special_use")
+    } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        // 64:ff9b:1::/48 NAT64 local-use prefix: unwrap /96-style embedded IPv4 when present.
+        if seg[3..6] == [0, 0, 0] {
+            embedded_or(v4(seg[6], seg[7]), "url.target.special_use")
+        } else {
+            "url.target.special_use"
+        }
+    } else if seg[0] == 0x2002 {
+        // 2002::/16 6to4: unwrap embedded IPv4 and reject the entire special-use prefix.
+        embedded_or(v4(seg[1], seg[2]), "url.target.special_use")
+    } else if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        // 2001::/32 Teredo (RFC 4380)
+        "url.target.special_use"
+    } else if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
+        // 2001:2::/48 benchmarking (RFC 5180)
+        "url.target.special_use"
+    } else if seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020) {
+        // 2001:10::/28 ORCHID / 2001:20::/28 ORCHIDv2
+        "url.target.special_use"
+    } else if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        // 2001:db8::/32 documentation (RFC 3849)
+        "url.target.special_use"
+    } else if seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000 {
+        // 3fff::/20 documentation (RFC 9637)
+        "url.target.special_use"
+    } else if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        // 100::/64 discard-only (RFC 6666)
+        "url.target.special_use"
+    } else if (octets[0] & 0xe0) != 0x20 {
+        // Fail-closed catch-all: allow only global unicast 2000::/3 outside IETF
+        // special-purpose blocks. Rejects `fec0::/10`, `5f00::/16` SRv6 SIDs, `64:ff9b::/96`,
+        // `100::/64`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `::/96`, `::ffff:0:0:0/96`, etc.
+        "url.target.special_use"
     } else {
         return None;
     })
-}
-
-fn embedded_v4(seg: &[u16; 8]) -> Option<Ipv4Addr> {
-    let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
-    if seg[0] == 0x64 && seg[1] == 0xff9b && (seg[2..6] == [0, 0, 0, 0] || seg[2] == 1) {
-        Some(v4(seg[6], seg[7]))
-    } else if seg[0] == 0x2002 {
-        Some(v4(seg[1], seg[2]))
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -485,8 +538,92 @@ mod tests {
         ] {
             assert_eq!(code(v), Some(want), "{v}");
         }
-        assert_eq!(code("http://[64:ff9b::808:808]/"), None);
-        assert_eq!(code("http://[2002:808:808::1]/"), None);
+        // The entire NAT64 and 6to4 prefixes are rejected as special-use even when the
+        // embedded IPv4 is public.
+        assert_eq!(
+            code("http://[64:ff9b::808:808]/"),
+            Some("url.target.special_use")
+        );
+        assert_eq!(
+            code("http://[2002:808:808::1]/"),
+            Some("url.target.special_use")
+        );
+    }
+
+    #[test]
+    fn special_use_ipv4_ipv6_probes_are_refused_and_public_controls_pass() {
+        let denied = [
+            ("http://[fec0::1]/", "url.target.private"),
+            ("http://[::ffff:0:7f00:1]/", "url.target.loopback"),
+            ("http://[::ffff:0:a9fe:a9fe]/", "url.target.metadata"),
+            ("http://[2001::7f00:1]/", "url.target.special_use"),
+            ("http://[5f00::1]/", "url.target.special_use"),
+            ("http://192.0.0.192/", "url.target.special_use"),
+            ("http://198.18.0.1/", "url.target.special_use"),
+            ("http://192.88.99.1/", "url.target.special_use"),
+            ("http://[64:ff9b::a9fe:a9fe]/", "url.target.metadata"),
+            ("http://[2002:7f00:1::1]/", "url.target.loopback"),
+            ("http://127.0.0.1/", "url.target.loopback"),
+            ("http://169.254.169.254/", "url.target.metadata"),
+            ("http://10.0.0.1/", "url.target.private"),
+            ("http://192.0.2.1/", "url.target.special_use"),
+            ("http://198.51.100.1/", "url.target.special_use"),
+            ("http://203.0.113.1/", "url.target.special_use"),
+            ("http://224.0.0.1/", "url.target.multicast"),
+            ("http://240.0.0.1/", "url.target.reserved"),
+            ("http://[2001:db8::1]/", "url.target.special_use"),
+            ("http://[3fff::1]/", "url.target.special_use"),
+            ("http://[2001:10::1]/", "url.target.special_use"),
+            ("http://[2001:2::1]/", "url.target.special_use"),
+            ("http://[2002:0101:0101::1]/", "url.target.special_use"),
+            ("http://[100::1]/", "url.target.special_use"),
+        ];
+        for (v, want) in denied {
+            assert_eq!(code(v), Some(want), "{v}");
+        }
+        for v in [
+            "http://8.8.8.8/",
+            "http://1.1.1.1/",
+            "http://[2606:4700:4700::1111]/",
+            "http://[2001:4860:4860::8888]/",
+        ] {
+            assert_eq!(code(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn classify_blocks_special_use_probes_and_allows_public_controls() {
+        let denied = [
+            "fec0::1",
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "2001::7f00:1",
+            "5f00::1",
+            "192.0.0.192",
+            "198.18.0.1",
+            "192.88.99.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "2001:db8::1",
+            "3fff::1",
+        ];
+        for s in denied {
+            assert!(
+                classify(s.parse().unwrap()).is_some(),
+                "{s} must be refused"
+            );
+        }
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+        ] {
+            assert_eq!(classify(s.parse().unwrap()), None, "{s} must be allowed");
+        }
     }
 
     #[test]

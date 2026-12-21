@@ -450,6 +450,220 @@ fn url_guard_blocks_all_forbidden_ipv4_and_ipv6_ranges() {
     }
 }
 
+const REIN_DENIED_PROBES: &[&str] = &[
+    "fec0::1",
+    "::ffff:0:7f00:1",
+    "::ffff:0:a9fe:a9fe",
+    "2001::7f00:1",
+    "5f00::1",
+    "192.0.0.192",
+    "198.18.0.1",
+    "192.88.99.1",
+    "64:ff9b::a9fe:a9fe",
+    "2002:7f00:1::1",
+    "127.0.0.1",
+    "169.254.169.254",
+    "10.0.0.1",
+];
+
+const PUBLIC_CONTROL_PROBES: &[&str] = &[
+    "8.8.8.8",
+    "1.1.1.1",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+];
+
+#[test]
+fn special_use_ip_classifier_blocks_rein_probes_and_allows_public_controls() {
+    for probe in REIN_DENIED_PROBES {
+        let ip: IpAddr = probe.parse().expect("probe IP");
+        assert!(
+            check_forbidden_ip(ip).is_some(),
+            "probe {probe} MUST be classified as forbidden"
+        );
+    }
+
+    // Full RFC 6890 / IANA special-purpose sweep around the reported probes.
+    let extra_denied = [
+        "0.0.0.0",
+        "100.64.0.1",
+        "172.16.0.1",
+        "192.168.0.1",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "100::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2001:db8::1",
+        "3fff::1",
+        "64:ff9b:1::a9fe:a9fe",
+        "2002::1",
+        "::ffff:0:808:808",
+    ];
+    for probe in extra_denied {
+        let ip: IpAddr = probe.parse().expect("probe IP");
+        assert!(
+            check_forbidden_ip(ip).is_some(),
+            "special-use address {probe} MUST be classified as forbidden"
+        );
+    }
+
+    for control in PUBLIC_CONTROL_PROBES {
+        let ip: IpAddr = control.parse().expect("control IP");
+        assert!(
+            check_forbidden_ip(ip).is_none(),
+            "public control {control} MUST be allowed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn url_guard_blocks_rein_probes_as_direct_literal_urls() {
+    let guard = UrlGuard::with_dns_lookup(
+        UrlGuardPolicy {
+            allow_ip_literals: true,
+            ..UrlGuardPolicy::default()
+        },
+        StaticDns::public_example(),
+    )
+    .expect("url guard");
+
+    let denied_urls = [
+        "http://[fec0::1]/",
+        "http://[::ffff:0:7f00:1]/",
+        "http://[::ffff:0:a9fe:a9fe]/",
+        "http://[2001::7f00:1]/",
+        "http://[5f00::1]/",
+        "http://192.0.0.192/",
+        "http://198.18.0.1/",
+        "http://192.88.99.1/",
+        "http://[64:ff9b::a9fe:a9fe]/",
+        "http://[2002:7f00:1::1]/",
+        "http://127.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/",
+        "http://[3fff::1]/",
+        "http://[2001:db8::1]/",
+    ];
+    for bad in denied_urls {
+        let err = guard
+            .validate_and_resolve(bad)
+            .await
+            .expect_err("special-use literal URL MUST be rejected");
+        assert!(
+            matches!(err, CanonError::ForbiddenIp { .. }),
+            "{bad} must be rejected as ForbiddenIp, got {err:?}"
+        );
+    }
+
+    for good in [
+        "http://8.8.8.8/",
+        "http://1.1.1.1/",
+        "http://[2606:4700:4700::1111]/",
+        "http://[2001:4860:4860::8888]/",
+    ] {
+        let ok = guard
+            .validate_and_resolve(good)
+            .await
+            .unwrap_or_else(|err| panic!("public control URL {good} must pass: {err:?}"));
+        assert!(
+            !ok.resolved_ips.is_empty(),
+            "{good} should keep its literal IP"
+        );
+    }
+}
+
+#[tokio::test]
+async fn url_guard_blocks_rein_probes_resolved_through_dns() {
+    for (idx, probe) in REIN_DENIED_PROBES.iter().enumerate() {
+        let ip: IpAddr = probe.parse().expect("probe IP");
+        let guard =
+            UrlGuard::with_dns_lookup(UrlGuardPolicy::default(), StaticDns::with_ips(vec![ip]))
+                .expect("url guard");
+        let url = format!("https://rein-probe-{idx}.example/");
+        let err = guard
+            .validate_and_resolve(&url)
+            .await
+            .expect_err("DNS resolving to a special-use IP MUST be rejected");
+        assert!(
+            matches!(err, CanonError::ForbiddenIp { .. }),
+            "{url} -> {probe} must be rejected as ForbiddenIp, got {err:?}"
+        );
+    }
+
+    for (idx, control) in PUBLIC_CONTROL_PROBES.iter().enumerate() {
+        let ip: IpAddr = control.parse().expect("control IP");
+        let guard =
+            UrlGuard::with_dns_lookup(UrlGuardPolicy::default(), StaticDns::with_ips(vec![ip]))
+                .expect("url guard");
+        let url = format!("https://rein-control-{idx}.example/");
+        let ok = guard
+            .validate_and_resolve(&url)
+            .await
+            .unwrap_or_else(|err| panic!("DNS resolving to public {control} must pass: {err:?}"));
+        assert_eq!(ok.resolved_ips, vec![ip.to_string()]);
+    }
+}
+
+#[tokio::test]
+async fn url_guard_blocks_rein_probes_on_redirect_hops() {
+    let guard = UrlGuard::with_dns_lookup(
+        UrlGuardPolicy {
+            allow_ip_literals: true,
+            ..UrlGuardPolicy::default()
+        },
+        StaticDns::public_example(),
+    )
+    .expect("url guard");
+    let prev = vec![url::Url::parse("https://[2606:4700:4700::1111]/start").unwrap()];
+
+    let denied_redirects = [
+        "https://[fec0::1]/next",
+        "https://[::ffff:0:7f00:1]/next",
+        "https://[::ffff:0:a9fe:a9fe]/next",
+        "https://[2001::7f00:1]/next",
+        "https://[5f00::1]/next",
+        "https://192.0.0.192/next",
+        "https://198.18.0.1/next",
+        "https://192.88.99.1/next",
+        "https://[64:ff9b::a9fe:a9fe]/next",
+        "https://[2002:7f00:1::1]/next",
+        "https://127.0.0.1/next",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/next",
+    ];
+    for bad in denied_redirects {
+        let next = url::Url::parse(bad).expect("redirect URL");
+        let err = guard
+            .validate_redirect_hop(&prev, &next, 5)
+            .expect_err("redirect hop to special-use target MUST be rejected");
+        assert!(
+            matches!(err, CanonError::ForbiddenIp { .. }),
+            "{bad} must be rejected as ForbiddenIp, got {err:?}"
+        );
+    }
+
+    for good in [
+        "https://8.8.8.8/next",
+        "https://[2606:4700:4700::1111]/next",
+    ] {
+        let next = url::Url::parse(good).expect("redirect URL");
+        guard
+            .validate_redirect_hop(&prev, &next, 5)
+            .unwrap_or_else(|err| panic!("public redirect hop {good} must pass: {err:?}"));
+    }
+}
+
 #[tokio::test]
 async fn url_guard_enforces_mozilla_psl_defeating_github_io_wildcard_escape() {
     // Attempting to allowlist a bare Mozilla PSL public suffix (`*.github.io` or `github.io`)

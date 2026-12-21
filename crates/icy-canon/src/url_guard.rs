@@ -9,9 +9,14 @@
 //!   hex/octal/integer/shorthand IPv4 encodings (`0x7f000001`, `0177.0.0.1`, `2130706433`).
 //! - Enforces Mozilla Public Suffix List (`psl`) registrable-domain boundaries (rejects bare
 //!   public suffixes and wildcard public-suffix grants such as `*.github.io`).
-//! - Blocks loopback, RFC 1918, link-local / `169.254.169.254`, CGNAT, multicast, unspecified,
-//!   reserved, IPv6 ULA (`fc00::/7`), IPv4-mapped IPv6 (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`),
-//!   6to4 (`2002::/16`), and Teredo (`2001::/32`) at both validation and connect time.
+//! - Blocks all RFC 6890 IPv4 special-use ranges (`0.0.0.0/8`, RFC 1918, CGNAT, loopback,
+//!   link-local / `169.254.169.254`, IETF protocol assignments `192.0.0.0/24`, TEST-NET-1/2/3,
+//!   6to4 relay anycast, benchmarking, multicast, reserved, broadcast) and all non-global IPv6:
+//!   only global unicast `2000::/3` outside IETF special-purpose blocks is allowed. Embedded
+//!   IPv4 in IPv4-mapped (`::ffff:0:0/96`), IPv4-translated SIIT (`::ffff:0:0:0/96`), NAT64
+//!   (`64:ff9b::/96`, `64:ff9b:1::/48`), and 6to4 (`2002::/16`) is recursively classified, and
+//!   Teredo, ORCHID, documentation (`2001:db8::/32`, `3fff::/20`), ULA, site-local, link-local,
+//!   SRv6 (`5f00::/16`), and multicast are blocked at validation, DNS, and redirect time.
 //! - Defeats DNS rebinding via connect-time IP pinning + full IP re-validation on unpinned hops.
 
 use std::collections::{BTreeSet, HashMap};
@@ -292,41 +297,51 @@ fn check_forbidden_ipv6(v6: Ipv6Addr) -> Option<&'static str> {
 
     let segs = v6.segments();
     let octets = v6.octets();
+    let embedded_v4 =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
 
-    // ::ffff:0:0/96 (IPv4-mapped IPv6 — unconditionally blocked)
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0xffff
-    {
+    // ::ffff:0:0/96 (IPv4-mapped IPv6): unwrap and recursively classify the embedded IPv4.
+    if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+        let embedded = embedded_v4(segs[6], segs[7]);
+        if let Some(range) = check_forbidden_ipv4(embedded) {
+            return Some(range);
+        }
+        // Even a public embedded IPv4 is rejected fail-closed as a non-global mapped address.
         return Some("ipv6_ipv4_mapped");
     }
 
-    // ::ffff:0:0:0/96 (IPv4-translated SIIT)
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0xffff
-        && segs[5] == 0
-    {
+    // ::ffff:0:0:0/96 (IPv4-translated SIIT, RFC 2765): unwrap and recursively classify the
+    // embedded IPv4 (e.g. `::ffff:0:7f00:1` -> 127.0.0.1, `::ffff:0:a9fe:a9fe` -> 169.254.169.254).
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        let embedded = embedded_v4(segs[6], segs[7]);
+        if let Some(range) = check_forbidden_ipv4(embedded) {
+            return Some(range);
+        }
         return Some("ipv6_ipv4_translated");
     }
 
-    // ::/96 (deprecated IPv4-compatible IPv6)
+    // ::/96 (deprecated IPv4-compatible IPv6): unwrap and recursively classify embedded IPv4.
     if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-        return Some("ipv6_ipv4_compatible");
+        let embedded = embedded_v4(segs[6], segs[7]);
+        return Some(check_forbidden_ipv4(embedded).unwrap_or("ipv6_ipv4_compatible"));
     }
 
-    // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+    // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052): unwrap embedded IPv4; reject the
+    // special-use prefix fail-closed even when the embedded IPv4 is public.
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        return Some("ipv6_nat64");
+        let embedded = embedded_v4(segs[6], segs[7]);
+        return Some(check_forbidden_ipv4(embedded).unwrap_or("ipv6_nat64"));
     }
 
-    // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215)
+    // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215): unwrap /96-style embedded IPv4 when
+    // present and reject the entire special-use prefix fail-closed.
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        if segs[3..6] == [0, 0, 0] {
+            let embedded = embedded_v4(segs[6], segs[7]);
+            if let Some(range) = check_forbidden_ipv4(embedded) {
+                return Some(range);
+            }
+        }
         return Some("ipv6_nat64_local");
     }
 
@@ -355,9 +370,16 @@ fn check_forbidden_ipv6(v6: Ipv6Addr) -> Option<&'static str> {
         return Some("ipv6_documentation");
     }
 
-    // 2002::/16 (6to4 tunneling, RFC 3056)
+    // 3fff::/20 (Documentation, RFC 9637)
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
+        return Some("ipv6_documentation");
+    }
+
+    // 2002::/16 (6to4 tunneling, RFC 3056): unwrap embedded IPv4 and reject the entire
+    // special-use prefix fail-closed regardless of the embedded address.
     if segs[0] == 0x2002 {
-        return Some("ipv6_6to4");
+        let embedded = embedded_v4(segs[1], segs[2]);
+        return Some(check_forbidden_ipv4(embedded).unwrap_or("ipv6_6to4"));
     }
 
     // fc00::/7 (Unique Local Addresses, RFC 4193)
@@ -381,7 +403,9 @@ fn check_forbidden_ipv6(v6: Ipv6Addr) -> Option<&'static str> {
     }
 
     // Fail-closed catch-all: only global unicast (2000::/3) outside the reserved subranges
-    // above is permitted.
+    // above is permitted. This rejects `::/128`, `::1/128`, `::/96`, `100::/64`, `5f00::/16`
+    // (SRv6 SIDs), `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`, IPv4-mapped/translated,
+    // NAT64, and any other non-global IPv6 block.
     if (octets[0] & 0xe0) != 0x20 {
         return Some("ipv6_non_global_reserved");
     }

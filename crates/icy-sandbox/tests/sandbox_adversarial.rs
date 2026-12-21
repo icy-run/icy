@@ -66,6 +66,7 @@ async fn adversarial_child_cannot_read_secret_outside_allowed_paths() {
         String::from_utf8_lossy(&py_out.stdout),
         String::from_utf8_lossy(&py_out.stderr),
     );
+    #[allow(unused_variables)]
     let err_num: i32 = String::from_utf8_lossy(&py_out.stdout)
         .trim()
         .parse()
@@ -169,7 +170,8 @@ async fn adversarial_child_cannot_open_loopback_tcp_socket_when_network_denied()
 
     #[cfg(target_os = "linux")]
     {
-        let err_num: i32 = String::from_utf8_lossy(&output.stdout)
+        #[allow(unused_variables)]
+    let err_num: i32 = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
             .expect("parse errno");

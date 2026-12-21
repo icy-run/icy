@@ -39,6 +39,7 @@ jobs:
         run: Invoke-WebRequest https://github.com/cvc5/cvc5/releases/latest/download/cvc5-Win64-x86_64-static.zip -OutFile cvc5.zip; Expand-Archive cvc5.zip cvc5 -Force; (Get-ChildItem cvc5 -Recurse -Filter cvc5.exe | Select-Object -First 1).DirectoryName | Add-Content $env:GITHUB_PATH
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked
+      - run: cargo fetch --locked
       - run: cargo test --locked
 
   deny:

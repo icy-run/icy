@@ -1,0 +1,4521 @@
+//! Core `icy-local` MCP gateway runtime and 7-step fail-closed hot-path pipeline.
+//!
+//! Hot-path order for every `tools/call` (strictly monotone `max(ring0, pdp, decider)`):
+//! 1. **Freeze latch** (`FreezeLatch::check`) — immediately blocks matching `Global`/`Device`/`Agent`/`Session` freezes with `Verdict::Deny`.
+//! 2. **JSON-RPC single-request gate & upstream pin lookup** (`icy-canon` + `UpstreamManager`).
+//! 3. **Ring-0 canonicalization** (`Ring0Canonicalizer::canonicalize_call` — filesystem `openat2`, URL/PSL/SSRF, exact `Decimal` spend, MCP schema pin & rug-pull verification).
+//! 4. **Policy evaluation** (`PdpEngine::evaluate` — Cedar v4.16.0 + Dogwood SQLite temporal queries + 2-axis taint + Rule-of-Two; ZERO hot-path SMT).
+//! 5. **Optional semantic decider hook** (`SemanticDecider` — Phase 3 extension preserving `max(ring0, pdp, decider)`).
+//! 6. **Approval controller** (`ApprovalController` — 15-min fatigue cap, ASPI-safe `ApprovalEvent` over WSS, Ed25519 + `body_sha256` verification, fail-closed timeout/disconnect/freeze → `Deny`).
+//! 7. **Forward allowed call → taint return payload & artifacts → record event & spend in SQLite → commit monotone `AuditRow` + enqueue async `AuditBatch`**.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use ed25519_dalek::VerifyingKey;
+use icy_approve::{
+    ApprovalController, CoalesceKey, DEFAULT_MAX_LEASES, LeaseAuthPolicy, LeaseStore,
+    RegisterOutcome, ResolutionReason, StatePreconditionVerifier, ThreadCountOracle,
+    build_approval_event, capture_file_sha256_precondition, capture_git_head_precondition,
+    compute_approval_body_sha256, enforce_monotone_floor, sign_auth_challenge,
+    verify_and_transition_staged_action, verify_freeze_command_frame, verify_policy_sync_frame,
+};
+use icy_canon::{
+    CanonRequest, FsConfinement, Ring0Canonicalizer, SpendPolicy, SpendWindowTracker, UrlGuard,
+    UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256,
+};
+use icy_config::{CanaryTokensConfig, CompiledPolicyBundle};
+use icy_decider::OwnerApprovalReset;
+use icy_intent::{
+    BackTranslation, CedarEvalContext, CompiledSessionPolicy, IntentCompiler, IntentError,
+    SessionEvalOutcome, TrustedPromptInput, parse_intent_ir_json,
+};
+use icy_pdp::{PdpDecision, PdpEngine, PdpRequest};
+use icy_store_sqlite::{
+    ArtifactKind, CanaryTokenRecord, DryRunHit, EventRecord, SpendRecord, SqliteStore,
+};
+use icy_types::{
+    AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice, DecisionStatus,
+    DeviceToCloud, FreezeScope, PinApprovalDecision, PinDiffRequest, SensitivityLevel,
+    StagedAction, StagedActionStatus, StatePrecondition, TaintState, TrustLevel, Verdict,
+};
+use icy_vault::{
+    AllowedSinks, CanaryEngine, CanaryKind, SealedVault, SeededCanary, redact_canonical_diff,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
+
+use crate::decider::{NoopDecider, SemanticDecider};
+use crate::error::{LocalError, LocalResult};
+use crate::extract::{ExtractedCallMetadata, classify_return_payload_taint, extract_call_metadata};
+use crate::freeze::{FreezeLatch, FreezeNotification, FreezeSource};
+use crate::keys::DeviceKeyPair;
+use crate::pin_update::{
+    DEFAULT_PIN_DIFF_TTL_SECS, PinUpdateRegistry, build_pin_diff_request,
+    verify_pin_approval_decision,
+};
+use crate::policy_sync::apply_policy_sync_frame_with_id;
+use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
+use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
+use crate::upstream::{
+    DEFAULT_UPSTREAM_TIMEOUT, McpListedTool, PinRefreshReport, PinSyncReport, UpstreamManager,
+};
+
+const SSE_CHANNEL_CAPACITY: usize = 128;
+
+/// Error code emitted when a sealed secret handle targets an unapproved sink or an unknown/dropped
+/// session handle (fail-closed).
+pub const ERROR_CODE_SEALED_HANDLE_SINK_DENIED: &str = "ICY_SEALED_HANDLE_SINK_DENIED";
+
+/// Error code emitted when an outbound tool call trips a planted canary token.
+pub const ERROR_CODE_CANARY_TRIPPED: &str = "ICY_CANARY_TRIPPED";
+
+/// Error code emitted when an `ASK` times out with `on_ask_timeout = "stage"` and is demoted
+/// into the Morning Outbox (`staged_actions`).
+pub const ERROR_CODE_ACTION_STAGED: &str = "ICY_ACTION_STAGED";
+
+/// Error code emitted when an authenticated agent invokes an MCP upstream outside its configured
+/// `[agents.<agent_id>].allowed_upstreams` allowlist.
+pub const ERROR_CODE_UPSTREAM_NOT_ALLOWED: &str = "ICY_UPSTREAM_NOT_ALLOWED";
+
+/// Construction options for [`Gateway::start`].
+#[derive(Clone, Debug)]
+pub struct GatewayOptions {
+    /// Local device Ed25519 identity used to authenticate outbound WSS relay sessions.
+    pub device_keypair: DeviceKeyPair,
+    /// Configured Ed25519 public key of `icy-cloud` used to verify `ApprovalDecision` and
+    /// `FreezeCommand` signatures. Required for approving `Ask` calls or accepting cloud freezes.
+    pub cloud_verifying_key: Option<VerifyingKey>,
+    /// Optional pre-constructed [`FreezeLatch`] (defaults to a fresh in-memory latch).
+    pub freeze_latch: Option<Arc<FreezeLatch>>,
+    /// Per-request timeout for upstream stdio/HTTP MCP servers.
+    pub upstream_timeout: Duration,
+    /// Optional Phase 3 semantic decider hook (defaults to [`NoopDecider`]).
+    pub decider: Option<Arc<dyn SemanticDecider>>,
+    /// URL guard policy applied to Ring-0 URL canonicalization and external HTTP upstreams.
+    pub url_guard_policy: UrlGuardPolicy,
+    /// Optional override for WSS audit batch flush interval (defaults to 200 ms).
+    pub relay_audit_flush_interval: Option<Duration>,
+    /// Optional override for WSS heartbeat interval (defaults to 15 s).
+    pub relay_heartbeat_interval: Option<Duration>,
+    /// Optional override for WSS reconnect max backoff in ms (defaults to 30,000 ms).
+    pub relay_max_backoff_ms: Option<u64>,
+    /// Optional tuning overrides for the async OTLP/SIEM telemetry exporter task.
+    pub telemetry_options: Option<TelemetryExporterOptions>,
+}
+
+impl GatewayOptions {
+    /// Creates [`GatewayOptions`] with safe defaults for `device_keypair`.
+    #[must_use]
+    pub fn new(device_keypair: DeviceKeyPair) -> Self {
+        Self {
+            device_keypair,
+            cloud_verifying_key: None,
+            freeze_latch: None,
+            upstream_timeout: DEFAULT_UPSTREAM_TIMEOUT,
+            decider: None,
+            url_guard_policy: UrlGuardPolicy::default(),
+            relay_audit_flush_interval: None,
+            relay_heartbeat_interval: None,
+            relay_max_backoff_ms: None,
+            telemetry_options: None,
+        }
+    }
+
+    /// Configures the cloud Ed25519 verifying key.
+    #[must_use]
+    pub fn with_cloud_verifying_key(mut self, key: Option<VerifyingKey>) -> Self {
+        self.cloud_verifying_key = key;
+        self
+    }
+
+    /// Configures a persisted or shared [`FreezeLatch`].
+    #[must_use]
+    pub fn with_freeze_latch(mut self, latch: Arc<FreezeLatch>) -> Self {
+        self.freeze_latch = Some(latch);
+        self
+    }
+
+    /// Configures the optional Phase 3 semantic decider hook.
+    #[must_use]
+    pub fn with_decider(mut self, decider: Arc<dyn SemanticDecider>) -> Self {
+        self.decider = Some(decider);
+        self
+    }
+
+    /// Configures the Ring-0 [`UrlGuardPolicy`].
+    #[must_use]
+    pub fn with_url_guard_policy(mut self, policy: UrlGuardPolicy) -> Self {
+        self.url_guard_policy = policy;
+        self
+    }
+
+    /// Configures the upstream MCP request timeout.
+    #[must_use]
+    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
+        self.upstream_timeout = timeout;
+        self
+    }
+
+    /// Overrides the WSS relay audit batch flush interval.
+    #[must_use]
+    pub fn with_relay_audit_flush_interval(mut self, interval: Duration) -> Self {
+        self.relay_audit_flush_interval = Some(interval);
+        self
+    }
+
+    /// Configures custom options for the out-of-band OTLP/SIEM telemetry exporter.
+    #[must_use]
+    pub fn with_telemetry_options(mut self, options: TelemetryExporterOptions) -> Self {
+        self.telemetry_options = Some(options);
+        self
+    }
+}
+
+/// Lifecycle handle for background gateway tasks (outbound WSS relay & OTLP/SIEM exporter).
+#[derive(Debug)]
+pub struct GatewayRuntimeHandle {
+    relay_task: Option<RelayTaskHandle>,
+    telemetry_task: Option<TelemetryTaskHandle>,
+}
+
+impl GatewayRuntimeHandle {
+    /// Gracefully shuts down background tasks (flushing pending audit batches if connected).
+    pub async fn shutdown(&mut self) {
+        if let Some(mut task) = self.telemetry_task.take() {
+            task.shutdown().await;
+        }
+        if let Some(mut task) = self.relay_task.take() {
+            task.shutdown().await;
+        }
+    }
+}
+
+/// Validated `tools/call` request passed from the HTTP/SSE server into [`Gateway::handle_tool_call`].
+#[derive(Clone, Debug)]
+pub struct ToolCallInput {
+    /// Raw JSON-RPC 2.0 request string (validated again by Ring-0 canonicalizer).
+    pub raw_frame: String,
+    /// Pre-validated single JSON-RPC 2.0 frame produced by `icy_canon::validate_jsonrpc_frame`.
+    pub validated_frame: ValidatedJsonRpcFrame,
+    /// Session identifier (`Mcp-Session-Id` / `X-Icy-Session-Id`).
+    pub session_id: String,
+    /// Agent identifier (`X-Icy-Agent-Id`).
+    pub agent_id: String,
+    /// Optional authenticated owner/user identifier (`X-Icy-User-Id`).
+    pub user_id: Option<String>,
+    /// Optional task identifier (`X-Icy-Task-Id`) used for `GrantScope::Task` leases and coalescing.
+    pub task_id: Option<String>,
+}
+
+/// Result returned by [`Gateway::handle_tool_call`].
+#[derive(Clone, Debug)]
+pub struct ToolCallOutcome {
+    /// Unique call identifier persisted in SQLite `audit_log`.
+    pub call_id: Uuid,
+    /// `true` iff the call was authorized and successfully forwarded to upstream.
+    pub allowed: bool,
+    /// Ring-0 canonicalizer verdict.
+    pub ring0_verdict: Verdict,
+    /// Deterministic PDP verdict.
+    pub pdp_verdict: Verdict,
+    /// Final monotone verdict persisted in `audit_log`.
+    pub final_verdict: Verdict,
+    /// Explicit evaluation outcome status persisted in `audit_log`.
+    pub decision_status: DecisionStatus,
+    /// Deterministic sorted list of matched `dry_run = true` rule IDs.
+    pub dry_run_matched_rules: Vec<String>,
+    /// Human approver identity when an `Ask` call was approved with a valid signed decision.
+    pub approved_by: Option<String>,
+    /// JSON-RPC `result` returned by the upstream MCP server when allowed.
+    pub upstream_result: Option<Value>,
+    /// Concise denial explanation when `allowed == false`.
+    pub denial_reason: Option<String>,
+    /// Optional structured machine-readable error code (e.g. `ICY_SEALED_HANDLE_SINK_DENIED`
+    /// or `ICY_CANARY_TRIPPED`).
+    pub error_code: Option<String>,
+    /// Number of distinct secrets sealed into opaque handles on the inbound tool result.
+    pub sealed_handles_count: u32,
+    /// Canary tripwire event when an outbound call tripped a planted canary token.
+    pub canary_tripped: Option<CanaryEvent>,
+    /// Morning Outbox `stage_id` when a timed-out `ASK` was demoted to `staged_actions`.
+    pub stage_id: Option<Uuid>,
+    /// Machine-readable audit reason codes.
+    pub reasons: Vec<String>,
+    /// Total end-to-end gateway latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+/// Strict request payload accepted by `POST /v1/check`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRequest {
+    pub session_id: String,
+    pub agent_id: String,
+    pub namespaced_tool: String,
+    pub args: Value,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// Response payload returned by `POST /v1/check` (never contains plaintext secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResponse {
+    pub call_id: Uuid,
+    pub verdict: Verdict,
+    pub error_code: Option<String>,
+    pub canary_tripped: Option<CanaryEvent>,
+}
+
+/// Tracks active sessions that hold sealed secret handles so `Global`/`Device`/`Agent`/`Session`
+/// freeze commands wipe all affected in-memory handles deterministically.
+#[derive(Debug, Default)]
+struct VaultSessionTracker {
+    sessions: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+impl VaultSessionTracker {
+    fn track(&self, session_id: &str, agent_id: &str) {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(agent_id.to_owned());
+    }
+
+    fn remove_session(&self, session_id: &str) {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(session_id);
+    }
+
+    fn drop_for_freeze(
+        &self,
+        sealed_vault: &SealedVault,
+        local_device_id: &str,
+        scope: &FreezeScope,
+    ) -> usize {
+        let (drop_all, sids_to_drop): (bool, Vec<String>) = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match scope {
+                FreezeScope::Global => (true, guard.drain().map(|(sid, _)| sid).collect()),
+                FreezeScope::Device { device_id } => {
+                    if device_id == local_device_id {
+                        (true, guard.drain().map(|(sid, _)| sid).collect())
+                    } else {
+                        (false, Vec::new())
+                    }
+                }
+                FreezeScope::Agent { agent_id } => {
+                    let matching: Vec<String> = guard
+                        .iter()
+                        .filter(|(_, agents)| agents.contains(agent_id))
+                        .map(|(sid, _)| sid.clone())
+                        .collect();
+                    for sid in &matching {
+                        guard.remove(sid);
+                    }
+                    (false, matching)
+                }
+                FreezeScope::Session { session_id } => {
+                    guard.remove(session_id);
+                    (false, vec![session_id.clone()])
+                }
+            }
+        };
+
+        if drop_all {
+            sealed_vault.drop_all();
+        } else {
+            for sid in &sids_to_drop {
+                sealed_vault.drop_session(sid);
+            }
+        }
+        sids_to_drop.len()
+    }
+}
+
+/// Health snapshot exposed by `GET /healthz`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GatewayHealth {
+    /// Always `"ok"` when the HTTP server is serving.
+    pub status: String,
+    /// Local device identifier.
+    pub device_id: String,
+    /// `true` if any global or scoped freeze is currently active.
+    pub frozen: bool,
+    /// Count of active freeze scopes.
+    pub active_freezes: usize,
+    /// Count of connected MCP upstreams.
+    pub upstreams: usize,
+    /// `true` if outbound WSS relay is currently authenticated and connected.
+    pub relay_connected: bool,
+}
+
+/// Notification broadcast to live `GET /mcp` SSE subscribers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GatewaySseEvent {
+    /// SSE event name (e.g. `"freeze"`, `"pins_refreshed"`).
+    pub event: String,
+    /// JSON payload.
+    pub data: Value,
+}
+
+#[derive(Debug)]
+struct GatewayRelayHandler {
+    device_keypair: DeviceKeyPair,
+    cloud_verifying_key: Option<VerifyingKey>,
+    freeze_latch: Arc<FreezeLatch>,
+    pdp: Arc<PdpEngine>,
+    policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    approvals: Arc<ApprovalController>,
+    leases: Arc<LeaseStore>,
+    sealed_vault: Arc<SealedVault>,
+    vault_sessions: Arc<VaultSessionTracker>,
+    store: SqliteStore,
+    canon: Arc<Ring0Canonicalizer>,
+    upstreams: Arc<UpstreamManager>,
+    pin_updates: Arc<PinUpdateRegistry>,
+    sse_tx: broadcast::Sender<GatewaySseEvent>,
+}
+
+impl RelayHandler for GatewayRelayHandler {
+    fn sign_auth_challenge(&self, device_id: &str, nonce: &[u8; 32]) -> [u8; 64] {
+        sign_auth_challenge(self.device_keypair.signing_key(), device_id, nonce)
+    }
+
+    fn on_approval_decision(&self, frame: CloudToDevice) {
+        let Some(cloud_vk) = &self.cloud_verifying_key else {
+            tracing::warn!(
+                "rejecting incoming ApprovalDecision because no cloud_verifying_key is configured (fail-closed)"
+            );
+            let _ = self.approvals.deny_all_pending_on_disconnect();
+            return;
+        };
+
+        match self
+            .approvals
+            .submit_signed_decision(cloud_vk, &frame, Utc::now())
+        {
+            Ok(resolution) => {
+                tracing::info!(
+                    call_id = %resolution.call_id,
+                    verdict = ?resolution.verdict,
+                    approved_by = ?resolution.approved_by,
+                    reason = ?resolution.reason,
+                    "applied verified cloud ApprovalDecision"
+                );
+            }
+            Err(err) => {
+                // Note: ApprovalController::submit_signed_decision already resolves the targeted
+                // pending waiter fail-closed to Verdict::Deny on bad sig / body_sha256 mismatch /
+                // expired TTL / non-terminal verdict.
+                tracing::warn!(
+                    error = %err,
+                    "rejected invalid or tampered ApprovalDecision fail-closed"
+                );
+            }
+        }
+    }
+
+    fn on_freeze_command(&self, frame: CloudToDevice) {
+        let Some(cloud_vk) = &self.cloud_verifying_key else {
+            tracing::warn!(
+                "rejecting incoming FreezeCommand because no cloud_verifying_key is configured"
+            );
+            return;
+        };
+
+        let (scope, active, issued_at) = match verify_freeze_command_frame(cloud_vk, &frame) {
+            Ok(verified) => verified,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "rejected unverified or tampered FreezeCommand (invalid Ed25519 signature)"
+                );
+                return;
+            }
+        };
+
+        match self
+            .freeze_latch
+            .apply_verified_cloud_command(scope.clone(), active, issued_at)
+        {
+            Ok(notification) => {
+                if active {
+                    let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
+                    let revoked_leases = self.leases.revoke_for_freeze(&scope);
+                    let dropped_vault_sessions = self.vault_sessions.drop_for_freeze(
+                        &self.sealed_vault,
+                        self.device_keypair.device_id(),
+                        &scope,
+                    );
+                    tracing::warn!(
+                        scope = ?scope,
+                        cancelled_pending = cancelled.len(),
+                        revoked_leases,
+                        dropped_vault_sessions,
+                        "applied signed cloud FREEZE, cancelled matching pending approvals, revoked active leases, and dropped sealed vault sessions"
+                    );
+                } else {
+                    tracing::info!(scope = ?scope, "applied signed cloud THAW");
+                }
+                let _ = self.sse_tx.send(GatewaySseEvent {
+                    event: "freeze".to_owned(),
+                    data: serde_json::to_value(&notification).unwrap_or_else(|_| json!({})),
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "rejected cloud FreezeCommand during freeze latch application"
+                );
+            }
+        }
+    }
+
+    fn on_policy_sync(&self, frame: CloudToDevice) {
+        let Some(cloud_vk) = self.cloud_verifying_key else {
+            tracing::warn!(
+                "rejecting incoming PolicySync because no cloud_verifying_key is configured (fail-closed)"
+            );
+            return;
+        };
+
+        // Fast synchronous cryptographic gate before spawning async SymCC verification.
+        if let Err(err) = verify_policy_sync_frame(&cloud_vk, &frame) {
+            tracing::warn!(
+                error = %err,
+                "rejected unverified or tampered PolicySync (invalid Ed25519 signature or body_sha256)"
+            );
+            return;
+        }
+
+        let pdp = Arc::clone(&self.pdp);
+        let policy_sync_lock = Arc::clone(&self.policy_sync_lock);
+        let sse_tx = self.sse_tx.clone();
+        tokio::spawn(async move {
+            let _guard = policy_sync_lock.lock().await;
+            let base_config = pdp.bundle().config.clone();
+            match apply_policy_sync_frame_with_id(&cloud_vk, &base_config, &frame).await {
+                Ok((policy_id, new_bundle)) => match pdp.swap_bundle(new_bundle) {
+                    Ok(()) => {
+                        tracing::info!(
+                            %policy_id,
+                            "atomically swapped live PolicySync bundle after SymCC floor proof"
+                        );
+                        let _ = sse_tx.send(GatewaySseEvent {
+                            event: "policy_sync".to_owned(),
+                            data: json!({ "policy_id": policy_id }),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %policy_id,
+                            error = %err,
+                            "rejected PolicySync during atomic PdpEngine::swap_bundle (existing policy preserved)"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "rejected PolicySync fail-closed during TOML/SymCC verification (existing policy preserved)"
+                    );
+                }
+            }
+        });
+    }
+
+    fn on_pin_approval_decision(&self, frame: CloudToDevice) {
+        let Some(cloud_vk) = self.cloud_verifying_key else {
+            tracing::warn!(
+                "rejecting incoming PinApprovalDecision because no cloud_verifying_key is configured (fail-closed)"
+            );
+            return;
+        };
+        let CloudToDevice::PinApprovalDecision(decision) = frame else {
+            tracing::warn!("unexpected frame routed to on_pin_approval_decision");
+            return;
+        };
+
+        let pin_updates = Arc::clone(&self.pin_updates);
+        let store = self.store.clone();
+        let canon = Arc::clone(&self.canon);
+        let upstreams = Arc::clone(&self.upstreams);
+        let sse_tx = self.sse_tx.clone();
+        tokio::spawn(async move {
+            match apply_pin_approval_decision(
+                &cloud_vk,
+                &pin_updates,
+                &store,
+                &canon,
+                &upstreams,
+                &sse_tx,
+                &decision,
+            )
+            .await
+            {
+                Ok(true) => {
+                    tracing::info!(
+                        pin_request_id = %decision.pin_request_id,
+                        upstream = %decision.upstream,
+                        decided_by = %decision.decided_by,
+                        auth_strength = %decision.auth_strength,
+                        "applied verified remote PinApprovalDecision and unblocked upstream"
+                    );
+                }
+                Ok(false) => {
+                    tracing::info!(
+                        pin_request_id = %decision.pin_request_id,
+                        upstream = %decision.upstream,
+                        decided_by = %decision.decided_by,
+                        "remote PinApprovalDecision explicitly rejected pin update (upstream remains blocked)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        pin_request_id = %decision.pin_request_id,
+                        upstream = %decision.upstream,
+                        error = %err,
+                        "rejected invalid or unauthorized PinApprovalDecision fail-closed"
+                    );
+                }
+            }
+        });
+    }
+
+    fn on_disconnected(&self) {
+        let denied = self.approvals.deny_all_pending_on_disconnect();
+        tracing::warn!(
+            denied_pending = denied.len(),
+            "WSS relay disconnected; failed closed all active pending approvals to Deny"
+        );
+    }
+}
+
+async fn apply_pin_approval_decision(
+    cloud_vk: &VerifyingKey,
+    pin_updates: &PinUpdateRegistry,
+    store: &SqliteStore,
+    canon: &Ring0Canonicalizer,
+    upstreams: &UpstreamManager,
+    sse_tx: &broadcast::Sender<GatewaySseEvent>,
+    decision: &PinApprovalDecision,
+) -> LocalResult<bool> {
+    let pending = pin_updates.get(decision.pin_request_id).ok_or_else(|| {
+        LocalError::Denied(format!(
+            "unknown or already-consumed pin_request_id {}",
+            decision.pin_request_id
+        ))
+    })?;
+
+    let now = Utc::now();
+    verify_pin_approval_decision(&pending.request, decision, cloud_vk, now)?;
+
+    // Consume single-use pending entry ONLY after full cryptographic & auth-strength verification.
+    let Some(consumed) = pin_updates.remove(decision.pin_request_id) else {
+        return Err(LocalError::Denied(format!(
+            "pin_request_id {} was already consumed concurrently",
+            decision.pin_request_id
+        )));
+    };
+
+    if !decision.approved {
+        let _ = sse_tx.send(GatewaySseEvent {
+            event: "pin_update_rejected".to_owned(),
+            data: json!({
+                "pin_request_id": decision.pin_request_id,
+                "upstream": decision.upstream,
+                "decided_by": decision.decided_by,
+            }),
+        });
+        return Ok(false);
+    }
+
+    let mut refreshed_tools = Vec::with_capacity(consumed.candidate_definitions.len());
+    for def in consumed.candidate_definitions {
+        let namespaced = def.namespaced_tool();
+        let (canonical_json, sha256) = def.canonical_pin_digest()?;
+        store
+            .refresh_tool_pin(
+                &def.upstream,
+                &def.name,
+                &namespaced,
+                sha256,
+                &canonical_json,
+            )
+            .await?;
+        let _ = canon.refresh_tool_pin(def.clone(), now)?;
+        upstreams.apply_approved_tool_pin(def, sha256)?;
+        refreshed_tools.push(namespaced);
+    }
+
+    let _ = sse_tx.send(GatewaySseEvent {
+        event: "pin_update_approved".to_owned(),
+        data: json!({
+            "pin_request_id": decision.pin_request_id,
+            "upstream": decision.upstream,
+            "decided_by": decision.decided_by,
+            "auth_strength": decision.auth_strength.as_str(),
+            "refreshed_tools": refreshed_tools,
+        }),
+    });
+
+    Ok(true)
+}
+
+const MAX_COALESCED_EXEC_HISTORY: usize = 1024;
+
+#[derive(Clone, Debug)]
+enum CoalescedExecOutcome {
+    Ok {
+        result: Value,
+        taint_state: TaintState,
+        sealed_handles_count: u32,
+    },
+    Err(String),
+}
+
+#[derive(Debug)]
+struct CoalescedExecSlot {
+    waiters: usize,
+    executor_claimed: bool,
+    tx: watch::Sender<Option<CoalescedExecOutcome>>,
+}
+
+#[derive(Debug, Default)]
+struct CoalescedExecState {
+    in_flight: HashMap<Uuid, CoalescedExecSlot>,
+    completed: HashMap<Uuid, CoalescedExecOutcome>,
+    completed_order: VecDeque<Uuid>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CoalescedExecRegistry {
+    state: Arc<Mutex<CoalescedExecState>>,
+}
+
+enum ExecClaim {
+    AlreadyCompleted(CoalescedExecOutcome),
+    Claimed {
+        tx: watch::Sender<Option<CoalescedExecOutcome>>,
+        rx: watch::Receiver<Option<CoalescedExecOutcome>>,
+    },
+    WaitForResult(watch::Receiver<Option<CoalescedExecOutcome>>),
+}
+
+impl CoalescedExecRegistry {
+    fn join(&self, canonical_call_id: Uuid) -> CoalescedWaiterGuard {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = guard.in_flight.entry(canonical_call_id).or_insert_with(|| {
+            let (tx, _rx) = watch::channel(None);
+            CoalescedExecSlot {
+                waiters: 0,
+                executor_claimed: false,
+                tx,
+            }
+        });
+        slot.waiters += 1;
+        CoalescedWaiterGuard {
+            registry: self.clone(),
+            canonical_call_id,
+        }
+    }
+
+    fn claim_or_subscribe(&self, canonical_call_id: Uuid) -> ExecClaim {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(done) = guard.completed.get(&canonical_call_id).cloned() {
+            return ExecClaim::AlreadyCompleted(done);
+        }
+        let slot = guard.in_flight.entry(canonical_call_id).or_insert_with(|| {
+            let (tx, _rx) = watch::channel(None);
+            CoalescedExecSlot {
+                waiters: 1,
+                executor_claimed: false,
+                tx,
+            }
+        });
+        let rx = slot.tx.subscribe();
+        if !slot.executor_claimed {
+            slot.executor_claimed = true;
+            ExecClaim::Claimed {
+                tx: slot.tx.clone(),
+                rx,
+            }
+        } else {
+            ExecClaim::WaitForResult(rx)
+        }
+    }
+
+    fn complete(
+        &self,
+        canonical_call_id: Uuid,
+        tx: &watch::Sender<Option<CoalescedExecOutcome>>,
+        outcome: CoalescedExecOutcome,
+    ) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_new = !guard.completed.contains_key(&canonical_call_id);
+        guard.completed.insert(canonical_call_id, outcome.clone());
+        if is_new {
+            guard.completed_order.push_back(canonical_call_id);
+            while guard.completed_order.len() > MAX_COALESCED_EXEC_HISTORY {
+                if let Some(oldest) = guard.completed_order.pop_front() {
+                    guard.completed.remove(&oldest);
+                }
+            }
+        }
+        let _ = tx.send(Some(outcome));
+    }
+}
+
+struct CoalescedWaiterGuard {
+    registry: CoalescedExecRegistry,
+    canonical_call_id: Uuid,
+}
+
+impl CoalescedWaiterGuard {
+    fn canonical_call_id(&self) -> Uuid {
+        self.canonical_call_id
+    }
+
+    fn claim_or_subscribe(&self) -> ExecClaim {
+        self.registry.claim_or_subscribe(self.canonical_call_id)
+    }
+}
+
+impl Drop for CoalescedWaiterGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.in_flight.get_mut(&self.canonical_call_id) {
+            slot.waiters = slot.waiters.saturating_sub(1);
+            if slot.waiters == 0 {
+                guard.in_flight.remove(&self.canonical_call_id);
+            }
+        }
+    }
+}
+
+async fn await_exec_outcome(
+    mut rx: watch::Receiver<Option<CoalescedExecOutcome>>,
+) -> CoalescedExecOutcome {
+    loop {
+        if let Some(outcome) = rx.borrow_and_update().clone() {
+            return outcome;
+        }
+        if rx.changed().await.is_err() {
+            if let Some(outcome) = rx.borrow_and_update().clone() {
+                return outcome;
+            }
+            return CoalescedExecOutcome::Err(
+                "coalesced upstream execution channel closed unexpectedly".to_owned(),
+            );
+        }
+    }
+}
+
+/// Complete local MCP security gateway state shared across HTTP/SSE handlers and tests.
+#[derive(Debug)]
+pub struct Gateway {
+    device_id: String,
+    approval_timeout_secs: u64,
+    cloud_verifying_key: Option<VerifyingKey>,
+    freeze_latch: Arc<FreezeLatch>,
+    canon: Arc<Ring0Canonicalizer>,
+    pdp: Arc<PdpEngine>,
+    policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    store: SqliteStore,
+    upstreams: Arc<UpstreamManager>,
+    approvals: Arc<ApprovalController>,
+    leases: Arc<LeaseStore>,
+    pin_updates: Arc<PinUpdateRegistry>,
+    staged_timeout_cache: Mutex<HashMap<Uuid, Uuid>>,
+    intent_compiler: Arc<IntentCompiler>,
+    session_intents: Arc<RwLock<HashMap<String, Arc<CompiledSessionPolicy>>>>,
+    sealed_vault: Arc<SealedVault>,
+    sealed_handles_enabled: bool,
+    allowed_sinks: Arc<AllowedSinks>,
+    canary_engine: Arc<CanaryEngine>,
+    canary_tokens_config: CanaryTokensConfig,
+    vault_sessions: Arc<VaultSessionTracker>,
+    agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
+    coalesced_exec: CoalescedExecRegistry,
+    decider: Arc<dyn SemanticDecider>,
+    relay: RelayHandle,
+    sse_tx: broadcast::Sender<GatewaySseEvent>,
+}
+
+impl Gateway {
+    /// Initializes and starts the local MCP gateway:
+    /// 1. Validates the SymCC-verified [`CompiledPolicyBundle`] via [`PdpEngine::new`],
+    /// 2. Builds [`Ring0Canonicalizer`] with allowed roots, [`UrlGuard`], and [`SpendWindowTracker`],
+    /// 3. Connects all configured `stdio` & `http` MCP upstreams and pins their tool schemas into
+    ///    BOTH `ToolPinRegistry` and `SqliteStore`,
+    /// 4. Starts the outbound WSS relay client if `[cloud] enabled = true`.
+    pub async fn start(
+        bundle: CompiledPolicyBundle,
+        store: SqliteStore,
+        options: GatewayOptions,
+    ) -> LocalResult<(Arc<Self>, GatewayRuntimeHandle)> {
+        let approval_timeout_secs = bundle.config.gateway.approval_timeout_secs;
+        let fatigue_cap_15m = bundle.config.gateway.fatigue_cap_15m;
+        let device_id = options.device_keypair.device_id().to_owned();
+        let cloud_cfg = bundle.config.cloud.clone();
+        let sealed_handles_cfg = bundle.config.sealed_handles.clone();
+        let canary_tokens_config = bundle.config.canary_tokens.clone();
+        let telemetry_cfg = bundle.config.telemetry.clone();
+        let agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>> = bundle
+            .config
+            .agents
+            .iter()
+            .map(|(agent_id, cfg)| (agent_id.clone(), cfg.allowed_upstreams.clone()))
+            .collect();
+
+        let sealed_vault = if sealed_handles_cfg.kinds.is_empty() {
+            Arc::new(SealedVault::new())
+        } else {
+            Arc::new(SealedVault::with_kinds(&sealed_handles_cfg.kinds)?)
+        };
+        let sealed_handles_enabled = sealed_handles_cfg.enabled;
+        let allowed_sinks = Arc::new(AllowedSinks::from_map(sealed_handles_cfg.allowed_sinks));
+        let canary_engine = Arc::new(CanaryEngine::new());
+        let vault_sessions = Arc::new(VaultSessionTracker::default());
+
+        let url_guard = Arc::new(UrlGuard::new(options.url_guard_policy)?);
+        let canon = Arc::new(build_canonicalizer(&bundle, Arc::clone(&url_guard))?);
+
+        let (upstreams, pin_report) = UpstreamManager::connect_all(
+            &bundle.config,
+            Arc::clone(&url_guard),
+            &store,
+            &canon,
+            options.upstream_timeout,
+        )
+        .await?;
+        let upstreams = Arc::new(upstreams);
+        tracing::info!(
+            upstreams = upstreams.upstream_count(),
+            newly_pinned = pin_report.newly_pinned,
+            matched = pin_report.matched,
+            rug_pulls = pin_report.rug_pulls.len(),
+            "connected MCP upstreams and verified tool schema pins"
+        );
+
+        let lease_auth_policy = LeaseAuthPolicy::new(
+            bundle.config.gateway.require_passkey_for_leases,
+            bundle.config.gateway.allow_totp_for_leases,
+        );
+        let pdp = Arc::new(PdpEngine::new(bundle, store.clone())?);
+        let policy_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let freeze_latch = options
+            .freeze_latch
+            .unwrap_or_else(|| Arc::new(FreezeLatch::new()));
+        let approvals = Arc::new(
+            ApprovalController::with_device_id(fatigue_cap_15m, device_id.clone())
+                .with_lease_auth_policy(lease_auth_policy),
+        );
+        let leases = Arc::new(LeaseStore::with_policy(
+            DEFAULT_MAX_LEASES,
+            lease_auth_policy,
+        ));
+        let pin_updates = Arc::new(PinUpdateRegistry::default());
+        let intent_compiler = Arc::new(IntentCompiler::with_defaults()?);
+        let session_intents = Arc::new(RwLock::new(HashMap::new()));
+        let decider: Arc<dyn SemanticDecider> =
+            options.decider.unwrap_or_else(|| Arc::new(NoopDecider));
+        let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+
+        let (relay, relay_task) = match cloud_cfg {
+            Some(cfg) if cfg.enabled => {
+                let mut relay_cfg = RelayClientConfig::new(cfg.relay_url, device_id.clone());
+                if let Some(interval) = options.relay_audit_flush_interval {
+                    relay_cfg.audit_flush_interval = interval;
+                }
+                if let Some(interval) = options.relay_heartbeat_interval {
+                    relay_cfg.heartbeat_interval = interval;
+                }
+                if let Some(max_ms) = options.relay_max_backoff_ms {
+                    relay_cfg.max_backoff_ms = max_ms;
+                }
+
+                let handler = Arc::new(GatewayRelayHandler {
+                    device_keypair: options.device_keypair,
+                    cloud_verifying_key: options.cloud_verifying_key,
+                    freeze_latch: Arc::clone(&freeze_latch),
+                    pdp: Arc::clone(&pdp),
+                    policy_sync_lock: Arc::clone(&policy_sync_lock),
+                    approvals: Arc::clone(&approvals),
+                    leases: Arc::clone(&leases),
+                    sealed_vault: Arc::clone(&sealed_vault),
+                    vault_sessions: Arc::clone(&vault_sessions),
+                    store: store.clone(),
+                    canon: Arc::clone(&canon),
+                    upstreams: Arc::clone(&upstreams),
+                    pin_updates: Arc::clone(&pin_updates),
+                    sse_tx: sse_tx.clone(),
+                });
+                let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
+                (handle, Some(task))
+            }
+            _ => (RelayHandle::disabled(), None),
+        };
+
+        let telemetry_task = TelemetryExporter::spawn_with_options(
+            &telemetry_cfg,
+            store.clone(),
+            options.telemetry_options.unwrap_or_default(),
+        )?;
+
+        let gateway = Arc::new(Self {
+            device_id,
+            approval_timeout_secs,
+            cloud_verifying_key: options.cloud_verifying_key,
+            freeze_latch,
+            canon,
+            pdp,
+            policy_sync_lock,
+            store,
+            upstreams,
+            approvals,
+            leases,
+            pin_updates,
+            staged_timeout_cache: Mutex::new(HashMap::new()),
+            intent_compiler,
+            session_intents,
+            sealed_vault,
+            sealed_handles_enabled,
+            allowed_sinks,
+            canary_engine,
+            canary_tokens_config,
+            vault_sessions,
+            agent_upstream_allowlists,
+            coalesced_exec: CoalescedExecRegistry::default(),
+            decider,
+            relay,
+            sse_tx,
+        });
+
+        if !pin_report.rug_pulls.is_empty() {
+            gateway.emit_pin_diffs_for_report(&pin_report).await;
+        }
+
+        Ok((
+            gateway,
+            GatewayRuntimeHandle {
+                relay_task,
+                telemetry_task,
+            },
+        ))
+    }
+
+    /// Returns a reference to the deterministic [`PdpEngine`].
+    #[must_use]
+    pub fn pdp(&self) -> &Arc<PdpEngine> {
+        &self.pdp
+    }
+
+    /// Strictly verifies a signed [`CloudToDevice::PolicySync`] frame, proves `A(P_new) ⊆ A(π_0)`
+    /// via live `cedar-policy-symcc` + `cvc5`, and atomically swaps the live policy bundle inside
+    /// [`PdpEngine`].
+    ///
+    /// Fails closed (leaving the existing live policy completely untouched) if no cloud verifying
+    /// key is configured, if signature/SHA-256 verification fails, if the TOML is malformed or
+    /// attempts to weaken `default_verdict`, or if any policy violates the offline safety floor.
+    pub async fn apply_policy_sync(&self, frame: &CloudToDevice) -> LocalResult<Uuid> {
+        let cloud_vk = self.cloud_verifying_key.ok_or_else(|| {
+            LocalError::Denied(
+                "PolicySync rejected: no cloud_verifying_key configured (fail-closed)".to_owned(),
+            )
+        })?;
+        let _guard = self.policy_sync_lock.lock().await;
+        let base_config = self.pdp.bundle().config.clone();
+        let (policy_id, new_bundle) =
+            apply_policy_sync_frame_with_id(&cloud_vk, &base_config, frame).await?;
+        self.pdp.swap_bundle(new_bundle)?;
+        tracing::info!(
+            %policy_id,
+            "atomically swapped live PolicySync bundle via Gateway::apply_policy_sync"
+        );
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "policy_sync".to_owned(),
+            data: json!({ "policy_id": policy_id }),
+        });
+        Ok(policy_id)
+    }
+
+    /// Returns the local device identifier.
+    #[must_use]
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Returns the configured approval TTL in seconds.
+    #[must_use]
+    pub fn approval_timeout_secs(&self) -> u64 {
+        self.approval_timeout_secs
+    }
+
+    /// Returns a reference to the backing [`SqliteStore`].
+    #[must_use]
+    pub fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    /// Returns a reference to the shared [`FreezeLatch`].
+    #[must_use]
+    pub fn freeze_latch(&self) -> &Arc<FreezeLatch> {
+        &self.freeze_latch
+    }
+
+    /// Returns a reference to the [`ApprovalController`].
+    #[must_use]
+    pub fn approvals(&self) -> &Arc<ApprovalController> {
+        &self.approvals
+    }
+
+    /// Returns a reference to the bounded runtime [`LeaseStore`].
+    #[must_use]
+    pub fn leases(&self) -> &Arc<LeaseStore> {
+        &self.leases
+    }
+
+    /// Returns a reference to the outbound [`RelayHandle`].
+    #[must_use]
+    pub fn relay(&self) -> &RelayHandle {
+        &self.relay
+    }
+
+    /// Returns a reference to the configured [`SemanticDecider`].
+    #[must_use]
+    pub fn decider(&self) -> &Arc<dyn SemanticDecider> {
+        &self.decider
+    }
+
+    /// Returns a reference to the session-scoped [`SealedVault`].
+    #[must_use]
+    pub fn sealed_vault(&self) -> &Arc<SealedVault> {
+        &self.sealed_vault
+    }
+
+    /// Returns `true` if inbound secret sealing (`[sealed_handles].enabled`) is active.
+    #[must_use]
+    pub fn sealed_handles_enabled(&self) -> bool {
+        self.sealed_handles_enabled
+    }
+
+    /// Returns a reference to the configured [`AllowedSinks`] allowlist.
+    #[must_use]
+    pub fn allowed_sinks(&self) -> &Arc<AllowedSinks> {
+        &self.allowed_sinks
+    }
+
+    /// Returns a reference to the session-scoped [`CanaryEngine`].
+    #[must_use]
+    pub fn canary_engine(&self) -> &Arc<CanaryEngine> {
+        &self.canary_engine
+    }
+
+    /// Returns the configured `[canary_tokens]` settings.
+    #[must_use]
+    pub fn canary_tokens_config(&self) -> &CanaryTokensConfig {
+        &self.canary_tokens_config
+    }
+
+    /// Seeds a synthetic canary token into `session_id` and persists ONLY its SHA-256 digest
+    /// metadata into SQLite (`canary_tokens`). Never writes plaintext canary secrets to disk.
+    pub async fn seed_canary(
+        &self,
+        session_id: &str,
+        kind: CanaryKind,
+        source_path: Option<String>,
+    ) -> Result<SeededCanary, LocalError> {
+        if session_id.trim().is_empty() {
+            return Err(LocalError::Gateway(
+                "seed_canary requires a non-empty session_id".to_owned(),
+            ));
+        }
+        let seeded = self.canary_engine.seed_canary(session_id, kind);
+        let record = CanaryTokenRecord {
+            canary_id: seeded.canary_id.clone(),
+            session_id: session_id.to_owned(),
+            kind: seeded.kind.as_str().to_owned(),
+            value_sha256: seeded.value_sha256,
+            source_path,
+            created_at: Utc::now(),
+            tripped_at: None,
+        };
+        self.store.record_canary_token(&record).await?;
+        Ok(seeded)
+    }
+
+    /// Drops all in-memory sealed secret handles and planted canary tokens for `session_id`,
+    /// zeroizing all stored plaintext secrets in RAM immediately.
+    pub fn reset_session(&self, session_id: &str) {
+        self.sealed_vault.drop_session(session_id);
+        self.canary_engine.drop_session(session_id);
+        self.vault_sessions.remove_session(session_id);
+    }
+
+    /// Returns `true` if a compiled `icy-intent` policy is registered for `session_id`.
+    #[must_use]
+    pub fn has_session_intent(&self, session_id: &str) -> bool {
+        self.session_intents
+            .read()
+            .map(|guard| guard.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// **Session-Start Boundary (`icy-intent`):**
+    /// Parses strict grammar-constrained `IntentIR` JSON from `trusted_input`, formally proves
+    /// containment against BOTH the offline safety floor `π_0` (`A(P_session) ⊆ A(π_0)`) and the
+    /// active `icy.toml` [`CompiledPolicyBundle`] via `cedar-policy-symcc` + `cvc5`, and stores
+    /// the resulting zero-SMT [`CompiledSessionPolicy`] for `session_id`.
+    ///
+    /// Fails closed on session mismatch, malformed/unknown JSON fields, ROPE violations, or any
+    /// widening policy rejected by `cvc5`.
+    pub async fn register_session_intent(
+        &self,
+        session_id: &str,
+        trusted_input: &TrustedPromptInput,
+        intent_ir_json: &str,
+    ) -> Result<BackTranslation, LocalError> {
+        if session_id.trim().is_empty() {
+            return Err(LocalError::from(IntentError::IsolationViolation(
+                "register_session_intent requires a non-empty session_id".to_owned(),
+            )));
+        }
+        if trusted_input.request().session_id() != session_id {
+            return Err(LocalError::from(IntentError::IsolationViolation(format!(
+                "trusted_input session_id '{}' does not match target session_id '{session_id}'",
+                trusted_input.request().session_id()
+            ))));
+        }
+
+        // Run live `cedar-policy-symcc` + `cvc5` containment proofs strictly at session start
+        // with NO lock held across `.await`.
+        let active_bundle = self.pdp.bundle();
+        let compiled = self
+            .intent_compiler
+            .compile_session_from_json(trusted_input, intent_ir_json, Some(&active_bundle))
+            .await?;
+        let back_translation = compiled.back_translation().clone();
+
+        let mut guard = self.session_intents.write().map_err(|_| {
+            LocalError::Gateway("session_intents lock poisoned during registration".to_owned())
+        })?;
+        if guard.contains_key(session_id) {
+            return Err(LocalError::Gateway(format!(
+                "session intent for '{session_id}' is already registered and immutable"
+            )));
+        }
+        guard.insert(session_id.to_owned(), Arc::new(compiled));
+        Ok(back_translation)
+    }
+
+    /// **Sub-Agent Delegation Boundary (`icy-intent`):**
+    /// Compiles a delegated child session's strict `IntentIR` JSON from `trusted_input` and
+    /// formally proves via `cedar-policy-symcc` + `cvc5` that the child policy is contained within
+    /// BOTH `π_0` and the registered parent session policy (`A(P_child) ⊆ A(P_parent)`), then
+    /// stores the zero-SMT [`CompiledSessionPolicy`] for `child_session_id`.
+    ///
+    /// Fails closed if `parent_session_id` is not registered, if IDs collide/mismatch, or if the
+    /// child widens tools, scopes, spend cap, confirmation gates, or ROPE tier.
+    pub async fn register_delegated_session_intent(
+        &self,
+        parent_session_id: &str,
+        child_session_id: &str,
+        trusted_input: &TrustedPromptInput,
+        child_ir_json: &str,
+    ) -> Result<BackTranslation, LocalError> {
+        if parent_session_id.trim().is_empty() || child_session_id.trim().is_empty() {
+            return Err(LocalError::from(IntentError::IsolationViolation(
+                "register_delegated_session_intent requires non-empty parent and child session_ids"
+                    .to_owned(),
+            )));
+        }
+        if parent_session_id == child_session_id {
+            return Err(LocalError::from(IntentError::IsolationViolation(
+                "delegated child_session_id must be distinct from parent_session_id".to_owned(),
+            )));
+        }
+        if trusted_input.request().session_id() != child_session_id {
+            return Err(LocalError::from(IntentError::IsolationViolation(format!(
+                "trusted_input session_id '{}' does not match child_session_id '{child_session_id}'",
+                trusted_input.request().session_id()
+            ))));
+        }
+
+        // Clone parent policy Arc and drop read guard BEFORE awaiting cvc5 containment proofs.
+        let parent_policy = {
+            let guard = self.session_intents.read().map_err(|_| {
+                LocalError::Gateway("session_intents lock poisoned during delegation".to_owned())
+            })?;
+            guard.get(parent_session_id).cloned().ok_or_else(|| {
+                LocalError::from(IntentError::Validation(format!(
+                    "parent session intent '{parent_session_id}' is not registered"
+                )))
+            })?
+        };
+
+        let child_ir = parse_intent_ir_json(child_ir_json)?;
+        let compiled = self
+            .intent_compiler
+            .compile_delegated_session(trusted_input, &child_ir, &parent_policy)
+            .await?;
+        let back_translation = compiled.back_translation().clone();
+
+        let mut guard = self.session_intents.write().map_err(|_| {
+            LocalError::Gateway("session_intents lock poisoned during delegation".to_owned())
+        })?;
+        if guard.contains_key(child_session_id) {
+            return Err(LocalError::Gateway(format!(
+                "session intent for '{child_session_id}' is already registered and immutable"
+            )));
+        }
+        guard.insert(child_session_id.to_owned(), Arc::new(compiled));
+        Ok(back_translation)
+    }
+
+    /// Subscribes to live gateway SSE events.
+    #[must_use]
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<GatewaySseEvent> {
+        self.sse_tx.subscribe()
+    }
+
+    /// Returns current gateway health metadata for `GET /healthz`.
+    #[must_use]
+    pub fn health(&self) -> GatewayHealth {
+        let active = self.freeze_latch.active_entries();
+        GatewayHealth {
+            status: "ok".to_owned(),
+            device_id: self.device_id.clone(),
+            frozen: !active.is_empty(),
+            active_freezes: active.len(),
+            upstreams: self.upstreams.upstream_count(),
+            relay_connected: self.relay.is_connected(),
+        }
+    }
+
+    /// Applies a local freeze or thaw command, cancelling affected pending approvals, revoking
+    /// active runtime leases, and dropping affected sealed vault sessions on freeze.
+    pub async fn apply_local_freeze(
+        &self,
+        scope: FreezeScope,
+        active: bool,
+        source: FreezeSource,
+    ) -> LocalResult<FreezeNotification> {
+        let notification =
+            self.freeze_latch
+                .apply_local(scope.clone(), active, source, Utc::now())?;
+        if active {
+            let _ = self.approvals.deny_all_pending_for_freeze(&scope);
+            let _ = self.leases.revoke_for_freeze(&scope);
+            let _ =
+                self.vault_sessions
+                    .drop_for_freeze(&self.sealed_vault, &self.device_id, &scope);
+        }
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "freeze".to_owned(),
+            data: serde_json::to_value(&notification).unwrap_or_else(|_| json!({})),
+        });
+        Ok(notification)
+    }
+
+    /// Re-verifies all upstream MCP tool schema pins against BOTH `SqliteStore` and
+    /// `ToolPinRegistry` without overwriting pins (detecting any v1→v2 rug pull).
+    ///
+    /// Whenever rug-pull / schema drift is detected on an upstream, registers a canonical
+    /// ASPI-safe [`PinDiffRequest`] and dispatches `DeviceToCloud::PinDiffRequest` over WSS.
+    pub async fn verify_pins(&self) -> LocalResult<PinSyncReport> {
+        let report = self
+            .upstreams
+            .verify_all_pins(&self.store, &self.canon)
+            .await?;
+        if !report.rug_pulls.is_empty() {
+            self.emit_pin_diffs_for_report(&report).await;
+        }
+        Ok(report)
+    }
+
+    /// Lists all currently pending remote [`PinDiffRequest`]s awaiting signed Passkey/TOTP
+    /// [`PinApprovalDecision`] frames from `icy-cloud`.
+    #[must_use]
+    pub fn pending_pin_requests(&self) -> Vec<PinDiffRequest> {
+        self.pin_updates.list()
+    }
+
+    /// Strictly verifies and applies a signed [`PinApprovalDecision`] against pending remote
+    /// pin-update requests, updating `tool_schema_pins` in SQLite and unblocking the upstream
+    /// without requiring local `icy pin refresh`.
+    ///
+    /// Returns `Ok(true)` if approved and applied, `Ok(false)` if validly rejected, or `Err`
+    /// (fail-closed) if signature, `auth_strength`, expiry, or `new_bundle_sha256` fails.
+    pub async fn handle_pin_approval_decision(
+        &self,
+        decision: &PinApprovalDecision,
+    ) -> LocalResult<bool> {
+        let cloud_vk = self.cloud_verifying_key.ok_or_else(|| {
+            LocalError::Denied(
+                "PinApprovalDecision rejected: no cloud_verifying_key configured (fail-closed)"
+                    .to_owned(),
+            )
+        })?;
+        apply_pin_approval_decision(
+            &cloud_vk,
+            &self.pin_updates,
+            &self.store,
+            &self.canon,
+            &self.upstreams,
+            &self.sse_tx,
+            decision,
+        )
+        .await
+    }
+
+    async fn emit_pin_diffs_for_report(&self, report: &PinSyncReport) {
+        let mut affected_upstreams = HashSet::new();
+        for rp in &report.rug_pulls {
+            if let Some((upstream, _)) = split_namespaced_tool(&rp.namespaced_tool) {
+                affected_upstreams.insert(upstream.to_owned());
+            }
+        }
+        if affected_upstreams.is_empty() {
+            return;
+        }
+
+        let all_pins = match self.store.list_tool_pins().await {
+            Ok(pins) => pins,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to list SQLite tool_schema_pins while building PinDiffRequest"
+                );
+                return;
+            }
+        };
+
+        let now = Utc::now();
+        for upstream in affected_upstreams {
+            let prev_for_upstream: BTreeMap<String, icy_store_sqlite::ToolSchemaPin> = all_pins
+                .iter()
+                .filter(|p| p.upstream == upstream)
+                .map(|p| (p.namespaced_tool.clone(), p.clone()))
+                .collect();
+            let observed = self.upstreams.discovered_tools_for_upstream(&upstream);
+            match build_pin_diff_request(
+                &upstream,
+                &prev_for_upstream,
+                &observed,
+                DEFAULT_PIN_DIFF_TTL_SECS,
+                now,
+            ) {
+                Ok(Some(pending)) => {
+                    let req = self.pin_updates.register(pending);
+                    tracing::info!(
+                        pin_request_id = %req.pin_request_id,
+                        upstream = %req.upstream,
+                        changed = req.changed_schemas.len(),
+                        added = req.added_tools.len(),
+                        removed = req.removed_tools.len(),
+                        "registered canonical PinDiffRequest and dispatching to cloud relay"
+                    );
+                    self.relay.send_pin_diff_request(req);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        upstream = %upstream,
+                        error = %err,
+                        "failed to build PinDiffRequest for rug-pulled upstream"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Explicitly rotates pinned MCP tool schema SHA-256 digests (`icy pin refresh`).
+    pub async fn refresh_pins(&self) -> LocalResult<PinRefreshReport> {
+        let report = self
+            .upstreams
+            .refresh_all_pins(&self.store, &self.canon)
+            .await?;
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "pins_refreshed".to_owned(),
+            data: serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+        });
+        Ok(report)
+    }
+
+    /// Re-verifies upstream tool pins and returns all non-rug-pulled namespaced tools for
+    /// MCP `tools/list`.
+    pub async fn list_tools(&self) -> Vec<McpListedTool> {
+        if let Err(err) = self.verify_pins().await {
+            tracing::warn!(error = %err, "upstream tool pin verification failed during tools/list");
+        }
+        self.upstreams.list_pinned_tools()
+    }
+
+    /// Returns whether `agent_id` is permitted to invoke `upstream` under its configured
+    /// `[agents.<agent_id>].allowed_upstreams` allowlist. Unconfigured agents have no restriction.
+    #[must_use]
+    pub fn is_upstream_allowed(&self, agent_id: &str, upstream: &str) -> bool {
+        match self.agent_upstream_allowlists.get(agent_id) {
+            None | Some(None) => true,
+            Some(Some(allowed)) => allowed.iter().any(|name| name == upstream),
+        }
+    }
+
+    /// Re-verifies upstream tool pins and returns tools filtered by
+    /// `[agents.<agent_id>].allowed_upstreams`.
+    pub async fn list_tools_for_agent(&self, agent_id: &str) -> Vec<McpListedTool> {
+        let all = self.list_tools().await;
+        if !matches!(self.agent_upstream_allowlists.get(agent_id), Some(Some(_))) {
+            return all;
+        }
+        all.into_iter()
+            .filter(|tool| {
+                split_namespaced_tool(&tool.name)
+                    .is_some_and(|(upstream, _)| self.is_upstream_allowed(agent_id, upstream))
+            })
+            .collect()
+    }
+
+    /// Executes the complete fail-closed hot-path pipeline for a validated MCP `tools/call`.
+    pub async fn handle_tool_call(&self, input: ToolCallInput) -> ToolCallOutcome {
+        let started = Instant::now();
+        let call_id = Uuid::now_v7();
+        let received_at = Utc::now();
+
+        let Some(tool_call) = input.validated_frame.tool_call.clone() else {
+            return self
+                .finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    "unknown__invalid",
+                    [0u8; 32],
+                    "missing tools/call parameters".to_owned(),
+                    vec!["invalid_tools_call".to_owned()],
+                    None,
+                    None,
+                    started,
+                )
+                .await;
+        };
+
+        let namespaced_tool = tool_call.name.clone();
+        let fallback_args_sha =
+            canonical_json_sha256(&Value::Object(tool_call.arguments.clone())).unwrap_or([0u8; 32]);
+
+        // ---------------------------------------------------------------------
+        // STEP 1: Freeze Latch Check (BEFORE canonicalization or upstream call)
+        // ---------------------------------------------------------------------
+        if let Some(freeze_match) =
+            self.freeze_latch
+                .check(&self.device_id, &input.agent_id, &input.session_id)
+        {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            return self
+                .finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    &namespaced_tool,
+                    fallback_args_sha,
+                    freeze_match.reason(),
+                    vec!["freeze_latch_active".to_owned()],
+                    Some("ICY_FROZEN".to_owned()),
+                    None,
+                    started,
+                )
+                .await;
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 1b: Canary Token Egress Scan (right after Freeze, BEFORE Cedar/PDP)
+        // ---------------------------------------------------------------------
+        let serialized_args = serde_json::to_string(&tool_call.arguments).unwrap_or_default();
+        if let Some(canary_ev) =
+            self.canary_engine
+                .scan_egress(&input.session_id, &namespaced_tool, &serialized_args)
+        {
+            return self
+                .handle_canary_tripped(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    &namespaced_tool,
+                    fallback_args_sha,
+                    canary_ev,
+                    started,
+                )
+                .await;
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 2: Namespaced `{upstream}__{tool}` Resolution & Upstream Lookup
+        // ---------------------------------------------------------------------
+        let Some((upstream_name, raw_tool_name)) = split_namespaced_tool(&namespaced_tool) else {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            return self
+                .finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    &namespaced_tool,
+                    fallback_args_sha,
+                    format!(
+                        "tool name '{namespaced_tool}' must be namespaced as '<upstream>__<tool>'"
+                    ),
+                    vec!["invalid_namespaced_tool".to_owned()],
+                    None,
+                    None,
+                    started,
+                )
+                .await;
+        };
+
+        // Enforce per-agent `[agents.<agent_id>].allowed_upstreams` allowlist fail-closed.
+        if !self.is_upstream_allowed(&input.agent_id, upstream_name) {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            return self
+                .finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    &namespaced_tool,
+                    fallback_args_sha,
+                    format!(
+                        "agent '{}' is not allowed to access upstream '{}'",
+                        input.agent_id, upstream_name
+                    ),
+                    vec![
+                        ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned(),
+                        format!("disallowed_upstream:{upstream_name}"),
+                    ],
+                    Some(ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned()),
+                    None,
+                    started,
+                )
+                .await;
+        }
+
+        if self.upstreams.upstream_transport(upstream_name).is_none() {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            return self
+                .finish_early_deny(
+                    call_id,
+                    &input.session_id,
+                    &input.agent_id,
+                    input.task_id.as_deref(),
+                    &namespaced_tool,
+                    fallback_args_sha,
+                    format!("unknown MCP upstream '{upstream_name}'"),
+                    vec!["unknown_upstream".to_owned()],
+                    None,
+                    None,
+                    started,
+                )
+                .await;
+        }
+
+        let extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
+        let discovered = self.upstreams.get_tool(&namespaced_tool);
+
+        // Enforce per-upstream allowed_roots isolation before combined Ring-0 canonicalization.
+        let mut upstream_fs_violation: Option<String> = None;
+        if !extracted.candidate_paths.is_empty()
+            && let Some(upstream_fs) = self.upstreams.upstream_fs_confinement(upstream_name)
+        {
+            for raw_path in &extracted.candidate_paths {
+                if let Err(err) = upstream_fs.resolve_path(raw_path) {
+                    upstream_fs_violation = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 3: Ring-0 Canonicalization & MCP Tool Pin Verification
+        // ---------------------------------------------------------------------
+        let canon_req = CanonRequest {
+            call_id: Some(call_id),
+            session_id: input.session_id.clone(),
+            agent_id: input.agent_id.clone(),
+            user_id: input.user_id.clone(),
+            upstream: upstream_name.to_owned(),
+            tool: raw_tool_name.to_owned(),
+            raw_jsonrpc_frame: Some(input.raw_frame),
+            raw_args_json: None,
+            tool_definition: discovered.as_ref().map(|d| d.definition.clone()),
+            candidate_paths: extracted.candidate_paths.clone(),
+            candidate_urls: extracted.candidate_urls.clone(),
+            raw_money_json: extracted.raw_money_json.clone(),
+            spend_payee: extracted.spend_payee.clone(),
+            spend_idempotency_key: extracted.spend_idempotency_key.clone(),
+            git_branch: extracted.git_branch.clone(),
+            email_recipients: extracted.email_recipients.clone(),
+            received_at: Some(received_at),
+        };
+
+        let canon_outcome = self.canon.canonicalize_call(&canon_req).await;
+        let mut call = canon_outcome.call;
+        if call.task_id.is_none() {
+            call.task_id = input.task_id.clone();
+        }
+        let mut ring0_verdict = canon_outcome.verdict;
+        let mut reasons: Vec<String> = canon_outcome
+            .reasons
+            .iter()
+            .map(|r| format!("ring0:{}:{}", r.code, r.detail))
+            .collect();
+
+        if let Some(rp) = discovered.as_ref().and_then(|d| d.rug_pull.as_ref()) {
+            ring0_verdict = ring0_verdict.compose(Verdict::Deny);
+            reasons.push(format!(
+                "ring0:mcp_tool_rug_pull:tool '{}' mutated from pinned digest",
+                rp.namespaced_tool
+            ));
+        }
+        if let Some(fs_err) = upstream_fs_violation {
+            ring0_verdict = ring0_verdict.compose(Verdict::Deny);
+            reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+
+        if ring0_verdict == Verdict::Deny {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let taint_state = self
+                .store
+                .get_session_taint(&call.session_id)
+                .await
+                .unwrap_or_else(|_| TaintState::clean());
+            let (shadow_jev_probs, shadow_second_judge) = if self.decider.is_shadow_mode() {
+                let shadow_pdp = PdpDecision {
+                    ring0_verdict: Verdict::Deny,
+                    pdp_verdict: Verdict::Deny,
+                    final_verdict: Verdict::Deny,
+                    ask_mode: None,
+                    decision_status: DecisionStatus::Denied,
+                    dry_run_matched_rules: Vec::new(),
+                    taint_state: taint_state.clone(),
+                    provenance: Vec::new(),
+                    reasons: reasons.clone(),
+                    triggered_temporal_rules: Vec::new(),
+                    spend_exceeded: false,
+                    new_payee: false,
+                    latency_us: 0,
+                };
+                match self.decider.evaluate(&call, &shadow_pdp).await {
+                    Ok(dec_out) => {
+                        reasons.push("decider_shadow_observed".to_owned());
+                        if let Some(sjv) = dec_out.second_judge_verdict {
+                            reasons.push(format!("decider_shadow_second_judge:{sjv:?}"));
+                        }
+                        (dec_out.jev_probs, dec_out.second_judge_verdict)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "shadow semantic decider failed on Ring-0 Deny call"
+                        );
+                        reasons.push(format!("decider_shadow_error:{err}"));
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            let denial = reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "denied at Ring-0 canonicalization".to_owned());
+            return self
+                .commit_and_return(
+                    &call,
+                    extracted.primary_target,
+                    false,
+                    ring0_verdict,
+                    Verdict::Deny,
+                    shadow_jev_probs,
+                    shadow_second_judge,
+                    Verdict::Deny,
+                    Some(DecisionStatus::Denied),
+                    Vec::new(),
+                    None,
+                    taint_state,
+                    None,
+                    Some(denial),
+                    None,
+                    0,
+                    None,
+                    reasons,
+                    started,
+                )
+                .await;
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 4: Policy Evaluation (`icy-pdp` — ZERO hot-path SMT)
+        // ---------------------------------------------------------------------
+        let mut pdp_req = PdpRequest::new(call.clone(), ring0_verdict);
+        if let Some(uid) = &input.user_id {
+            pdp_req = pdp_req.with_user_id(uid.clone());
+        }
+        if let Some(payee) = &extracted.spend_payee {
+            pdp_req = pdp_req.with_payee(payee.clone());
+        }
+        if !extracted.memory_keys_read.is_empty() {
+            pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
+        }
+
+        let mut pdp_decision = match self.pdp.evaluate(&pdp_req).await {
+            Ok(dec) => dec,
+            Err(err) => {
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                let taint_state = self
+                    .store
+                    .get_session_taint(&call.session_id)
+                    .await
+                    .unwrap_or_else(|_| TaintState::clean());
+                let reason = format!("pdp_error:{err}");
+                reasons.push(reason.clone());
+                return self
+                    .commit_and_return(
+                        &call,
+                        extracted.primary_target,
+                        false,
+                        ring0_verdict,
+                        Verdict::Deny,
+                        None,
+                        None,
+                        Verdict::Deny,
+                        Some(DecisionStatus::ErroredFailClosed),
+                        Vec::new(),
+                        None,
+                        taint_state,
+                        None,
+                        Some(reason),
+                        None,
+                        0,
+                        None,
+                        reasons,
+                        started,
+                    )
+                    .await;
+            }
+        };
+
+        let mut pdp_verdict = pdp_decision.pdp_verdict;
+        reasons.extend(pdp_decision.reasons.iter().cloned());
+
+        // ---------------------------------------------------------------------
+        // STEP 4b: Compiled Session Intent Policy (`icy-intent` — synchronous, ZERO SMT)
+        // ---------------------------------------------------------------------
+        let session_intent = match self.session_intents.read() {
+            Ok(guard) => guard.get(&call.session_id).cloned(),
+            Err(_) => {
+                pdp_verdict = pdp_verdict.compose(Verdict::Deny);
+                reasons.push("intent:session_store_lock_poisoned".to_owned());
+                None
+            }
+        };
+        if let Some(intent_policy) = session_intent {
+            let cedar_ctx = CedarEvalContext {
+                scope_verified: call.scope_verified,
+                taint_untrusted: pdp_decision.taint_state.trust == TrustLevel::Untrusted,
+                taint_sensitive: pdp_decision.taint_state.sens == SensitivityLevel::Sensitive,
+                rule_of_two: pdp_decision.taint_state.violates_rule_of_two(),
+                spend_exceeded: pdp_decision.spend_exceeded,
+                new_payee: pdp_decision.new_payee,
+                temporal_triggered: !pdp_decision.triggered_temporal_rules.is_empty(),
+                agent_id: call.agent_id.clone(),
+            };
+
+            let mut recipients: Vec<&str> = extracted
+                .email_recipients
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if let Some(payee) = extracted.spend_payee.as_deref()
+                && !recipients.contains(&payee)
+            {
+                recipients.push(payee);
+            }
+
+            let eval_result = if recipients.is_empty() {
+                intent_policy.evaluate_call(&call, &cedar_ctx, None)
+            } else {
+                let mut combined_verdict = Verdict::Allow;
+                let mut combined_confirm = false;
+                let mut combined_reasons = Vec::new();
+                let mut first_err: Option<IntentError> = None;
+                for recip in recipients {
+                    match intent_policy.evaluate_call(&call, &cedar_ctx, Some(recip)) {
+                        Ok(out) => {
+                            combined_verdict = combined_verdict.compose(out.verdict);
+                            combined_confirm |= out.requires_confirmation;
+                            combined_reasons.extend(out.reasons);
+                        }
+                        Err(err) => {
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(SessionEvalOutcome {
+                        verdict: combined_verdict,
+                        requires_confirmation: combined_confirm,
+                        reasons: combined_reasons,
+                    }),
+                }
+            };
+
+            match eval_result {
+                Ok(intent_outcome) => {
+                    pdp_verdict = pdp_verdict.compose(intent_outcome.verdict);
+                    for r in intent_outcome.reasons {
+                        reasons.push(format!("intent:{r}"));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %call.session_id,
+                        call_id = %call.call_id,
+                        error = %err,
+                        "compiled session intent evaluation failed; failing closed to Deny"
+                    );
+                    pdp_verdict = pdp_verdict.compose(Verdict::Deny);
+                    reasons.push(format!("intent:eval_error:{err}"));
+                }
+            }
+        }
+
+        let mut composed = Verdict::compose(ring0_verdict, pdp_verdict);
+        pdp_decision.pdp_verdict = pdp_verdict;
+        pdp_decision.final_verdict = composed;
+
+        // ---------------------------------------------------------------------
+        // STEP 5: Optional Semantic Decider Hook (`max(ring0, pdp, decider)`)
+        // ---------------------------------------------------------------------
+        let mut jev_probs: Option<BTreeMap<String, f64>> = None;
+        let mut second_judge_verdict: Option<Verdict> = None;
+        let decider_shadow_mode = self.decider.is_shadow_mode();
+        let mut decider_escalated_ask = false;
+
+        if composed != Verdict::Deny || decider_shadow_mode {
+            match self.decider.evaluate(&call, &pdp_decision).await {
+                Ok(dec_out) => {
+                    jev_probs = dec_out.jev_probs;
+                    if decider_shadow_mode {
+                        reasons.push("decider_shadow_observed".to_owned());
+                        if let Some(sjv) = dec_out.second_judge_verdict {
+                            reasons.push(format!("decider_shadow_second_judge:{sjv:?}"));
+                            // Persist `second_judge_verdict` into `AuditRow` whenever it preserves
+                            // strict `AuditRow::verify_monotonicity` (`final_verdict >= floor`);
+                            // higher shadow verdicts stay recorded in `reasons` / `events`.
+                            if sjv <= composed {
+                                second_judge_verdict = Some(sjv);
+                            }
+                        }
+                        // Shadow mode NEVER escalates `ring0.compose(pdp)`, NEVER weakens
+                        // deterministic Ring-0/PDP `Ask`/`Deny`, and NEVER pauses sessions.
+                        composed = Verdict::compose(ring0_verdict, pdp_verdict);
+                    } else {
+                        let effective_decider = dec_out
+                            .verdict
+                            .compose(dec_out.second_judge_verdict.unwrap_or(Verdict::Allow));
+                        if effective_decider >= Verdict::Ask {
+                            decider_escalated_ask = true;
+                        }
+                        composed = Verdict::compose_pipeline(
+                            ring0_verdict,
+                            pdp_verdict,
+                            effective_decider,
+                        );
+                        second_judge_verdict = dec_out.second_judge_verdict;
+
+                        if let Some(storm_reason) = dec_out.storm_signal {
+                            let _ = self.approvals.trigger_decider_storm(
+                                &call.session_id,
+                                &storm_reason,
+                                Utc::now(),
+                            );
+                            self.relay
+                                .send_session_paused(call.session_id.clone(), storm_reason.clone());
+                            reasons.push(format!("decider_storm_paused:{storm_reason}"));
+                            composed = Verdict::Deny;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if decider_shadow_mode {
+                        tracing::warn!(
+                            error = %err,
+                            "shadow semantic decider failed; retaining deterministic Ring-0 + PDP verdict"
+                        );
+                        reasons.push(format!("decider_shadow_error:{err}"));
+                    } else {
+                        tracing::warn!(error = %err, "semantic decider failed; failing closed to Ask");
+                        reasons.push(format!("decider_error_fail_closed:{err}"));
+                        decider_escalated_ask = true;
+                        composed = composed.compose(Verdict::Ask);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 6: Approval Controller (`icy-approve`) + Runtime LeaseStore
+        // ---------------------------------------------------------------------
+        let mut allowed = false;
+        let mut approved_by: Option<String> = None;
+        let mut denial_reason: Option<String> = None;
+        let mut step6_error_code: Option<String> = None;
+        let mut staged_id: Option<Uuid> = None;
+        let mut coalesced_exec_guard: Option<CoalescedWaiterGuard> = None;
+        let mut final_verdict: Verdict;
+
+        match composed {
+            Verdict::Allow => match self.approvals.is_session_paused(&call.session_id) {
+                Ok(false) => {
+                    allowed = true;
+                    final_verdict = Verdict::Allow;
+                }
+                Ok(true) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    final_verdict = Verdict::Deny;
+                    reasons.push("session_paused_fail_closed".to_owned());
+                    denial_reason = Some(
+                        "session is auto-paused due to prior fatigue cap or decider storm"
+                            .to_owned(),
+                    );
+                }
+                Err(err) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    final_verdict = Verdict::Deny;
+                    reasons.push("approval_state_error".to_owned());
+                    denial_reason = Some(format!("approval state error (fail-closed): {err}"));
+                }
+            },
+            Verdict::Deny => {
+                // Leases are NEVER consulted on Verdict::Deny (monotone floor).
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                final_verdict = Verdict::Deny;
+                denial_reason = Some(
+                    reasons
+                        .iter()
+                        .rev()
+                        .find(|r| !r.starts_with("decider_shadow_"))
+                        .cloned()
+                        .or_else(|| reasons.last().cloned())
+                        .unwrap_or_else(|| "denied by policy".to_owned()),
+                );
+            }
+            Verdict::Ask => {
+                // Re-check freeze latch after Step 5's async decider boundary and before
+                // consulting runtime leases (closes TOCTOU window during freeze application).
+                if let Some(freeze_match) =
+                    self.freeze_latch
+                        .check(&self.device_id, &call.agent_id, &call.session_id)
+                {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    final_verdict = Verdict::Deny;
+                    reasons.push("freeze_latch_active".to_owned());
+                    denial_reason = Some(freeze_match.reason());
+                } else {
+                    match self.approvals.is_session_paused(&call.session_id) {
+                        Ok(true) => {
+                            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                            final_verdict = Verdict::Deny;
+                            reasons.push("session_paused_fail_closed".to_owned());
+                            denial_reason = Some(
+                                "session is auto-paused due to prior fatigue cap or decider storm"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                            final_verdict = Verdict::Deny;
+                            reasons.push("approval_state_error".to_owned());
+                            denial_reason =
+                                Some(format!("approval state error (fail-closed): {err}"));
+                        }
+                        Ok(false) => {
+                            // Consult bounded verified runtime leases ONLY on `Verdict::Ask`
+                            // when active `icy-decider` did NOT flag an anomaly escalation or
+                            // fail-closed error (pre-existing leases must never swallow semantic
+                            // anomaly prompts).
+                            let lease_match = if decider_escalated_ask {
+                                None
+                            } else {
+                                self.leases.try_consume_lease(
+                                    &call.session_id,
+                                    &call.agent_id,
+                                    &call,
+                                    &pdp_decision.taint_state,
+                                    Utc::now(),
+                                )
+                            };
+                            if let Some(m) = lease_match {
+                                allowed = true;
+                                approved_by =
+                                    Some(format!("lease:{}:{}", m.approved_by, m.grant_id));
+                                // Preserve strict AuditRow monotonicity:
+                                // final_verdict >= max(ring0, pdp, second_judge) == Ask.
+                                final_verdict = composed;
+                                reasons.push(format!("approval_lease_matched:{}", m.grant_id));
+                            } else if pdp_decision.is_staged_ask() && !decider_escalated_ask {
+                                // Rule-of-Two `rule_of_two_mode = "stage"`: queue asynchronously
+                                // into the Morning Outbox (`staged_actions`) without holding for
+                                // live approval or counting against `fatigue_cap_15m`.
+                                let now = Utc::now();
+                                let redact_fields = self
+                                    .pdp
+                                    .bundle()
+                                    .config
+                                    .sealed_handles
+                                    .redact_fields
+                                    .clone();
+                                let body_sha_res = build_approval_event(
+                                    &call,
+                                    pdp_decision.provenance.clone(),
+                                    pdp_decision.taint_state.clone(),
+                                    self.approval_timeout_secs,
+                                    now,
+                                )
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut ev| {
+                                    if !redact_fields.is_empty() {
+                                        let redacted = redact_canonical_diff(
+                                            &ev.canonical_diff,
+                                            &redact_fields,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        ev.canonical_diff = redacted.diff;
+                                        ev.body_sha256 = compute_approval_body_sha256(
+                                            &ev.canonical_diff,
+                                            &ev.provenance,
+                                            &ev.taint_state,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    }
+                                    Ok(ev.body_sha256)
+                                });
+                                match body_sha_res {
+                                    Ok(body_sha256) => {
+                                        match self
+                                            .stage_action_with_reason(
+                                                call_id,
+                                                &call,
+                                                body_sha256,
+                                                "rule_of_two_staged",
+                                            )
+                                            .await
+                                        {
+                                            Ok(sid) => {
+                                                final_verdict = composed;
+                                                staged_id = Some(sid);
+                                                step6_error_code =
+                                                    Some(ERROR_CODE_ACTION_STAGED.to_owned());
+                                                reasons.push(format!("rule_of_two_staged:{sid}"));
+                                                denial_reason = Some(format!(
+                                                    "Rule-of-Two escalation staged in Morning Outbox (stage_id={sid})"
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                final_verdict = Verdict::Deny;
+                                                let msg = format!(
+                                                    "failed to stage Rule-of-Two action (fail-closed): {err}"
+                                                );
+                                                reasons.push("stage_persist_error".to_owned());
+                                                denial_reason = Some(msg);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        final_verdict = Verdict::Deny;
+                                        reasons.push("stage_redaction_error".to_owned());
+                                        denial_reason = Some(format!(
+                                            "failed to prepare staged canonical diff (fail-closed): {err}"
+                                        ));
+                                    }
+                                }
+                            } else if self.cloud_verifying_key.is_none() {
+                                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                                final_verdict = Verdict::Deny;
+                                let msg =
+                                    "approval required (Ask) but no cloud_verifying_key is configured; failing closed to Deny"
+                                        .to_owned();
+                                reasons.push("missing_cloud_verifying_key".to_owned());
+                                denial_reason = Some(msg);
+                            } else if !self.relay.is_connected() {
+                                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                                final_verdict = Verdict::Deny;
+                                let msg =
+                                "approval required (Ask) but outbound WSS relay is disconnected; failing closed to Deny"
+                                    .to_owned();
+                                reasons.push("relay_disconnected".to_owned());
+                                denial_reason = Some(msg);
+                            } else {
+                                let now = Utc::now();
+                                let redact_fields = self
+                                    .pdp
+                                    .bundle()
+                                    .config
+                                    .sealed_handles
+                                    .redact_fields
+                                    .clone();
+                                let prepared_event = build_approval_event(
+                                    &call,
+                                    pdp_decision.provenance.clone(),
+                                    pdp_decision.taint_state.clone(),
+                                    self.approval_timeout_secs,
+                                    now,
+                                )
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut ev| {
+                                    if !redact_fields.is_empty() {
+                                        let redacted = redact_canonical_diff(
+                                            &ev.canonical_diff,
+                                            &redact_fields,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        ev.canonical_diff = redacted.diff;
+                                        ev.body_sha256 = compute_approval_body_sha256(
+                                            &ev.canonical_diff,
+                                            &ev.provenance,
+                                            &ev.taint_state,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    }
+                                    Ok(ev)
+                                });
+                                let reg_result = match prepared_event {
+                                    Ok(ev) => self.approvals.register_pending_with_key(
+                                        &call.session_id,
+                                        &call.agent_id,
+                                        ev,
+                                        CoalesceKey::from_canonical_call(&call),
+                                        now,
+                                    ),
+                                    Err(err) => Err(icy_approve::ApproveError::InvalidInput(err)),
+                                };
+                                match reg_result {
+                                    Ok(RegisterOutcome::PauseSession {
+                                        summary,
+                                        newly_paused,
+                                        session_paused_frame,
+                                        ..
+                                    }) => {
+                                        if newly_paused
+                                            && let DeviceToCloud::SessionPaused {
+                                                session_id,
+                                                reason,
+                                            } = session_paused_frame
+                                        {
+                                            self.relay.send_session_paused(session_id, reason);
+                                        }
+                                        final_verdict = Verdict::Deny;
+                                        reasons.push("fatigue_cap_session_paused".to_owned());
+                                        denial_reason = Some(summary);
+                                    }
+                                    Ok(RegisterOutcome::Pending { event, .. }) => {
+                                        let event_body_sha256 = event.body_sha256;
+                                        let guard = self.coalesced_exec.join(call_id);
+                                        // Close race window if a freeze arrived concurrently before dispatch.
+                                        if let Some(freeze_match) = self.freeze_latch.check(
+                                            &self.device_id,
+                                            &call.agent_id,
+                                            &call.session_id,
+                                        ) {
+                                            let _ = self
+                                                .approvals
+                                                .deny_all_pending_for_freeze(&freeze_match.scope);
+                                            final_verdict = Verdict::Deny;
+                                            reasons.push("freeze_latch_active".to_owned());
+                                            denial_reason = Some(freeze_match.reason());
+                                        } else if let Err(send_err) =
+                                            self.relay.send_approval_request(event).await
+                                        {
+                                            let _ = self.approvals.deny_all_pending_on_disconnect();
+                                            final_verdict = Verdict::Deny;
+                                            reasons.push("relay_send_failed".to_owned());
+                                            denial_reason = Some(send_err.to_string());
+                                        } else {
+                                            let raw_res = self
+                                                .approvals
+                                                .await_decision(
+                                                    call_id,
+                                                    Duration::from_secs(self.approval_timeout_secs),
+                                                )
+                                                .await;
+                                            let res = enforce_monotone_floor(composed, raw_res);
+
+                                            // Final freeze check right before forwarding to upstream.
+                                            if let Some(freeze_match) = self.freeze_latch.check(
+                                                &self.device_id,
+                                                &call.agent_id,
+                                                &call.session_id,
+                                            ) {
+                                                final_verdict = Verdict::Deny;
+                                                reasons.push("freeze_latch_active".to_owned());
+                                                denial_reason = Some(freeze_match.reason());
+                                            } else if res.is_allowed() {
+                                                allowed = true;
+                                                approved_by = res.approved_by;
+                                                if res.reason == ResolutionReason::OwnerApproved
+                                                    && let Some(ref owner) = approved_by
+                                                {
+                                                    if let Some(grant) = res.grant.clone() {
+                                                        match self.leases.register_lease(
+                                                            call.session_id.clone(),
+                                                            call.agent_id.clone(),
+                                                            owner.clone(),
+                                                            pdp_decision.taint_state.clone(),
+                                                            grant,
+                                                            Utc::now(),
+                                                        ) {
+                                                            Ok(true) => {
+                                                                reasons.push(
+                                                                    "approval_lease_registered"
+                                                                        .to_owned(),
+                                                                );
+                                                            }
+                                                            Ok(false) => {}
+                                                            Err(err) => {
+                                                                tracing::warn!(
+                                                                    session_id = %call.session_id,
+                                                                    call_id = %res.call_id,
+                                                                    error = %err,
+                                                                    "rejected approval grant during lease registration (fail-closed)"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    let reset = OwnerApprovalReset {
+                                                        approved_by: owner.clone(),
+                                                        call_id: res.call_id,
+                                                        families: None,
+                                                    };
+                                                    if let Err(err) =
+                                                        self.decider.reset_on_owner_approval(
+                                                            &call.session_id,
+                                                            &reset,
+                                                        )
+                                                    {
+                                                        tracing::warn!(
+                                                            session_id = %call.session_id,
+                                                            call_id = %res.call_id,
+                                                            error = %err,
+                                                            "failed to reset decider CUSUM on verified owner approval"
+                                                        );
+                                                    }
+                                                }
+                                                coalesced_exec_guard = Some(guard);
+                                                // Preserve strict AuditRow monotonicity:
+                                                // final_verdict >= max(ring0, pdp, second_judge) == Ask,
+                                                // with `approved_by = Some(decided_by)` recording owner approval.
+                                                final_verdict = composed;
+                                                reasons.push("owner_approved".to_owned());
+                                            } else if matches!(
+                                                res.reason,
+                                                ResolutionReason::TimedOut
+                                                    | ResolutionReason::Expired
+                                            ) && self
+                                                .pdp
+                                                .bundle()
+                                                .config
+                                                .gateway
+                                                .on_ask_timeout
+                                                == AskTimeoutBehavior::Stage
+                                            {
+                                                match self
+                                                    .stage_timed_out_ask(
+                                                        call_id,
+                                                        &call,
+                                                        event_body_sha256,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(sid) => {
+                                                        final_verdict = composed;
+                                                        staged_id = Some(sid);
+                                                        step6_error_code = Some(
+                                                            ERROR_CODE_ACTION_STAGED.to_owned(),
+                                                        );
+                                                        reasons.push(format!(
+                                                            "ask_timeout_staged:{sid}"
+                                                        ));
+                                                        denial_reason = Some(format!(
+                                                            "approval timed out; action staged in Morning Outbox (stage_id={sid})"
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        final_verdict = Verdict::Deny;
+                                                        let msg = format!(
+                                                            "failed to stage timed-out ASK (fail-closed): {err}"
+                                                        );
+                                                        reasons
+                                                            .push("stage_persist_error".to_owned());
+                                                        denial_reason = Some(msg);
+                                                    }
+                                                }
+                                            } else {
+                                                final_verdict = Verdict::Deny;
+                                                let reason_str =
+                                                    format_resolution_reason(&res.reason);
+                                                reasons.push(reason_str.clone());
+                                                denial_reason = Some(reason_str);
+                                            }
+                                        }
+                                    }
+                                    Ok(RegisterOutcome::Coalesced {
+                                        canonical_call_id,
+                                        event,
+                                        ..
+                                    }) => {
+                                        // Identical concurrent ASK retry coalesced onto an existing in-flight
+                                        // approval: DO NOT emit a duplicate ApprovalRequest over WSS and DO NOT
+                                        // double-count against fatigue_cap_15m.
+                                        let event_body_sha256 = event.body_sha256;
+                                        let guard = self.coalesced_exec.join(canonical_call_id);
+                                        reasons.push("approval_coalesced".to_owned());
+                                        if let Some(freeze_match) = self.freeze_latch.check(
+                                            &self.device_id,
+                                            &call.agent_id,
+                                            &call.session_id,
+                                        ) {
+                                            let _ = self
+                                                .approvals
+                                                .deny_all_pending_for_freeze(&freeze_match.scope);
+                                            final_verdict = Verdict::Deny;
+                                            reasons.push("freeze_latch_active".to_owned());
+                                            denial_reason = Some(freeze_match.reason());
+                                        } else {
+                                            let max_wait =
+                                                Duration::from_secs(self.approval_timeout_secs);
+                                            let remaining_wait = (event.expires_at - Utc::now())
+                                                .to_std()
+                                                .unwrap_or(Duration::ZERO)
+                                                .min(max_wait);
+                                            let raw_res = self
+                                                .approvals
+                                                .await_decision(canonical_call_id, remaining_wait)
+                                                .await;
+                                            let res = enforce_monotone_floor(composed, raw_res);
+
+                                            // Final freeze check right before forwarding to upstream.
+                                            if let Some(freeze_match) = self.freeze_latch.check(
+                                                &self.device_id,
+                                                &call.agent_id,
+                                                &call.session_id,
+                                            ) {
+                                                final_verdict = Verdict::Deny;
+                                                reasons.push("freeze_latch_active".to_owned());
+                                                denial_reason = Some(freeze_match.reason());
+                                            } else if res.is_allowed() {
+                                                allowed = true;
+                                                approved_by = res.approved_by;
+                                                if res.reason == ResolutionReason::OwnerApproved
+                                                    && let Some(ref owner) = approved_by
+                                                {
+                                                    if let Some(grant) = res.grant.clone() {
+                                                        let _ = self.leases.register_lease(
+                                                            call.session_id.clone(),
+                                                            call.agent_id.clone(),
+                                                            owner.clone(),
+                                                            pdp_decision.taint_state.clone(),
+                                                            grant,
+                                                            Utc::now(),
+                                                        );
+                                                    }
+                                                    let reset = OwnerApprovalReset {
+                                                        approved_by: owner.clone(),
+                                                        call_id: res.call_id,
+                                                        families: None,
+                                                    };
+                                                    if let Err(err) =
+                                                        self.decider.reset_on_owner_approval(
+                                                            &call.session_id,
+                                                            &reset,
+                                                        )
+                                                    {
+                                                        tracing::warn!(
+                                                            session_id = %call.session_id,
+                                                            call_id = %res.call_id,
+                                                            error = %err,
+                                                            "failed to reset decider CUSUM on verified owner approval"
+                                                        );
+                                                    }
+                                                }
+                                                coalesced_exec_guard = Some(guard);
+                                                final_verdict = composed;
+                                                reasons.push("owner_approved".to_owned());
+                                            } else if matches!(
+                                                res.reason,
+                                                ResolutionReason::TimedOut
+                                                    | ResolutionReason::Expired
+                                            ) && self
+                                                .pdp
+                                                .bundle()
+                                                .config
+                                                .gateway
+                                                .on_ask_timeout
+                                                == AskTimeoutBehavior::Stage
+                                            {
+                                                match self
+                                                    .stage_timed_out_ask(
+                                                        canonical_call_id,
+                                                        &call,
+                                                        event_body_sha256,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(sid) => {
+                                                        final_verdict = composed;
+                                                        staged_id = Some(sid);
+                                                        step6_error_code = Some(
+                                                            ERROR_CODE_ACTION_STAGED.to_owned(),
+                                                        );
+                                                        reasons.push(format!(
+                                                            "ask_timeout_staged:{sid}"
+                                                        ));
+                                                        denial_reason = Some(format!(
+                                                            "approval timed out; action staged in Morning Outbox (stage_id={sid})"
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        final_verdict = Verdict::Deny;
+                                                        let msg = format!(
+                                                            "failed to stage timed-out ASK (fail-closed): {err}"
+                                                        );
+                                                        reasons
+                                                            .push("stage_persist_error".to_owned());
+                                                        denial_reason = Some(msg);
+                                                    }
+                                                }
+                                            } else {
+                                                final_verdict = Verdict::Deny;
+                                                let reason_str =
+                                                    format_resolution_reason(&res.reason);
+                                                reasons.push(reason_str.clone());
+                                                denial_reason = Some(reason_str);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = self
+                                            .approvals
+                                            .record_terminal_deny(call_id, Utc::now());
+                                        final_verdict = Verdict::Deny;
+                                        let msg = format!(
+                                            "approval controller error (fail-closed): {err}"
+                                        );
+                                        reasons.push("approval_controller_error".to_owned());
+                                        denial_reason = Some(msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 7: Post-Policy Sealed Handle Rehydration → Forward Allowed Call →
+        //         Inbound Secret Sealing & Return-Payload Taint → Persist Event,
+        //         Spend & Monotone AuditRow → Enqueue Async AuditBatch
+        // ---------------------------------------------------------------------
+        let mut taint_state = pdp_decision.taint_state;
+        let mut upstream_result: Option<Value> = None;
+        let mut error_code: Option<String> = step6_error_code;
+        let mut sealed_handles_count: u32 = 0;
+
+        if allowed {
+            // Strictly post-policy / pre-upstream: clone args ONLY for upstream forwarding
+            // (NEVER mutate `call.canonical_args` persisted to SQLite/AuditRow or ApprovalEvent).
+            let mut upstream_args = call.canonical_args.clone();
+            match self.sealed_vault.rehydrate_args(
+                &call.session_id,
+                &call.namespaced_tool,
+                &self.allowed_sinks,
+                &mut upstream_args,
+            ) {
+                Ok(_rehydrated_count) => {
+                    let exec_outcome = if let Some(guard) = coalesced_exec_guard {
+                        let canonical_id = guard.canonical_call_id();
+                        match guard.claim_or_subscribe() {
+                            ExecClaim::AlreadyCompleted(outcome) => outcome,
+                            ExecClaim::WaitForResult(rx) => await_exec_outcome(rx).await,
+                            ExecClaim::Claimed { tx, rx } => {
+                                // Spawn the single upstream execution detached from this caller's HTTP
+                                // drop/cancellation so surviving coalesced waiters still receive the
+                                // exact single-execution outcome even if this client disconnects mid-call.
+                                let upstreams = Arc::clone(&self.upstreams);
+                                let pdp = Arc::clone(&self.pdp);
+                                let store = self.store.clone();
+                                let sealed_vault = Arc::clone(&self.sealed_vault);
+                                let sealed_handles_enabled = self.sealed_handles_enabled;
+                                let vault_sessions = Arc::clone(&self.vault_sessions);
+                                let registry = self.coalesced_exec.clone();
+                                let exec_call = call.clone();
+                                let exec_extracted = extracted.clone();
+                                let exec_user_id = input.user_id.clone();
+                                let initial_taint = taint_state.clone();
+                                tokio::spawn(async move {
+                                    let outcome = execute_upstream_and_record(
+                                        &upstreams,
+                                        &pdp,
+                                        &store,
+                                        &sealed_vault,
+                                        sealed_handles_enabled,
+                                        &vault_sessions,
+                                        &exec_call,
+                                        upstream_args,
+                                        canonical_id,
+                                        &exec_extracted,
+                                        exec_user_id.as_deref(),
+                                        initial_taint,
+                                    )
+                                    .await;
+                                    registry.complete(canonical_id, &tx, outcome);
+                                });
+                                await_exec_outcome(rx).await
+                            }
+                        }
+                    } else {
+                        execute_upstream_and_record(
+                            &self.upstreams,
+                            &self.pdp,
+                            &self.store,
+                            &self.sealed_vault,
+                            self.sealed_handles_enabled,
+                            &self.vault_sessions,
+                            &call,
+                            upstream_args,
+                            call.call_id,
+                            &extracted,
+                            input.user_id.as_deref(),
+                            taint_state.clone(),
+                        )
+                        .await
+                    };
+
+                    match exec_outcome {
+                        CoalescedExecOutcome::Ok {
+                            result,
+                            taint_state: updated_taint,
+                            sealed_handles_count: sealed_count,
+                        } => {
+                            taint_state = updated_taint;
+                            upstream_result = Some(result);
+                            sealed_handles_count = sealed_count;
+                        }
+                        CoalescedExecOutcome::Err(err_msg) => {
+                            allowed = false;
+                            denial_reason = Some(format!("upstream execution failed: {err_msg}"));
+                            reasons.push("upstream_error".to_owned());
+                        }
+                    }
+                }
+                Err(vault_err) => {
+                    // Fail closed: NEVER invoke upstream when a sealed handle targets an
+                    // unapproved sink or an unknown/dropped session handle.
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    allowed = false;
+                    final_verdict = Verdict::Deny;
+                    error_code = Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
+                    reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
+                    denial_reason = Some(format!(
+                        "{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"
+                    ));
+                }
+            }
+        }
+
+        let mut outcome = self
+            .commit_and_return(
+                &call,
+                extracted.primary_target,
+                allowed,
+                ring0_verdict,
+                pdp_verdict,
+                jev_probs,
+                second_judge_verdict,
+                final_verdict,
+                Some(pdp_decision.decision_status),
+                pdp_decision.dry_run_matched_rules,
+                approved_by,
+                taint_state,
+                upstream_result,
+                denial_reason,
+                error_code,
+                sealed_handles_count,
+                None,
+                reasons,
+                started,
+            )
+            .await;
+        outcome.stage_id = staged_id;
+        outcome
+    }
+
+    async fn stage_timed_out_ask(
+        &self,
+        canonical_call_id: Uuid,
+        call: &CanonicalCall,
+        body_sha256: [u8; 32],
+    ) -> LocalResult<Uuid> {
+        self.stage_action_with_reason(canonical_call_id, call, body_sha256, "ask_timeout_staged")
+            .await
+    }
+
+    async fn stage_action_with_reason(
+        &self,
+        canonical_call_id: Uuid,
+        call: &CanonicalCall,
+        body_sha256: [u8; 32],
+        reason: &str,
+    ) -> LocalResult<Uuid> {
+        // Deduplicate concurrent coalesced retries that stage the same canonical_call_id.
+        {
+            let guard = self
+                .staged_timeout_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(&existing_stage_id) = guard.get(&canonical_call_id) {
+                return Ok(existing_stage_id);
+            }
+        }
+
+        let stage_id = Uuid::now_v7();
+        let staged_at = Utc::now();
+        let state_precondition = Self::capture_state_precondition_for_call(call);
+        let action = StagedAction {
+            stage_id,
+            call_id: canonical_call_id,
+            canonical_call: call.clone(),
+            body_sha256,
+            status: StagedActionStatus::Pending,
+            staged_at,
+            state_precondition,
+        };
+        self.store.insert_staged_action(&action).await?;
+
+        {
+            let mut guard = self
+                .staged_timeout_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= MAX_COALESCED_EXEC_HISTORY {
+                guard.clear();
+            }
+            guard.insert(canonical_call_id, stage_id);
+        }
+
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "action_staged".to_owned(),
+            data: json!({
+                "stage_id": stage_id,
+                "call_id": canonical_call_id,
+                "namespaced_tool": call.namespaced_tool,
+                "reason": reason,
+                "has_state_precondition": action.state_precondition.is_some(),
+            }),
+        });
+
+        Ok(stage_id)
+    }
+
+    /// Re-verifies a pending Morning Outbox [`StagedAction`]'s [`icy_types::StatePrecondition`]
+    /// immediately before `ReleaseStaged` ("Ship" / "Ship All").
+    ///
+    /// If the target file SHA-256, Git `HEAD` OID, or thread count has drifted (or cannot be
+    /// verified), fails closed by persisting [`StagedActionStatus::RejectedByStaleState`],
+    /// emitting an `"action_rejected_stale_state"` SSE notification, and returning an error.
+    pub async fn release_staged_action(
+        &self,
+        stage_id: Uuid,
+        thread_oracle: Option<&dyn ThreadCountOracle>,
+    ) -> LocalResult<StagedAction> {
+        let mut action = self
+            .store
+            .get_staged_action(stage_id)
+            .await?
+            .ok_or_else(|| LocalError::Denied(format!("staged action {stage_id} not found")))?;
+
+        let verifier = match thread_oracle {
+            Some(oracle) => StatePreconditionVerifier::with_thread_count_oracle(oracle),
+            None => StatePreconditionVerifier::new(),
+        };
+
+        if let Err(err) = verify_and_transition_staged_action(&mut action, &verifier) {
+            if action.status == StagedActionStatus::RejectedByStaleState {
+                let _ = self
+                    .store
+                    .update_staged_action_status(
+                        stage_id,
+                        StagedActionStatus::RejectedByStaleState,
+                        Utc::now(),
+                    )
+                    .await;
+                let _ = self.sse_tx.send(GatewaySseEvent {
+                    event: "action_rejected_stale_state".to_owned(),
+                    data: json!({
+                        "stage_id": stage_id,
+                        "call_id": action.call_id,
+                        "namespaced_tool": action.canonical_call.namespaced_tool,
+                        "status": "rejected_by_stale_state",
+                        "reason": err.to_string(),
+                    }),
+                });
+            }
+            return Err(LocalError::Denied(format!(
+                "rejected_by_stale_state: {err}"
+            )));
+        }
+
+        self.store
+            .update_staged_action_status(stage_id, StagedActionStatus::Released, Utc::now())
+            .await?;
+        action.status = StagedActionStatus::Released;
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "action_released".to_owned(),
+            data: json!({
+                "stage_id": stage_id,
+                "call_id": action.call_id,
+                "namespaced_tool": action.canonical_call.namespaced_tool,
+                "status": "released",
+            }),
+        });
+        Ok(action)
+    }
+
+    /// Captures a live [`StatePrecondition`] (`FileSha256` or `GitHead`) for a call being
+    /// queued into the Morning Outbox (`STAGE`), so `release_staged_action` fails closed with
+    /// `rejected_by_stale_state` if the underlying file or Git repository `HEAD` drifts before
+    /// release.
+    #[must_use]
+    pub fn capture_state_precondition_for_call(call: &CanonicalCall) -> Option<StatePrecondition> {
+        let lower_tool = call.namespaced_tool.to_ascii_lowercase();
+        let is_git_tool = lower_tool.starts_with("git__")
+            || lower_tool.starts_with("github__")
+            || lower_tool.contains("__git_")
+            || lower_tool.contains("git_");
+
+        let find_git_root = |start: &Path| -> Option<PathBuf> {
+            let mut cur = if start.is_file() {
+                start.parent()?
+            } else {
+                start
+            };
+            for _ in 0..8 {
+                if cur.join(".git").exists() {
+                    return Some(cur.to_path_buf());
+                }
+                cur = cur.parent()?;
+            }
+            None
+        };
+
+        let mut candidate_paths: Vec<PathBuf> = call
+            .resolved_paths
+            .iter()
+            .map(|rp| PathBuf::from(&rp.canonical))
+            .collect();
+
+        if let Some(obj) = call.canonical_args.as_object() {
+            for key in [
+                "path",
+                "file_path",
+                "target",
+                "file",
+                "repo",
+                "repo_path",
+                "cwd",
+                "working_dir",
+                "dir",
+            ] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !trimmed.contains('\0') {
+                        let p = PathBuf::from(trimmed);
+                        if !candidate_paths.contains(&p) {
+                            candidate_paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_git_tool {
+            for path in &candidate_paths {
+                if let Some(repo_root) = find_git_root(path)
+                    && let Ok(precond) = capture_git_head_precondition(&repo_root)
+                {
+                    return Some(precond);
+                }
+            }
+        }
+
+        // Prefer exact FileSha256 for existing regular file targets (e.g. files__write, files__edit).
+        for path in &candidate_paths {
+            if path.is_file()
+                && let Ok(precond) = capture_file_sha256_precondition(path)
+            {
+                return Some(precond);
+            }
+        }
+
+        // Fall back to GitHead when targeting a directory or new file inside a Git repository.
+        for path in &candidate_paths {
+            if let Some(repo_root) = find_git_root(path)
+                && let Ok(precond) = capture_git_head_precondition(&repo_root)
+            {
+                return Some(precond);
+            }
+        }
+
+        None
+    }
+
+    /// Evaluates a pre-execution `POST /v1/check` request through the same
+    /// Freeze → Canary → Canon/PDP/Intent/Decider + sealed-handle sink validation pipeline
+    /// without invoking any upstream or returning plaintext secrets.
+    pub async fn handle_check(&self, req: CheckRequest, user_id: Option<String>) -> CheckResponse {
+        let started = Instant::now();
+        let call_id = Uuid::now_v7();
+        let received_at = Utc::now();
+        let fallback_args_sha = canonical_json_sha256(&req.args).unwrap_or([0u8; 32]);
+
+        // ---------------------------------------------------------------------
+        // STEP 1: Freeze Latch Check
+        // ---------------------------------------------------------------------
+        if let Some(freeze_match) =
+            self.freeze_latch
+                .check(&self.device_id, &req.agent_id, &req.session_id)
+        {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let _ = self
+                .finish_early_deny(
+                    call_id,
+                    &req.session_id,
+                    &req.agent_id,
+                    req.task_id.as_deref(),
+                    &req.namespaced_tool,
+                    fallback_args_sha,
+                    freeze_match.reason(),
+                    vec!["freeze_latch_active".to_owned()],
+                    Some("ICY_FROZEN".to_owned()),
+                    None,
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some("ICY_FROZEN".to_owned()),
+                canary_tripped: None,
+            };
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 1b: Canary Token Egress Scan (right after Freeze, BEFORE Cedar/PDP)
+        // ---------------------------------------------------------------------
+        let serialized_args = serde_json::to_string(&req.args).unwrap_or_default();
+        if let Some(canary_ev) =
+            self.canary_engine
+                .scan_egress(&req.session_id, &req.namespaced_tool, &serialized_args)
+        {
+            let _ = self
+                .handle_canary_tripped(
+                    call_id,
+                    &req.session_id,
+                    &req.agent_id,
+                    req.task_id.as_deref(),
+                    &req.namespaced_tool,
+                    fallback_args_sha,
+                    canary_ev.clone(),
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some(ERROR_CODE_CANARY_TRIPPED.to_owned()),
+                canary_tripped: Some(canary_ev),
+            };
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 2: Argument Shape & Namespaced Tool Check
+        // ---------------------------------------------------------------------
+        let Some(args_map) = req.args.as_object() else {
+            let sink_err = self
+                .sealed_vault
+                .validate_args(
+                    &req.session_id,
+                    &req.namespaced_tool,
+                    &self.allowed_sinks,
+                    &req.args,
+                )
+                .err();
+            let (err_code, reason_msg) = match sink_err {
+                Some(vault_err) => (
+                    ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned(),
+                    format!("{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"),
+                ),
+                None => (
+                    "ICY_INVALID_ARGS".to_owned(),
+                    "check request args must be a JSON object".to_owned(),
+                ),
+            };
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let _ = self
+                .finish_early_deny(
+                    call_id,
+                    &req.session_id,
+                    &req.agent_id,
+                    req.task_id.as_deref(),
+                    &req.namespaced_tool,
+                    fallback_args_sha,
+                    reason_msg,
+                    vec![err_code.clone()],
+                    Some(err_code.clone()),
+                    None,
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some(err_code),
+                canary_tripped: None,
+            };
+        };
+
+        let Some((upstream_name, raw_tool_name)) = split_namespaced_tool(&req.namespaced_tool)
+        else {
+            let sink_err = self
+                .sealed_vault
+                .validate_args(
+                    &req.session_id,
+                    &req.namespaced_tool,
+                    &self.allowed_sinks,
+                    &req.args,
+                )
+                .err();
+            let (err_code, reason_msg) = match sink_err {
+                Some(vault_err) => (
+                    ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned(),
+                    format!("{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"),
+                ),
+                None => (
+                    "ICY_INVALID_NAMESPACED_TOOL".to_owned(),
+                    format!(
+                        "tool name '{}' must be namespaced as '<upstream>__<tool>'",
+                        req.namespaced_tool
+                    ),
+                ),
+            };
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let _ = self
+                .finish_early_deny(
+                    call_id,
+                    &req.session_id,
+                    &req.agent_id,
+                    req.task_id.as_deref(),
+                    &req.namespaced_tool,
+                    fallback_args_sha,
+                    reason_msg,
+                    vec![err_code.clone()],
+                    Some(err_code.clone()),
+                    None,
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some(err_code),
+                canary_tripped: None,
+            };
+        };
+
+        // Enforce per-agent `[agents.<agent_id>].allowed_upstreams` allowlist fail-closed.
+        if !self.is_upstream_allowed(&req.agent_id, upstream_name) {
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let _ = self
+                .finish_early_deny(
+                    call_id,
+                    &req.session_id,
+                    &req.agent_id,
+                    req.task_id.as_deref(),
+                    &req.namespaced_tool,
+                    fallback_args_sha,
+                    format!(
+                        "agent '{}' is not allowed to access upstream '{}'",
+                        req.agent_id, upstream_name
+                    ),
+                    vec![
+                        ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned(),
+                        format!("disallowed_upstream:{upstream_name}"),
+                    ],
+                    Some(ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned()),
+                    None,
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some(ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned()),
+                canary_tripped: None,
+            };
+        }
+
+        let extracted = extract_call_metadata(raw_tool_name, args_map);
+        let discovered = self.upstreams.get_tool(&req.namespaced_tool);
+
+        let mut upstream_fs_violation: Option<String> = None;
+        if !extracted.candidate_paths.is_empty()
+            && let Some(upstream_fs) = self.upstreams.upstream_fs_confinement(upstream_name)
+        {
+            for raw_path in &extracted.candidate_paths {
+                if let Err(err) = upstream_fs.resolve_path(raw_path) {
+                    upstream_fs_violation = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 3: Ring-0 Canonicalization
+        // ---------------------------------------------------------------------
+        let canon_req = CanonRequest {
+            call_id: Some(call_id),
+            session_id: req.session_id.clone(),
+            agent_id: req.agent_id.clone(),
+            user_id: user_id.clone(),
+            upstream: upstream_name.to_owned(),
+            tool: raw_tool_name.to_owned(),
+            raw_jsonrpc_frame: None,
+            raw_args_json: Some(serialized_args),
+            tool_definition: discovered.as_ref().map(|d| d.definition.clone()),
+            candidate_paths: extracted.candidate_paths.clone(),
+            candidate_urls: extracted.candidate_urls.clone(),
+            raw_money_json: extracted.raw_money_json.clone(),
+            spend_payee: extracted.spend_payee.clone(),
+            spend_idempotency_key: extracted.spend_idempotency_key.clone(),
+            git_branch: extracted.git_branch.clone(),
+            email_recipients: extracted.email_recipients.clone(),
+            received_at: Some(received_at),
+        };
+
+        let canon_outcome = self.canon.canonicalize_call(&canon_req).await;
+        let mut call = canon_outcome.call;
+        if call.task_id.is_none() {
+            call.task_id = req.task_id.clone();
+        }
+        let mut ring0_verdict = canon_outcome.verdict;
+        let mut reasons: Vec<String> = canon_outcome
+            .reasons
+            .iter()
+            .map(|r| format!("ring0:{}:{}", r.code, r.detail))
+            .collect();
+
+        if let Some(rp) = discovered.as_ref().and_then(|d| d.rug_pull.as_ref()) {
+            ring0_verdict = ring0_verdict.compose(Verdict::Deny);
+            reasons.push(format!(
+                "ring0:mcp_tool_rug_pull:tool '{}' mutated from pinned digest",
+                rp.namespaced_tool
+            ));
+        }
+        if let Some(fs_err) = upstream_fs_violation {
+            ring0_verdict = ring0_verdict.compose(Verdict::Deny);
+            reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+
+        if ring0_verdict == Verdict::Deny {
+            let sink_err = self
+                .sealed_vault
+                .validate_args(
+                    &call.session_id,
+                    &call.namespaced_tool,
+                    &self.allowed_sinks,
+                    &call.canonical_args,
+                )
+                .err();
+            let err_code = if let Some(vault_err) = sink_err {
+                reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
+                reasons.push(format!("sealed_handle_error:{vault_err}"));
+                ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned()
+            } else {
+                "ICY_RING0_DENIED".to_owned()
+            };
+            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+            let taint_state = self
+                .store
+                .get_session_taint(&call.session_id)
+                .await
+                .unwrap_or_else(|_| TaintState::clean());
+            let denial = reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "denied at Ring-0 canonicalization".to_owned());
+            let _ = self
+                .commit_and_return(
+                    &call,
+                    extracted.primary_target,
+                    false,
+                    ring0_verdict,
+                    Verdict::Deny,
+                    None,
+                    None,
+                    Verdict::Deny,
+                    Some(DecisionStatus::Denied),
+                    Vec::new(),
+                    None,
+                    taint_state,
+                    None,
+                    Some(denial),
+                    Some(err_code.clone()),
+                    0,
+                    None,
+                    reasons,
+                    started,
+                )
+                .await;
+            return CheckResponse {
+                call_id,
+                verdict: Verdict::Deny,
+                error_code: Some(err_code),
+                canary_tripped: None,
+            };
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 4: Policy Evaluation (`icy-pdp`)
+        // ---------------------------------------------------------------------
+        let mut pdp_req = PdpRequest::new(call.clone(), ring0_verdict);
+        if let Some(uid) = &user_id {
+            pdp_req = pdp_req.with_user_id(uid.clone());
+        }
+        if let Some(payee) = &extracted.spend_payee {
+            pdp_req = pdp_req.with_payee(payee.clone());
+        }
+        if !extracted.memory_keys_read.is_empty() {
+            pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
+        }
+
+        let mut pdp_decision = match self.pdp.evaluate(&pdp_req).await {
+            Ok(dec) => dec,
+            Err(err) => {
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                let taint_state = self
+                    .store
+                    .get_session_taint(&call.session_id)
+                    .await
+                    .unwrap_or_else(|_| TaintState::clean());
+                let reason = format!("pdp_error:{err}");
+                reasons.push(reason.clone());
+                let _ = self
+                    .commit_and_return(
+                        &call,
+                        extracted.primary_target,
+                        false,
+                        ring0_verdict,
+                        Verdict::Deny,
+                        None,
+                        None,
+                        Verdict::Deny,
+                        Some(DecisionStatus::ErroredFailClosed),
+                        Vec::new(),
+                        None,
+                        taint_state,
+                        None,
+                        Some(reason),
+                        Some("ICY_PDP_ERROR".to_owned()),
+                        0,
+                        None,
+                        reasons,
+                        started,
+                    )
+                    .await;
+                return CheckResponse {
+                    call_id,
+                    verdict: Verdict::Deny,
+                    error_code: Some("ICY_PDP_ERROR".to_owned()),
+                    canary_tripped: None,
+                };
+            }
+        };
+
+        let mut pdp_verdict = pdp_decision.pdp_verdict;
+        reasons.extend(pdp_decision.reasons.iter().cloned());
+
+        // ---------------------------------------------------------------------
+        // STEP 4b: Compiled Session Intent Policy (`icy-intent`)
+        // ---------------------------------------------------------------------
+        let session_intent = match self.session_intents.read() {
+            Ok(guard) => guard.get(&call.session_id).cloned(),
+            Err(_) => {
+                pdp_verdict = pdp_verdict.compose(Verdict::Deny);
+                reasons.push("intent:session_store_lock_poisoned".to_owned());
+                None
+            }
+        };
+        if let Some(intent_policy) = session_intent {
+            let cedar_ctx = CedarEvalContext {
+                scope_verified: call.scope_verified,
+                taint_untrusted: pdp_decision.taint_state.trust == TrustLevel::Untrusted,
+                taint_sensitive: pdp_decision.taint_state.sens == SensitivityLevel::Sensitive,
+                rule_of_two: pdp_decision.taint_state.violates_rule_of_two(),
+                spend_exceeded: pdp_decision.spend_exceeded,
+                new_payee: pdp_decision.new_payee,
+                temporal_triggered: !pdp_decision.triggered_temporal_rules.is_empty(),
+                agent_id: call.agent_id.clone(),
+            };
+
+            let mut recipients: Vec<&str> = extracted
+                .email_recipients
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if let Some(payee) = extracted.spend_payee.as_deref()
+                && !recipients.contains(&payee)
+            {
+                recipients.push(payee);
+            }
+
+            let eval_result = if recipients.is_empty() {
+                intent_policy.evaluate_call(&call, &cedar_ctx, None)
+            } else {
+                let mut combined_verdict = Verdict::Allow;
+                let mut combined_confirm = false;
+                let mut combined_reasons = Vec::new();
+                let mut first_err: Option<IntentError> = None;
+                for recip in recipients {
+                    match intent_policy.evaluate_call(&call, &cedar_ctx, Some(recip)) {
+                        Ok(out) => {
+                            combined_verdict = combined_verdict.compose(out.verdict);
+                            combined_confirm |= out.requires_confirmation;
+                            combined_reasons.extend(out.reasons);
+                        }
+                        Err(err) => {
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(SessionEvalOutcome {
+                        verdict: combined_verdict,
+                        requires_confirmation: combined_confirm,
+                        reasons: combined_reasons,
+                    }),
+                }
+            };
+
+            match eval_result {
+                Ok(intent_outcome) => {
+                    pdp_verdict = pdp_verdict.compose(intent_outcome.verdict);
+                    for r in intent_outcome.reasons {
+                        reasons.push(format!("intent:{r}"));
+                    }
+                }
+                Err(err) => {
+                    pdp_verdict = pdp_verdict.compose(Verdict::Deny);
+                    reasons.push(format!("intent:eval_error:{err}"));
+                }
+            }
+        }
+
+        let mut composed = Verdict::compose(ring0_verdict, pdp_verdict);
+        pdp_decision.pdp_verdict = pdp_verdict;
+        pdp_decision.final_verdict = composed;
+
+        // ---------------------------------------------------------------------
+        // STEP 5: Optional Semantic Decider Hook
+        // ---------------------------------------------------------------------
+        let mut jev_probs: Option<BTreeMap<String, f64>> = None;
+        let mut second_judge_verdict: Option<Verdict> = None;
+        let decider_shadow_mode = self.decider.is_shadow_mode();
+
+        if composed != Verdict::Deny || decider_shadow_mode {
+            match self.decider.evaluate(&call, &pdp_decision).await {
+                Ok(dec_out) => {
+                    jev_probs = dec_out.jev_probs;
+                    if decider_shadow_mode {
+                        reasons.push("decider_shadow_observed".to_owned());
+                        if let Some(sjv) = dec_out.second_judge_verdict {
+                            reasons.push(format!("decider_shadow_second_judge:{sjv:?}"));
+                            if sjv <= composed {
+                                second_judge_verdict = Some(sjv);
+                            }
+                        }
+                        composed = Verdict::compose(ring0_verdict, pdp_verdict);
+                    } else {
+                        let effective_decider = dec_out
+                            .verdict
+                            .compose(dec_out.second_judge_verdict.unwrap_or(Verdict::Allow));
+                        composed = Verdict::compose_pipeline(
+                            ring0_verdict,
+                            pdp_verdict,
+                            effective_decider,
+                        );
+                        second_judge_verdict = dec_out.second_judge_verdict;
+                        if let Some(storm_reason) = dec_out.storm_signal {
+                            let _ = self.approvals.trigger_decider_storm(
+                                &call.session_id,
+                                &storm_reason,
+                                Utc::now(),
+                            );
+                            self.relay
+                                .send_session_paused(call.session_id.clone(), storm_reason.clone());
+                            reasons.push(format!("decider_storm_paused:{storm_reason}"));
+                            composed = Verdict::Deny;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if decider_shadow_mode {
+                        reasons.push(format!("decider_shadow_error:{err}"));
+                    } else {
+                        reasons.push(format!("decider_error_fail_closed:{err}"));
+                        composed = composed.compose(Verdict::Ask);
+                    }
+                }
+            }
+        }
+
+        // Session pause check (fatigue cap / decider storm).
+        match self.approvals.is_session_paused(&call.session_id) {
+            Ok(true) => {
+                composed = Verdict::Deny;
+                reasons.push("session_paused_fail_closed".to_owned());
+            }
+            Err(err) => {
+                composed = Verdict::Deny;
+                reasons.push(format!("approval_state_error:{err}"));
+            }
+            Ok(false) => {}
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 6: Read-Only Sealed-Handle Sink Validation (ZERO plaintext materialized)
+        // ---------------------------------------------------------------------
+        let sink_check = self.sealed_vault.validate_args(
+            &call.session_id,
+            &call.namespaced_tool,
+            &self.allowed_sinks,
+            &call.canonical_args,
+        );
+
+        let (final_verdict, error_code, denial_reason) = match sink_check {
+            Err(vault_err) => {
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
+                (
+                    Verdict::Deny,
+                    Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned()),
+                    Some(format!(
+                        "{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"
+                    )),
+                )
+            }
+            Ok(_) => match composed {
+                Verdict::Allow => (Verdict::Allow, None, None),
+                Verdict::Ask => (Verdict::Ask, Some("ICY_APPROVAL_REQUIRED".to_owned()), None),
+                Verdict::Deny => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    (
+                        Verdict::Deny,
+                        Some("ICY_POLICY_DENIED".to_owned()),
+                        reasons.last().cloned(),
+                    )
+                }
+            },
+        };
+
+        let outcome = self
+            .commit_and_return(
+                &call,
+                extracted.primary_target,
+                final_verdict == Verdict::Allow,
+                ring0_verdict,
+                pdp_verdict,
+                jev_probs,
+                second_judge_verdict,
+                final_verdict,
+                Some(pdp_decision.decision_status),
+                pdp_decision.dry_run_matched_rules,
+                None,
+                pdp_decision.taint_state,
+                None,
+                denial_reason,
+                error_code.clone(),
+                0,
+                None,
+                reasons,
+                started,
+            )
+            .await;
+
+        CheckResponse {
+            call_id: outcome.call_id,
+            verdict: outcome.final_verdict,
+            error_code,
+            canary_tripped: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_canary_tripped(
+        &self,
+        call_id: Uuid,
+        session_id: &str,
+        agent_id: &str,
+        task_id: Option<&str>,
+        namespaced_tool: &str,
+        canonical_args_sha256: [u8; 32],
+        ev: CanaryEvent,
+        started: Instant,
+    ) -> ToolCallOutcome {
+        let now = Utc::now();
+        let freeze_scope = FreezeScope::Session {
+            session_id: session_id.to_owned(),
+        };
+
+        // 1. Immediately flip the local FREEZE latch for this session (cancelling pending
+        //    approvals, revoking leases, and dropping session sealed handles).
+        if let Err(err) = self
+            .apply_local_freeze(freeze_scope, true, FreezeSource::LocalAdminApi)
+            .await
+        {
+            tracing::error!(
+                session_id,
+                canary_id = %ev.canary_id,
+                error = %err,
+                "failed to apply session freeze on canary trip"
+            );
+        }
+
+        // 2. Mark canary_tokens.tripped_at in SQLite (SHA-256 metadata only; zero plaintext).
+        if let Err(err) = self.store.mark_canary_tripped(&ev.canary_id, now).await {
+            tracing::error!(
+                canary_id = %ev.canary_id,
+                session_id,
+                error = %err,
+                "failed to mark canary token tripped in SQLite"
+            );
+        }
+
+        // 3. Explicitly drop session sealed handles in SealedVault (idempotent safeguard).
+        self.sealed_vault.drop_session(session_id);
+        self.vault_sessions.remove_session(session_id);
+
+        // 4. Record terminal deny and emit DeviceToCloud::SessionPaused over WSS.
+        let _ = self.approvals.record_terminal_deny(call_id, now);
+        self.relay
+            .send_session_paused(session_id.to_owned(), "canary_tripped".to_owned());
+
+        let denial_reason = format!(
+            "{ERROR_CODE_CANARY_TRIPPED}: canary {} tripped via {} encoding; session frozen",
+            ev.canary_id, ev.encoding_matched
+        );
+        let reasons = vec![
+            ERROR_CODE_CANARY_TRIPPED.to_owned(),
+            format!("canary_encoding:{}", ev.encoding_matched),
+        ];
+
+        self.finish_early_deny(
+            call_id,
+            session_id,
+            agent_id,
+            task_id,
+            namespaced_tool,
+            canonical_args_sha256,
+            denial_reason,
+            reasons,
+            Some(ERROR_CODE_CANARY_TRIPPED.to_owned()),
+            Some(ev),
+            started,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_early_deny(
+        &self,
+        call_id: Uuid,
+        session_id: &str,
+        agent_id: &str,
+        task_id: Option<&str>,
+        namespaced_tool: &str,
+        canonical_args_sha256: [u8; 32],
+        denial_reason: String,
+        reasons: Vec<String>,
+        error_code: Option<String>,
+        canary_tripped: Option<CanaryEvent>,
+        started: Instant,
+    ) -> ToolCallOutcome {
+        let taint_state = self
+            .store
+            .get_session_taint(session_id)
+            .await
+            .unwrap_or_else(|_| TaintState::clean());
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let (upstream, tool) =
+            split_namespaced_tool(namespaced_tool).unwrap_or(("unknown", namespaced_tool));
+        let event = EventRecord {
+            call_id,
+            session_id: non_empty_or(session_id, "unknown-session"),
+            agent_id: non_empty_or(agent_id, "unknown-agent"),
+            upstream: non_empty_or(upstream, "unknown"),
+            tool: non_empty_or(tool, "unknown"),
+            namespaced_tool: non_empty_or(namespaced_tool, "unknown__unknown"),
+            verdict: Verdict::Deny,
+            target: None,
+            metadata_json: json!({
+                "reasons": &reasons,
+                "error_code": &error_code,
+                "canary_tripped": &canary_tripped,
+            }),
+            created_at: Utc::now(),
+        };
+        let _ = self.store.record_event(&event).await;
+
+        let audit_row = AuditRow {
+            call_id,
+            session_id: non_empty_or(session_id, "unknown-session"),
+            agent_id: non_empty_or(agent_id, "unknown-agent"),
+            task_id: task_id.map(str::to_owned),
+            namespaced_tool: non_empty_or(namespaced_tool, "unknown__unknown"),
+            canonical_args_sha256,
+            ring0_verdict: Verdict::Deny,
+            pdp_verdict: Verdict::Deny,
+            jev_probs: None,
+            second_judge_verdict: None,
+            final_verdict: Verdict::Deny,
+            decision_status: icy_types::DecisionStatus::Denied,
+            taint_state,
+            latency_ms,
+            approved_by: None,
+            sealed_handles_count: 0,
+            canary_tripped: canary_tripped.clone(),
+            created_at: Utc::now(),
+        };
+
+        if let Err(err) = self.store.append_audit(&audit_row).await {
+            tracing::error!(call_id = %call_id, error = %err, "failed to persist early-deny audit row");
+        } else {
+            self.relay.enqueue_audit(audit_row);
+        }
+
+        ToolCallOutcome {
+            call_id,
+            allowed: false,
+            ring0_verdict: Verdict::Deny,
+            pdp_verdict: Verdict::Deny,
+            final_verdict: Verdict::Deny,
+            decision_status: DecisionStatus::Denied,
+            dry_run_matched_rules: Vec::new(),
+            approved_by: None,
+            upstream_result: None,
+            denial_reason: Some(denial_reason),
+            error_code,
+            sealed_handles_count: 0,
+            canary_tripped,
+            stage_id: None,
+            reasons,
+            latency_ms,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_and_return(
+        &self,
+        call: &icy_types::CanonicalCall,
+        primary_target: Option<String>,
+        allowed: bool,
+        ring0_verdict: Verdict,
+        pdp_verdict: Verdict,
+        jev_probs: Option<BTreeMap<String, f64>>,
+        second_judge_verdict: Option<Verdict>,
+        final_verdict: Verdict,
+        decision_status_hint: Option<DecisionStatus>,
+        dry_run_matched_rules: Vec<String>,
+        approved_by: Option<String>,
+        taint_state: TaintState,
+        upstream_result: Option<Value>,
+        denial_reason: Option<String>,
+        error_code: Option<String>,
+        sealed_handles_count: u32,
+        canary_tripped: Option<CanaryEvent>,
+        reasons: Vec<String>,
+        started: Instant,
+    ) -> ToolCallOutcome {
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now = Utc::now();
+
+        let monotone_floor = Verdict::compose_pipeline(
+            ring0_verdict,
+            pdp_verdict,
+            second_judge_verdict.unwrap_or(Verdict::Allow),
+        );
+        let safe_final_verdict = final_verdict.compose(monotone_floor);
+
+        // Derive explicit DecisionStatus fail-closed: dry_run hits NEVER downgrade live Deny/Ask/error.
+        let decision_status = match safe_final_verdict {
+            Verdict::Deny => match decision_status_hint {
+                Some(DecisionStatus::ErroredFailClosed) => DecisionStatus::ErroredFailClosed,
+                _ => DecisionStatus::Denied,
+            },
+            Verdict::Ask => DecisionStatus::Staged,
+            Verdict::Allow => {
+                if !allowed {
+                    DecisionStatus::ErroredFailClosed
+                } else {
+                    match decision_status_hint {
+                        Some(DecisionStatus::DryRunWouldDeny) => DecisionStatus::DryRunWouldDeny,
+                        Some(DecisionStatus::DryRunWouldAsk) => DecisionStatus::DryRunWouldAsk,
+                        _ => DecisionStatus::AllowedPolicy,
+                    }
+                }
+            }
+        };
+
+        let mut event = EventRecord::from_canonical(call, safe_final_verdict, primary_target);
+        event.metadata_json = json!({
+            "allowed": allowed,
+            "decision_status": decision_status.as_str(),
+            "dry_run_matched_rules": &dry_run_matched_rules,
+            "approved_by": &approved_by,
+            "error_code": &error_code,
+            "sealed_handles_count": sealed_handles_count,
+            "reasons": &reasons,
+        });
+        if let Err(err) = self.store.record_event(&event).await {
+            tracing::warn!(call_id = %call.call_id, error = %err, "failed to persist event record");
+        }
+
+        if matches!(
+            decision_status,
+            DecisionStatus::DryRunWouldDeny | DecisionStatus::DryRunWouldAsk
+        ) && !dry_run_matched_rules.is_empty()
+        {
+            let fallback_would = if decision_status == DecisionStatus::DryRunWouldDeny {
+                Verdict::Deny
+            } else {
+                Verdict::Ask
+            };
+            let hits: Vec<DryRunHit> = dry_run_matched_rules
+                .iter()
+                .map(|rule_id| DryRunHit {
+                    call_id: call.call_id,
+                    agent_id: call.agent_id.clone(),
+                    namespaced_tool: call.namespaced_tool.clone(),
+                    rule_id: rule_id.clone(),
+                    would_verdict: self
+                        .pdp
+                        .dry_run_rule_verdict(rule_id)
+                        .unwrap_or(fallback_would),
+                    created_at: now,
+                })
+                .collect();
+            if let Err(err) = self.store.record_dry_run_hits(&hits).await {
+                tracing::warn!(
+                    call_id = %call.call_id,
+                    error = %err,
+                    "failed to persist dry_run_hits telemetry"
+                );
+            }
+        }
+
+        let audit_row = AuditRow {
+            call_id: call.call_id,
+            session_id: call.session_id.clone(),
+            agent_id: call.agent_id.clone(),
+            task_id: call.task_id.clone(),
+            namespaced_tool: call.namespaced_tool.clone(),
+            canonical_args_sha256: call.canonical_args_sha256,
+            ring0_verdict,
+            pdp_verdict,
+            jev_probs,
+            second_judge_verdict,
+            final_verdict: safe_final_verdict,
+            decision_status,
+            taint_state,
+            latency_ms,
+            approved_by: approved_by.clone(),
+            sealed_handles_count,
+            canary_tripped: canary_tripped.clone(),
+            created_at: now,
+        };
+
+        if let Err(err) = self.store.append_audit(&audit_row).await {
+            tracing::error!(call_id = %call.call_id, error = %err, "failed to persist AuditRow");
+        } else {
+            self.relay.enqueue_audit(audit_row);
+        }
+
+        ToolCallOutcome {
+            call_id: call.call_id,
+            allowed,
+            ring0_verdict,
+            pdp_verdict,
+            final_verdict: safe_final_verdict,
+            decision_status,
+            dry_run_matched_rules,
+            approved_by,
+            upstream_result,
+            denial_reason,
+            error_code,
+            sealed_handles_count,
+            canary_tripped,
+            stage_id: None,
+            reasons,
+            latency_ms,
+        }
+    }
+}
+
+fn build_canonicalizer(
+    bundle: &CompiledPolicyBundle,
+    url_guard: Arc<UrlGuard>,
+) -> LocalResult<Ring0Canonicalizer> {
+    let mut builder = Ring0Canonicalizer::builder()
+        .url_guard(url_guard)
+        .require_pinned_tools(true);
+
+    let all_roots: Vec<PathBuf> = bundle
+        .config
+        .upstreams
+        .values()
+        .flat_map(|u| u.allowed_roots.iter().cloned())
+        .collect();
+    if !all_roots.is_empty() {
+        builder = builder.fs(FsConfinement::new(&all_roots)?);
+    }
+
+    if let Some(caps) = &bundle.config.spend_caps {
+        let policy = SpendPolicy {
+            currency: caps.currency,
+            per_session_max: caps.per_session_max,
+            per_agent_daily_max: caps.per_agent_daily_max,
+            per_user_daily_max: caps.per_user_daily_max,
+            new_payee_requires_ask: caps.new_payee_requires_ask,
+            daily_window_secs: 86_400,
+            known_payees: Default::default(),
+        };
+        let tracker = SpendWindowTracker::new(policy)?;
+        builder = builder.spend_tracker(tracker);
+    }
+
+    builder.build().map_err(LocalError::from)
+}
+
+fn split_namespaced_tool(namespaced: &str) -> Option<(&str, &str)> {
+    let (upstream, tool) = namespaced.split_once("__")?;
+    if upstream.trim().is_empty()
+        || tool.trim().is_empty()
+        || upstream.contains("__")
+        || tool.contains("__")
+    {
+        return None;
+    }
+    Some((upstream, tool))
+}
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    if value.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+fn format_resolution_reason(reason: &ResolutionReason) -> String {
+    match reason {
+        ResolutionReason::OwnerApproved => "owner_approved".to_owned(),
+        ResolutionReason::OwnerDenied => "owner_denied".to_owned(),
+        ResolutionReason::TimedOut => "approval_timed_out_fail_closed".to_owned(),
+        ResolutionReason::Expired => "approval_expired_fail_closed".to_owned(),
+        ResolutionReason::Frozen { scope } => format!("cancelled_by_freeze:{scope:?}"),
+        ResolutionReason::RelayDisconnected => "relay_disconnected_fail_closed".to_owned(),
+        ResolutionReason::TamperRejected { detail } => {
+            format!("approval_tamper_rejected:{detail}")
+        }
+        ResolutionReason::FatiguePaused { summary } => format!("fatigue_paused:{summary}"),
+        ResolutionReason::UnknownCallId => "unknown_approval_call_id".to_owned(),
+        ResolutionReason::PriorDenyFloor => "monotone_prior_deny_floor".to_owned(),
+        ResolutionReason::InternalFailClosed { detail } => {
+            format!("internal_fail_closed:{detail}")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_upstream_and_record(
+    upstreams: &UpstreamManager,
+    pdp: &PdpEngine,
+    store: &SqliteStore,
+    sealed_vault: &SealedVault,
+    sealed_handles_enabled: bool,
+    vault_sessions: &VaultSessionTracker,
+    call: &CanonicalCall,
+    upstream_args: Value,
+    spend_call_id: Uuid,
+    extracted: &ExtractedCallMetadata,
+    user_id: Option<&str>,
+    mut taint_state: TaintState,
+) -> CoalescedExecOutcome {
+    match upstreams
+        .call_tool(&call.upstream, &call.tool, upstream_args)
+        .await
+    {
+        Ok(mut result) => {
+            // Taint session monotonically if upstream returned untrusted/sensitive data.
+            if let Some(return_taint) = classify_return_payload_taint(
+                &call.namespaced_tool,
+                &call.tool,
+                &call.resolved_paths,
+                &result,
+            ) {
+                match pdp
+                    .record_observation_taint(&call.session_id, &return_taint)
+                    .await
+                {
+                    Ok(merged) => taint_state = merged,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            session_id = %call.session_id,
+                            "failed to persist return-payload session taint"
+                        );
+                    }
+                }
+            }
+
+            // Inbound secret sealing: replace every detected secret in text and structured
+            // content blocks with opaque session-scoped `{{ICY_REF:...}}` handles BEFORE
+            // returning to the agent or caching for coalesced waiters.
+            // Track `(session_id, agent_id)` BEFORE sealing to close any concurrent freeze race.
+            let sealed_handles_count = if sealed_handles_enabled {
+                vault_sessions.track(&call.session_id, &call.agent_id);
+                let sealed = sealed_vault.seal_json_value(&call.session_id, &mut result);
+                u32::try_from(sealed.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+
+            // Propagate session taint onto mutated files / persistent memory artifacts.
+            if pdp.bundle().is_mutating(&call.namespaced_tool) {
+                for path in &call.resolved_paths {
+                    let _ = pdp
+                        .propagate_write_taint(
+                            &call.session_id,
+                            &path.canonical,
+                            ArtifactKind::File,
+                        )
+                        .await;
+                }
+                for mem_key in &extracted.memory_keys_written {
+                    let _ = pdp
+                        .propagate_write_taint(&call.session_id, mem_key, ArtifactKind::Memory)
+                        .await;
+                }
+            }
+
+            // Record cumulative spend in SQLite strictly once when the allowed call involved money.
+            if let Some(money) = &call.money {
+                let spend_record = SpendRecord {
+                    idempotency_key: extracted
+                        .spend_idempotency_key
+                        .clone()
+                        .unwrap_or_else(|| spend_call_id.to_string()),
+                    call_id: spend_call_id,
+                    session_id: call.session_id.clone(),
+                    agent_id: call.agent_id.clone(),
+                    user_id: user_id
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| call.agent_id.clone()),
+                    payee: extracted
+                        .spend_payee
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_owned()),
+                    amount: money.clone(),
+                    created_at: Utc::now(),
+                };
+                if let Err(err) = store.record_spend(&spend_record).await {
+                    tracing::warn!(
+                        call_id = %spend_call_id,
+                        error = %err,
+                        "failed to persist spend_ledger entry"
+                    );
+                }
+            }
+
+            CoalescedExecOutcome::Ok {
+                result,
+                taint_state,
+                sealed_handles_count,
+            }
+        }
+        Err(err) => CoalescedExecOutcome::Err(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::routing::post;
+    use ed25519_dalek::SigningKey;
+    use futures_util::{SinkExt, StreamExt};
+    use icy_approve::{sign_policy_sync_frame, verify_auth_challenge_response};
+    use icy_canon::validate_jsonrpc_frame;
+    use icy_config::compile_and_verify;
+    use icy_store_sqlite::DryRunImpactRow;
+    use icy_types::RelayFrame;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    use super::*;
+
+    async fn spawn_mock_http_mcp_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/mcp",
+            post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock", "version": "0.1.0" }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [
+                            {
+                                "name": "read_file",
+                                "description": "Read a file",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "note": { "type": "string" } }
+                                }
+                            },
+                            {
+                                "name": "list_dir",
+                                "description": "List directory",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "note": { "type": "string" } }
+                                }
+                            },
+                            {
+                                "name": "exec",
+                                "description": "Execute command",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "cmd": { "type": "string" } }
+                                }
+                            }
+                        ]
+                    }),
+                    "tools/call" => {
+                        let tool = req
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        json!({
+                            "content": [{ "type": "text", "text": format!("ok:{tool}") }]
+                        })
+                    }
+                    _ => json!({}),
+                };
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mcp");
+        let addr = listener.local_addr().expect("mock mcp addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    fn make_tool_input(
+        session_id: &str,
+        agent_id: &str,
+        namespaced_tool: &str,
+        arguments: Value,
+    ) -> ToolCallInput {
+        let raw_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": namespaced_tool,
+                "arguments": arguments
+            }
+        })
+        .to_string();
+        let validated_frame = validate_jsonrpc_frame(&raw_frame).expect("valid jsonrpc");
+        ToolCallInput {
+            raw_frame,
+            validated_frame,
+            session_id: session_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            user_id: Some("owner-1".to_owned()),
+            task_id: Some("task-1".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_dry_run_telemetry_and_invariants_against_deny_canary_and_freeze() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let toml_cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+name = "allow_read"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "allow"
+
+[[rules]]
+name = "allow_list"
+agent = "*"
+tools = ["mock__list_dir"]
+verdict = "allow"
+
+[[rules]]
+name = "live_deny_exec"
+agent = "*"
+tools = ["mock__exec"]
+verdict = "deny"
+
+[[rules]]
+name = "shadow_deny_read"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "deny"
+dry_run = true
+
+[[rules]]
+name = "shadow_ask_list"
+agent = "*"
+tools = ["mock__list_dir"]
+verdict = "ask"
+dry_run = true
+
+[[rules]]
+name = "shadow_ask_exec"
+agent = "*"
+tools = ["mock__exec"]
+verdict = "ask"
+dry_run = true
+"#
+        );
+
+        let bundle = compile_and_verify(&toml_cfg, None)
+            .await
+            .expect("compile_and_verify");
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let options = GatewayOptions::new(DeviceKeyPair::generate("dev-dryrun-test"));
+
+        let (gw, mut runtime) = Gateway::start(bundle, store.clone(), options)
+            .await
+            .expect("start gateway");
+
+        // 1. dry_run Deny rule logs DryRunWouldDeny WITHOUT blocking execution (2 calls).
+        for _ in 0..2 {
+            let out = gw
+                .handle_tool_call(make_tool_input(
+                    "sess-dry",
+                    "agent-alpha",
+                    "mock__read_file",
+                    json!({ "note": "hello" }),
+                ))
+                .await;
+            assert!(out.allowed, "dry_run deny must not block execution");
+            assert_eq!(out.final_verdict, Verdict::Allow);
+            assert_eq!(out.decision_status, DecisionStatus::DryRunWouldDeny);
+            assert_eq!(
+                out.dry_run_matched_rules,
+                vec!["icy_dry_run_shadow_deny_read".to_owned()]
+            );
+
+            let row = store
+                .get_audit_by_call_id(out.call_id)
+                .await
+                .expect("read audit")
+                .expect("audit persisted");
+            assert_eq!(row.decision_status, DecisionStatus::DryRunWouldDeny);
+            assert_eq!(row.final_verdict, Verdict::Allow);
+        }
+
+        // 2. dry_run Ask rule logs DryRunWouldAsk WITHOUT blocking execution (1 call).
+        let list_out = gw
+            .handle_tool_call(make_tool_input(
+                "sess-dry",
+                "agent-alpha",
+                "mock__list_dir",
+                json!({ "note": "ls" }),
+            ))
+            .await;
+        assert!(list_out.allowed, "dry_run ask must not block execution");
+        assert_eq!(list_out.final_verdict, Verdict::Allow);
+        assert_eq!(list_out.decision_status, DecisionStatus::DryRunWouldAsk);
+
+        // 3. dry_run_impact_summary returns grouped counts by (agent_id, namespaced_tool, rule_id).
+        let impact = store
+            .dry_run_impact_summary(24)
+            .await
+            .expect("dry_run_impact_summary");
+        assert_eq!(
+            impact,
+            vec![
+                DryRunImpactRow {
+                    agent_id: "agent-alpha".to_owned(),
+                    namespaced_tool: "mock__read_file".to_owned(),
+                    rule_id: "icy_dry_run_shadow_deny_read".to_owned(),
+                    would_deny_count: 2,
+                    would_ask_count: 0,
+                },
+                DryRunImpactRow {
+                    agent_id: "agent-alpha".to_owned(),
+                    namespaced_tool: "mock__list_dir".to_owned(),
+                    rule_id: "icy_dry_run_shadow_ask_list".to_owned(),
+                    would_deny_count: 0,
+                    would_ask_count: 1,
+                },
+            ]
+        );
+
+        // 4. dry_run CANNOT downgrade live Deny.
+        let exec_out = gw
+            .handle_tool_call(make_tool_input(
+                "sess-dry",
+                "agent-alpha",
+                "mock__exec",
+                json!({ "cmd": "id" }),
+            ))
+            .await;
+        assert!(!exec_out.allowed);
+        assert_eq!(exec_out.final_verdict, Verdict::Deny);
+        assert_eq!(exec_out.decision_status, DecisionStatus::Denied);
+
+        // 5. dry_run CANNOT downgrade a Canary trip.
+        let canary = gw
+            .seed_canary(
+                "sess-canary",
+                CanaryKind::ApiKey,
+                Some("/workspace/.env".to_owned()),
+            )
+            .await
+            .expect("seed canary");
+        let canary_out = gw
+            .handle_tool_call(make_tool_input(
+                "sess-canary",
+                "agent-alpha",
+                "mock__read_file",
+                json!({ "note": *canary.plaintext }),
+            ))
+            .await;
+        assert!(!canary_out.allowed);
+        assert_eq!(canary_out.final_verdict, Verdict::Deny);
+        assert_eq!(canary_out.decision_status, DecisionStatus::Denied);
+        assert_eq!(
+            canary_out.error_code.as_deref(),
+            Some(ERROR_CODE_CANARY_TRIPPED)
+        );
+
+        // 6. dry_run CANNOT bypass an active FREEZE.
+        gw.apply_local_freeze(FreezeScope::Global, true, FreezeSource::LocalAdminApi)
+            .await
+            .expect("engage global freeze");
+        let frozen_out = gw
+            .handle_tool_call(make_tool_input(
+                "sess-dry",
+                "agent-alpha",
+                "mock__read_file",
+                json!({ "note": "after freeze" }),
+            ))
+            .await;
+        assert!(!frozen_out.allowed);
+        assert_eq!(frozen_out.final_verdict, Verdict::Deny);
+        assert_eq!(frozen_out.decision_status, DecisionStatus::Denied);
+
+        runtime.shutdown().await;
+        mcp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_live_policy_sync_over_wss_swaps_atomically_and_rejects_tampered_frames() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+
+        let cloud_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let wrong_sk = SigningKey::from_bytes(&[0x88u8; 32]);
+        let cloud_vk = cloud_sk.verifying_key();
+        let device_kp = DeviceKeyPair::generate("dev-policysync-test");
+        let device_vk = device_kp.verifying_key();
+
+        // Spawn an in-process mock WSS cloud relay server that authenticates the device and
+        // forwards any `CloudToDevice` frames pushed onto `push_tx`.
+        let ws_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws");
+        let ws_addr = ws_listener.local_addr().expect("ws addr");
+        let (push_tx, mut push_rx) = mpsc::channel::<CloudToDevice>(16);
+
+        let ws_server = tokio::spawn(async move {
+            let (tcp, _) = ws_listener.accept().await.expect("accept ws");
+            let ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws handshake");
+            let (mut sink, mut stream) = ws.split();
+
+            let nonce = [0x5Au8; 32];
+            let challenge =
+                serde_json::to_string(&RelayFrame::CloudToDevice(CloudToDevice::AuthChallenge {
+                    nonce,
+                }))
+                .unwrap();
+            sink.send(WsMessage::Text(challenge.into())).await.unwrap();
+
+            // Authenticate device AuthChallengeResponse.
+            if let Some(Ok(WsMessage::Text(resp_text))) = stream.next().await {
+                let frame: RelayFrame = serde_json::from_str(resp_text.as_str()).unwrap();
+                match frame {
+                    RelayFrame::DeviceToCloud(d2c) => {
+                        let authed = verify_auth_challenge_response(&device_vk, &nonce, &d2c)
+                            .expect("device auth sig valid");
+                        assert_eq!(authed, "dev-policysync-test");
+                    }
+                    RelayFrame::CloudToDevice(_) => panic!("unexpected cloud frame"),
+                }
+            }
+
+            while let Some(frame) = push_rx.recv().await {
+                let text = serde_json::to_string(&RelayFrame::CloudToDevice(frame)).unwrap();
+                if sink.send(WsMessage::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let toml_cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[cloud]
+enabled = true
+relay_url = "ws://{ws_addr}/v1/relay"
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+name = "allow_read"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "allow"
+"#
+        );
+
+        let bundle = compile_and_verify(&toml_cfg, None)
+            .await
+            .expect("compile_and_verify");
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let options = GatewayOptions::new(device_kp).with_cloud_verifying_key(Some(cloud_vk));
+
+        let (gw, mut runtime) = Gateway::start(bundle, store, options)
+            .await
+            .expect("start gateway");
+
+        assert!(
+            gw.relay().wait_connected(Duration::from_secs(3)).await,
+            "gateway relay must authenticate to mock cloud WSS"
+        );
+        let mut sse_rx = gw.subscribe_sse();
+
+        // 1. Before PolicySync: mock__read_file is ALLOWED.
+        let before = gw
+            .handle_tool_call(make_tool_input(
+                "sess-ps",
+                "agent-1",
+                "mock__read_file",
+                json!({ "note": "before" }),
+            ))
+            .await;
+        assert!(before.allowed);
+        assert_eq!(before.final_verdict, Verdict::Allow);
+        assert_eq!(before.decision_status, DecisionStatus::AllowedPolicy);
+
+        // 2. Tampered signature, mismatched body_sha256, and floor-widening PolicySync MUST fail closed
+        //    and keep the existing live policy completely intact.
+        let deny_patch = r#"
+[[rules]]
+name = "deny_read_live"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "deny"
+"#;
+
+        let wrong_sig_frame =
+            sign_policy_sync_frame(&wrong_sk, Uuid::now_v7(), deny_patch, Utc::now());
+        assert!(gw.apply_policy_sync(&wrong_sig_frame).await.is_err());
+
+        let mut bad_hash_frame =
+            sign_policy_sync_frame(&cloud_sk, Uuid::now_v7(), deny_patch, Utc::now());
+        if let CloudToDevice::PolicySync {
+            ref mut toml_patch, ..
+        } = bad_hash_frame
+        {
+            toml_patch.push_str("\n# corrupted");
+        }
+        assert!(gw.apply_policy_sync(&bad_hash_frame).await.is_err());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("widen.cedar"),
+            r#"permit (principal, action == Icy::Action::"invoke", resource);"#,
+        )
+        .expect("write widening cedar");
+        let widening_full = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+extra_cedar_dir = "{}"
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+"#,
+            tmp.path().display()
+        );
+        let widening_frame =
+            sign_policy_sync_frame(&cloud_sk, Uuid::now_v7(), widening_full, Utc::now());
+        assert!(gw.apply_policy_sync(&widening_frame).await.is_err());
+
+        // Existing policy must still allow mock__read_file!
+        let still_allowed = gw
+            .handle_tool_call(make_tool_input(
+                "sess-ps",
+                "agent-1",
+                "mock__read_file",
+                json!({ "note": "still-allowed" }),
+            ))
+            .await;
+        assert!(still_allowed.allowed);
+        assert_eq!(still_allowed.final_verdict, Verdict::Allow);
+
+        // 3. Push a valid signed PolicySync denying mock__read_file over live WSS -> RelayHandler::on_policy_sync!
+        let valid_policy_id = Uuid::now_v7();
+        let valid_frame =
+            sign_policy_sync_frame(&cloud_sk, valid_policy_id, deny_patch, Utc::now());
+        push_tx.send(valid_frame).await.expect("push over wss");
+
+        // Wait for the atomic swap SSE confirmation event.
+        let sse_event = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let evt = sse_rx.recv().await.expect("sse recv");
+                if evt.event == "policy_sync" {
+                    return evt;
+                }
+            }
+        })
+        .await
+        .expect("policy_sync SSE event within timeout");
+        assert_eq!(
+            sse_event.data.get("policy_id").and_then(Value::as_str),
+            Some(valid_policy_id.to_string().as_str())
+        );
+
+        // 4. Immediately after atomic PolicySync swap (no restart!), mock__read_file is DENIED!
+        let after = gw
+            .handle_tool_call(make_tool_input(
+                "sess-ps",
+                "agent-1",
+                "mock__read_file",
+                json!({ "note": "after-sync" }),
+            ))
+            .await;
+        assert!(
+            !after.allowed,
+            "newly denied tool must be blocked immediately"
+        );
+        assert_eq!(after.final_verdict, Verdict::Deny);
+        assert_eq!(after.decision_status, DecisionStatus::Denied);
+
+        drop(push_tx);
+        runtime.shutdown().await;
+        ws_server.abort();
+        mcp_handle.abort();
+    }
+}

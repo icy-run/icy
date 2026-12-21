@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CanaryEvent",
+  "description": "Audit event recorded when an outbound tool call matches a planted canary token.",
+  "type": "object",
+  "properties": {
+    "canary_id": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "namespaced_tool": {
+      "type": "string"
+    },
+    "encoding_matched": {
+      "description": "Encoding in which the canary token matched (`\"raw\"`, `\"base64\"`, or `\"hex\"`).",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "canary_id",
+    "session_id",
+    "namespaced_tool",
+    "encoding_matched"
+  ]
+}

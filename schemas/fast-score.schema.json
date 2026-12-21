@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FastScore",
+  "description": "Output from the fast tier semantic classifier.",
+  "type": "object",
+  "properties": {
+    "family_probs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "format": "double"
+      }
+    },
+    "model_id": {
+      "type": "string"
+    },
+    "latency_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "family_probs",
+    "model_id",
+    "latency_ms"
+  ]
+}

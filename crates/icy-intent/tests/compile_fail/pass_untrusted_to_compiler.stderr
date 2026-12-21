@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/compile_fail/pass_untrusted_to_compiler.rs:21:38
+   |
+21 |     let _ = compiler.compile_session(&obs, &ir, None).await;
+   |                      --------------- ^^^^ expected `&TrustedPromptInput`, found `&UntrustedObservation`
+   |                      |
+   |                      arguments to this method are incorrect
+   |
+   = note: expected reference `&TrustedPromptInput`
+              found reference `&UntrustedObservation`
+note: method defined here
+  --> src/compiler.rs
+   |
+   |     pub async fn compile_session(
+   |                  ^^^^^^^^^^^^^^^

@@ -1,0 +1,28 @@
+[package]
+name = "icy-store-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Embedded SQLite (WAL) persistence for icy: events, taint ledger, spend ledger, schema pins, audit log"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+icy-types.workspace = true
+iso_currency.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,19 +1,78 @@
-# cargo deny: known vulnerabilities, license allow-list, and trusted sources only.
+# cargo-deny configuration for the icy workspace
+# Run in CI: cargo deny check advisories licenses bans sources
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
 [advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "Transitive libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6 (CVE-2026-119375 requires opening an attacker-crafted DB + mismatched -wal file; icy-local only opens its own owner-local icy.db). Tracked for sqlx 0.9 upgrade prior to GATE-A." },
+    { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained notice on chrono 0.4.x (required by sqlx 0.8 and schemars 1.2; no security vulnerability)." },
+]
 
 [licenses]
-allow = [
-  "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "ISC",
-  "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0", "BSL-1.0", "CDLA-Permissive-2.0",
-]
+version = 2
 confidence-threshold = 0.8
+# Allowlist only commercially permissive licenses (zero copyleft / zero GPL / zero AGPL).
+# Any GPL-3.0, AGPL-3.0, CC-BY-NC, or unlicensed crate fails CI automatically.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "0BSD",
+    "Unlicense",
+    "OpenSSL", # Needed only if ring/aws-lc-rs transitively carries legacy notices
+]
+# Explicit file-level weak-copyleft exceptions for pinned Passkey/WebAuthn crates in icy-cloud only.
+# Zero GPL-3.0 / AGPL-3.0 crates are permitted anywhere.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "webauthn-rs" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-core" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-proto" },
+    { allow = ["MPL-2.0"], crate = "webauthn-attestation-ca" },
+    { allow = ["MPL-2.0"], crate = "crypto-glue" },
+]
+
+[licenses.private]
+ignore = true
 
 [bans]
-multiple-versions = "allow"
+multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Enforce pure rustls across reqwest & tokio-tungstenite; block native/OpenSSL drift
+deny = [
+    { name = "openssl-sys", reason = "Use rustls instead of OpenSSL for static musl builds and consistent TLS validation." },
+    { name = "native-tls", reason = "Use rustls instead of platform native-tls." },
+]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

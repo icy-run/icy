@@ -1,0 +1,1188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StagedAction",
+  "description": "Morning Outbox action staged for asynchronous review and stale-state-guarded release.",
+  "type": "object",
+  "properties": {
+    "stage_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "call_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "canonical_call": {
+      "$ref": "#/$defs/CanonicalCall"
+    },
+    "body_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "status": {
+      "$ref": "#/$defs/StagedActionStatus",
+      "default": "pending"
+    },
+    "staged_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "state_precondition": {
+      "description": "Optional state precondition re-verified before `ReleaseStaged` executes.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StatePrecondition"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "stage_id",
+    "call_id",
+    "canonical_call",
+    "body_sha256",
+    "staged_at"
+  ],
+  "$defs": {
+    "CanonicalCall": {
+      "description": "Canonicalized MCP tool call produced by `icy-canon` before PDP evaluation.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "upstream": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "namespaced_tool": {
+          "type": "string"
+        },
+        "canonical_args": true,
+        "canonical_args_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "resolved_paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CanonicalPath"
+          }
+        },
+        "resolved_urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CanonicalUrl"
+          }
+        },
+        "money": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MoneyAmount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope_verified": {
+          "type": "boolean"
+        },
+        "received_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "session_id",
+        "agent_id",
+        "upstream",
+        "tool",
+        "namespaced_tool",
+        "canonical_args",
+        "canonical_args_sha256",
+        "resolved_paths",
+        "resolved_urls",
+        "scope_verified",
+        "received_at"
+      ]
+    },
+    "CanonicalPath": {
+      "description": "Canonicalized filesystem path bound to an allowed root.",
+      "type": "object",
+      "properties": {
+        "original": {
+          "type": "string"
+        },
+        "canonical": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "verified_beneath_root": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "original",
+        "canonical",
+        "root",
+        "verified_beneath_root"
+      ]
+    },
+    "CanonicalUrl": {
+      "description": "Canonicalized URL normalized to ASCII Punycode with connect-time resolved IPs.",
+      "type": "object",
+      "properties": {
+        "original": {
+          "type": "string"
+        },
+        "normalized": {
+          "type": "string"
+        },
+        "scheme": {
+          "type": "string"
+        },
+        "host_ascii": {
+          "type": "string"
+        },
+        "registrable_domain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "resolved_ips": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "original",
+        "normalized",
+        "scheme",
+        "host_ascii",
+        "port",
+        "resolved_ips"
+      ]
+    },
+    "MoneyAmount": {
+      "description": "Exact monetary amount serialized strictly as a base-10 string with an ISO-4217 currency code.",
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^-?\\d+(\\.\\d+)?$"
+        },
+        "currency": {
+          "$ref": "#/$defs/Currency"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "amount",
+        "currency"
+      ]
+    },
+    "Currency": {
+      "oneOf": [
+        {
+          "description": "United Arab Emirates dirham",
+          "type": "string",
+          "const": "AED"
+        },
+        {
+          "description": "Afghan afghani",
+          "type": "string",
+          "const": "AFN"
+        },
+        {
+          "description": "Albanian lek",
+          "type": "string",
+          "const": "ALL"
+        },
+        {
+          "description": "Armenian dram",
+          "type": "string",
+          "const": "AMD"
+        },
+        {
+          "description": "Caribean guilder",
+          "type": "string",
+          "const": "XCG"
+        },
+        {
+          "description": "Angolan kwanza",
+          "type": "string",
+          "const": "AOA"
+        },
+        {
+          "description": "Argentine peso",
+          "type": "string",
+          "const": "ARS"
+        },
+        {
+          "description": "Australian dollar",
+          "type": "string",
+          "const": "AUD"
+        },
+        {
+          "description": "Aruban florin",
+          "type": "string",
+          "const": "AWG"
+        },
+        {
+          "description": "Azerbaijani manat",
+          "type": "string",
+          "const": "AZN"
+        },
+        {
+          "description": "Bosnia and Herzegovina convertible mark",
+          "type": "string",
+          "const": "BAM"
+        },
+        {
+          "description": "Barbados dollar",
+          "type": "string",
+          "const": "BBD"
+        },
+        {
+          "description": "Bangladeshi taka",
+          "type": "string",
+          "const": "BDT"
+        },
+        {
+          "description": "Bulgarian lev",
+          "type": "string",
+          "const": "BGN"
+        },
+        {
+          "description": "Bahraini dinar",
+          "type": "string",
+          "const": "BHD"
+        },
+        {
+          "description": "Burundian franc",
+          "type": "string",
+          "const": "BIF"
+        },
+        {
+          "description": "Bermudian dollar",
+          "type": "string",
+          "const": "BMD"
+        },
+        {
+          "description": "Brunei dollar",
+          "type": "string",
+          "const": "BND"
+        },
+        {
+          "description": "Boliviano",
+          "type": "string",
+          "const": "BOB"
+        },
+        {
+          "description": "Bolivian Mvdol",
+          "type": "string",
+          "const": "BOV"
+        },
+        {
+          "description": "Brazilian real",
+          "type": "string",
+          "const": "BRL"
+        },
+        {
+          "description": "Bahamian dollar",
+          "type": "string",
+          "const": "BSD"
+        },
+        {
+          "description": "Bhutanese ngultrum",
+          "type": "string",
+          "const": "BTN"
+        },
+        {
+          "description": "Botswana pula",
+          "type": "string",
+          "const": "BWP"
+        },
+        {
+          "description": "Belarusian ruble",
+          "type": "string",
+          "const": "BYN"
+        },
+        {
+          "description": "Belize dollar",
+          "type": "string",
+          "const": "BZD"
+        },
+        {
+          "description": "Canadian dollar",
+          "type": "string",
+          "const": "CAD"
+        },
+        {
+          "description": "Congolese franc",
+          "type": "string",
+          "const": "CDF"
+        },
+        {
+          "description": "WIR Euro",
+          "type": "string",
+          "const": "CHE"
+        },
+        {
+          "description": "Swiss franc",
+          "type": "string",
+          "const": "CHF"
+        },
+        {
+          "description": "WIR Franc",
+          "type": "string",
+          "const": "CHW"
+        },
+        {
+          "description": "Unidad de Fomento",
+          "type": "string",
+          "const": "CLF"
+        },
+        {
+          "description": "Chilean peso",
+          "type": "string",
+          "const": "CLP"
+        },
+        {
+          "description": "Renminbi (Chinese) yuan",
+          "type": "string",
+          "const": "CNY"
+        },
+        {
+          "description": "Colombian peso",
+          "type": "string",
+          "const": "COP"
+        },
+        {
+          "description": "Unidad de Valor Real (UVR)",
+          "type": "string",
+          "const": "COU"
+        },
+        {
+          "description": "Costa Rican colon",
+          "type": "string",
+          "const": "CRC"
+        },
+        {
+          "description": "Cuban convertible peso",
+          "type": "string",
+          "const": "CUC"
+        },
+        {
+          "description": "Cuban peso",
+          "type": "string",
+          "const": "CUP"
+        },
+        {
+          "description": "Cape Verdean escudo",
+          "type": "string",
+          "const": "CVE"
+        },
+        {
+          "description": "Czech koruna",
+          "type": "string",
+          "const": "CZK"
+        },
+        {
+          "description": "Djiboutian franc",
+          "type": "string",
+          "const": "DJF"
+        },
+        {
+          "description": "Danish krone",
+          "type": "string",
+          "const": "DKK"
+        },
+        {
+          "description": "Dominican peso",
+          "type": "string",
+          "const": "DOP"
+        },
+        {
+          "description": "Algerian dinar",
+          "type": "string",
+          "const": "DZD"
+        },
+        {
+          "description": "Egyptian pound",
+          "type": "string",
+          "const": "EGP"
+        },
+        {
+          "description": "Eritrean nakfa",
+          "type": "string",
+          "const": "ERN"
+        },
+        {
+          "description": "Ethiopian birr",
+          "type": "string",
+          "const": "ETB"
+        },
+        {
+          "description": "Euro",
+          "type": "string",
+          "const": "EUR"
+        },
+        {
+          "description": "Fiji dollar",
+          "type": "string",
+          "const": "FJD"
+        },
+        {
+          "description": "Falkland Islands pound",
+          "type": "string",
+          "const": "FKP"
+        },
+        {
+          "description": "Pound sterling",
+          "type": "string",
+          "const": "GBP"
+        },
+        {
+          "description": "Georgian lari",
+          "type": "string",
+          "const": "GEL"
+        },
+        {
+          "description": "Ghanaian cedi",
+          "type": "string",
+          "const": "GHS"
+        },
+        {
+          "description": "Gibraltar pound",
+          "type": "string",
+          "const": "GIP"
+        },
+        {
+          "description": "Gambian dalasi",
+          "type": "string",
+          "const": "GMD"
+        },
+        {
+          "description": "Guinean franc",
+          "type": "string",
+          "const": "GNF"
+        },
+        {
+          "description": "Guatemalan quetzal",
+          "type": "string",
+          "const": "GTQ"
+        },
+        {
+          "description": "Guyanese dollar",
+          "type": "string",
+          "const": "GYD"
+        },
+        {
+          "description": "Hong Kong dollar",
+          "type": "string",
+          "const": "HKD"
+        },
+        {
+          "description": "Honduran lempira",
+          "type": "string",
+          "const": "HNL"
+        },
+        {
+          "description": "Croatian kuna",
+          "type": "string",
+          "const": "HRK"
+        },
+        {
+          "description": "Haitian gourde",
+          "type": "string",
+          "const": "HTG"
+        },
+        {
+          "description": "Hungarian forint",
+          "type": "string",
+          "const": "HUF"
+        },
+        {
+          "description": "Indonesian rupiah",
+          "type": "string",
+          "const": "IDR"
+        },
+        {
+          "description": "Israeli new shekel",
+          "type": "string",
+          "const": "ILS"
+        },
+        {
+          "description": "Indian rupee",
+          "type": "string",
+          "const": "INR"
+        },
+        {
+          "description": "Iraqi dinar",
+          "type": "string",
+          "const": "IQD"
+        },
+        {
+          "description": "Iranian rial",
+          "type": "string",
+          "const": "IRR"
+        },
+        {
+          "description": "Icelandic króna",
+          "type": "string",
+          "const": "ISK"
+        },
+        {
+          "description": "Jamaican dollar",
+          "type": "string",
+          "const": "JMD"
+        },
+        {
+          "description": "Jordanian dinar",
+          "type": "string",
+          "const": "JOD"
+        },
+        {
+          "description": "Japanese yen",
+          "type": "string",
+          "const": "JPY"
+        },
+        {
+          "description": "Kenyan shilling",
+          "type": "string",
+          "const": "KES"
+        },
+        {
+          "description": "Kyrgyzstani som",
+          "type": "string",
+          "const": "KGS"
+        },
+        {
+          "description": "Cambodian riel",
+          "type": "string",
+          "const": "KHR"
+        },
+        {
+          "description": "Comoro franc",
+          "type": "string",
+          "const": "KMF"
+        },
+        {
+          "description": "North Korean won",
+          "type": "string",
+          "const": "KPW"
+        },
+        {
+          "description": "South Korean won",
+          "type": "string",
+          "const": "KRW"
+        },
+        {
+          "description": "Kuwaiti dinar",
+          "type": "string",
+          "const": "KWD"
+        },
+        {
+          "description": "Cayman Islands dollar",
+          "type": "string",
+          "const": "KYD"
+        },
+        {
+          "description": "Kazakhstani tenge",
+          "type": "string",
+          "const": "KZT"
+        },
+        {
+          "description": "Lao kip",
+          "type": "string",
+          "const": "LAK"
+        },
+        {
+          "description": "Lebanese pound",
+          "type": "string",
+          "const": "LBP"
+        },
+        {
+          "description": "Sri Lankan rupee",
+          "type": "string",
+          "const": "LKR"
+        },
+        {
+          "description": "Liberian dollar",
+          "type": "string",
+          "const": "LRD"
+        },
+        {
+          "description": "Lesotho loti",
+          "type": "string",
+          "const": "LSL"
+        },
+        {
+          "description": "Libyan dinar",
+          "type": "string",
+          "const": "LYD"
+        },
+        {
+          "description": "Moroccan dirham",
+          "type": "string",
+          "const": "MAD"
+        },
+        {
+          "description": "Moldovan leu",
+          "type": "string",
+          "const": "MDL"
+        },
+        {
+          "description": "Malagasy ariary",
+          "type": "string",
+          "const": "MGA"
+        },
+        {
+          "description": "Macedonian denar",
+          "type": "string",
+          "const": "MKD"
+        },
+        {
+          "description": "Myanmar kyat",
+          "type": "string",
+          "const": "MMK"
+        },
+        {
+          "description": "Mongolian tögrög",
+          "type": "string",
+          "const": "MNT"
+        },
+        {
+          "description": "Macanese pataca",
+          "type": "string",
+          "const": "MOP"
+        },
+        {
+          "description": "Mauritanian ouguiya",
+          "type": "string",
+          "const": "MRU"
+        },
+        {
+          "description": "Mauritian rupee",
+          "type": "string",
+          "const": "MUR"
+        },
+        {
+          "description": "Maldivian rufiyaa",
+          "type": "string",
+          "const": "MVR"
+        },
+        {
+          "description": "Malawian kwacha",
+          "type": "string",
+          "const": "MWK"
+        },
+        {
+          "description": "Mexican peso",
+          "type": "string",
+          "const": "MXN"
+        },
+        {
+          "description": "Mexican Unidad de Inversion (UDI)",
+          "type": "string",
+          "const": "MXV"
+        },
+        {
+          "description": "Malaysian ringgit",
+          "type": "string",
+          "const": "MYR"
+        },
+        {
+          "description": "Mozambican metical",
+          "type": "string",
+          "const": "MZN"
+        },
+        {
+          "description": "Namibian dollar",
+          "type": "string",
+          "const": "NAD"
+        },
+        {
+          "description": "Nigerian naira",
+          "type": "string",
+          "const": "NGN"
+        },
+        {
+          "description": "Nicaraguan córdoba",
+          "type": "string",
+          "const": "NIO"
+        },
+        {
+          "description": "Norwegian krone",
+          "type": "string",
+          "const": "NOK"
+        },
+        {
+          "description": "Nepalese rupee",
+          "type": "string",
+          "const": "NPR"
+        },
+        {
+          "description": "New Zealand dollar",
+          "type": "string",
+          "const": "NZD"
+        },
+        {
+          "description": "Omani rial",
+          "type": "string",
+          "const": "OMR"
+        },
+        {
+          "description": "Panamanian balboa",
+          "type": "string",
+          "const": "PAB"
+        },
+        {
+          "description": "Peruvian sol",
+          "type": "string",
+          "const": "PEN"
+        },
+        {
+          "description": "Papua New Guinean kina",
+          "type": "string",
+          "const": "PGK"
+        },
+        {
+          "description": "Philippine peso",
+          "type": "string",
+          "const": "PHP"
+        },
+        {
+          "description": "Pakistani rupee",
+          "type": "string",
+          "const": "PKR"
+        },
+        {
+          "description": "Polish złoty",
+          "type": "string",
+          "const": "PLN"
+        },
+        {
+          "description": "Paraguayan guaraní",
+          "type": "string",
+          "const": "PYG"
+        },
+        {
+          "description": "Qatari riyal",
+          "type": "string",
+          "const": "QAR"
+        },
+        {
+          "description": "Romanian leu",
+          "type": "string",
+          "const": "RON"
+        },
+        {
+          "description": "Serbian dinar",
+          "type": "string",
+          "const": "RSD"
+        },
+        {
+          "description": "Russian ruble",
+          "type": "string",
+          "const": "RUB"
+        },
+        {
+          "description": "Rwandan franc",
+          "type": "string",
+          "const": "RWF"
+        },
+        {
+          "description": "Saudi riyal",
+          "type": "string",
+          "const": "SAR"
+        },
+        {
+          "description": "Solomon Islands dollar",
+          "type": "string",
+          "const": "SBD"
+        },
+        {
+          "description": "Seychelles rupee",
+          "type": "string",
+          "const": "SCR"
+        },
+        {
+          "description": "Sudanese pound",
+          "type": "string",
+          "const": "SDG"
+        },
+        {
+          "description": "Swedish krona/kronor",
+          "type": "string",
+          "const": "SEK"
+        },
+        {
+          "description": "Singapore dollar",
+          "type": "string",
+          "const": "SGD"
+        },
+        {
+          "description": "Saint Helena pound",
+          "type": "string",
+          "const": "SHP"
+        },
+        {
+          "description": "Sierra Leonean leone",
+          "type": "string",
+          "const": "SLE"
+        },
+        {
+          "description": "Sierra Leonean leone",
+          "type": "string",
+          "const": "SLL"
+        },
+        {
+          "description": "Somali shilling",
+          "type": "string",
+          "const": "SOS"
+        },
+        {
+          "description": "Surinamese dollar",
+          "type": "string",
+          "const": "SRD"
+        },
+        {
+          "description": "South Sudanese pound",
+          "type": "string",
+          "const": "SSP"
+        },
+        {
+          "description": "São Tomé and Príncipe dobra",
+          "type": "string",
+          "const": "STN"
+        },
+        {
+          "description": "Salvadoran colón",
+          "type": "string",
+          "const": "SVC"
+        },
+        {
+          "description": "Syrian pound",
+          "type": "string",
+          "const": "SYP"
+        },
+        {
+          "description": "Swazi lilangeni",
+          "type": "string",
+          "const": "SZL"
+        },
+        {
+          "description": "Thai baht",
+          "type": "string",
+          "const": "THB"
+        },
+        {
+          "description": "Tajikistani somoni",
+          "type": "string",
+          "const": "TJS"
+        },
+        {
+          "description": "Turkmenistan manat",
+          "type": "string",
+          "const": "TMT"
+        },
+        {
+          "description": "Tunisian dinar",
+          "type": "string",
+          "const": "TND"
+        },
+        {
+          "description": "Tongan paʻanga",
+          "type": "string",
+          "const": "TOP"
+        },
+        {
+          "description": "Turkish lira",
+          "type": "string",
+          "const": "TRY"
+        },
+        {
+          "description": "Trinidad and Tobago dollar",
+          "type": "string",
+          "const": "TTD"
+        },
+        {
+          "description": "New Taiwan dollar",
+          "type": "string",
+          "const": "TWD"
+        },
+        {
+          "description": "Tanzanian shilling",
+          "type": "string",
+          "const": "TZS"
+        },
+        {
+          "description": "Ukrainian hryvnia",
+          "type": "string",
+          "const": "UAH"
+        },
+        {
+          "description": "Ugandan shilling",
+          "type": "string",
+          "const": "UGX"
+        },
+        {
+          "description": "United States dollar",
+          "type": "string",
+          "const": "USD"
+        },
+        {
+          "description": "United States dollar (next day)",
+          "type": "string",
+          "const": "USN"
+        },
+        {
+          "description": "Uruguay Peso en Unidades Indexadas (URUIURUI)",
+          "type": "string",
+          "const": "UYI"
+        },
+        {
+          "description": "Uruguayan peso",
+          "type": "string",
+          "const": "UYU"
+        },
+        {
+          "description": "Unidad previsional",
+          "type": "string",
+          "const": "UYW"
+        },
+        {
+          "description": "Uzbekistan som",
+          "type": "string",
+          "const": "UZS"
+        },
+        {
+          "description": "Venezuelan bolívar soberano",
+          "type": "string",
+          "const": "VED"
+        },
+        {
+          "description": "Venezuelan bolívar soberano",
+          "type": "string",
+          "const": "VES"
+        },
+        {
+          "description": "Vietnamese đồng",
+          "type": "string",
+          "const": "VND"
+        },
+        {
+          "description": "Vanuatu vatu",
+          "type": "string",
+          "const": "VUV"
+        },
+        {
+          "description": "Samoan tala",
+          "type": "string",
+          "const": "WST"
+        },
+        {
+          "description": "Arab Accounting Dinar",
+          "type": "string",
+          "const": "XAD"
+        },
+        {
+          "description": "CFA franc BEAC",
+          "type": "string",
+          "const": "XAF"
+        },
+        {
+          "description": "Silver (one troy ounce)",
+          "type": "string",
+          "const": "XAG"
+        },
+        {
+          "description": "Gold (one troy ounce)",
+          "type": "string",
+          "const": "XAU"
+        },
+        {
+          "description": "European Composite Unit (EURCO)",
+          "type": "string",
+          "const": "XBA"
+        },
+        {
+          "description": "European Monetary Unit (E.M.U.-6)",
+          "type": "string",
+          "const": "XBB"
+        },
+        {
+          "description": "European Unit of Account 9 (E.U.A.-9)",
+          "type": "string",
+          "const": "XBC"
+        },
+        {
+          "description": "European Unit of Account 17 (E.U.A.-17)",
+          "type": "string",
+          "const": "XBD"
+        },
+        {
+          "description": "East Caribbean dollar",
+          "type": "string",
+          "const": "XCD"
+        },
+        {
+          "description": "Special drawing rights",
+          "type": "string",
+          "const": "XDR"
+        },
+        {
+          "description": "CFA franc BCEAO",
+          "type": "string",
+          "const": "XOF"
+        },
+        {
+          "description": "Palladium (one troy ounce)",
+          "type": "string",
+          "const": "XPD"
+        },
+        {
+          "description": "CFP franc (franc Pacifique)",
+          "type": "string",
+          "const": "XPF"
+        },
+        {
+          "description": "Platinum (one troy ounce)",
+          "type": "string",
+          "const": "XPT"
+        },
+        {
+          "description": "SUCRE",
+          "type": "string",
+          "const": "XSU"
+        },
+        {
+          "description": "Code reserved for testing",
+          "type": "string",
+          "const": "XTS"
+        },
+        {
+          "description": "ADB Unit of Account",
+          "type": "string",
+          "const": "XUA"
+        },
+        {
+          "description": "No currency",
+          "type": "string",
+          "const": "XXX"
+        },
+        {
+          "description": "Yemeni rial",
+          "type": "string",
+          "const": "YER"
+        },
+        {
+          "description": "South African rand",
+          "type": "string",
+          "const": "ZAR"
+        },
+        {
+          "description": "Zambian kwacha",
+          "type": "string",
+          "const": "ZMW"
+        },
+        {
+          "description": "Zimbabwean dollar",
+          "type": "string",
+          "const": "ZWL"
+        },
+        {
+          "description": "Zimbabwe Gold",
+          "type": "string",
+          "const": "ZWG"
+        }
+      ]
+    },
+    "StagedActionStatus": {
+      "description": "Lifecycle state of a Morning Outbox [`StagedAction`].",
+      "type": "string",
+      "enum": [
+        "pending",
+        "released",
+        "rejected_by_stale_state",
+        "rejected_by_user",
+        "expired"
+      ]
+    },
+    "StatePrecondition": {
+      "description": "Precondition snapshot captured when an action is `STAGE`d and re-verified\nimmediately before `ReleaseStaged` (\"Ship\" / \"Ship All\") executes.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StatePreconditionKind"
+        },
+        "target": {
+          "description": "Repo path, canonical file path, or thread/object identifier.",
+          "type": "string"
+        },
+        "expected_hash": {
+          "description": "Hex-encoded SHA-256, git commit OID, or canonical count digest.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "target",
+        "expected_hash"
+      ]
+    },
+    "StatePreconditionKind": {
+      "description": "Kind of state precondition captured when an action is `STAGE`d.",
+      "type": "string",
+      "enum": [
+        "git_head",
+        "file_sha256",
+        "thread_count"
+      ]
+    }
+  }
+}

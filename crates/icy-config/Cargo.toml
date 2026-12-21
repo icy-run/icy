@@ -1,0 +1,29 @@
+[package]
+name = "icy-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "icy.toml parser and deterministic compiler to Cedar v4.16.0 policies, SQL temporal predicates, and SymCC floor verification"
+
+[lints]
+workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+cedar-policy-symcc.workspace = true
+icy-types.workspace = true
+iso_currency.workspace = true
+regex.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

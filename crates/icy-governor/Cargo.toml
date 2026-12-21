@@ -1,0 +1,29 @@
+[package]
+name = "icy-governor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Method 2: ExAUL-Lattice bandit threshold governor with DTCR cold-start guard and regime-shift detection"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+icy-ml-types.workspace = true
+icy-types.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+icy-ml-fixtures.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

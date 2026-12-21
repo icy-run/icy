@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test fixtures and example pack token placeholders"
+paths = [
+  '''^crates/.*/tests/.*''',
+  '''^bins/.*/tests/.*''',
+  '''^packs/.*/icy\.toml$''',
+]

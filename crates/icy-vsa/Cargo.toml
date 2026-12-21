@@ -1,0 +1,32 @@
+[package]
+name = "icy-vsa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Method 3: Static-VSA 4096-bit provenance algebra, model2vec-rs INT8 adapter, and Hamming episodic memory"
+
+[lints]
+workspace = true
+
+[dependencies]
+half.workspace = true
+hex.workspace = true
+icy-ml-types.workspace = true
+icy-types.workspace = true
+model2vec-rs.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+icy-ml-fixtures.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

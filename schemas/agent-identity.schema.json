@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentIdentity",
+  "description": "Verified local caller identity derived strictly from a constant-time bearer token\nlookup or Unix socket `SO_PEERCRED`—never from unverified request headers.",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "type": "string"
+    },
+    "trusted_harness": {
+      "description": "Only trusted harnesses (`icy-harness`, verified runners) may rotate `X-Icy-Task`.",
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "agent_id",
+    "trusted_harness"
+  ]
+}

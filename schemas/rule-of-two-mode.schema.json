@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RuleOfTwoMode",
+  "description": "How Rule-of-Two escalations behave when a session holds both Sensitive and Untrusted taint.",
+  "oneOf": [
+    {
+      "description": "Hold synchronously for live phone approval (strict interactive mode).",
+      "type": "string",
+      "const": "ask"
+    },
+    {
+      "description": "Queue asynchronously in the Morning Outbox (`STAGE`) to avoid 3 AM fatigue lockouts.",
+      "type": "string",
+      "const": "stage"
+    }
+  ]
+}

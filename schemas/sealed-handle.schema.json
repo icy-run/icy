@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SealedHandle",
+  "description": "Opaque handle referencing a secret sealed in `icy-vault` for a given session.",
+  "type": "object",
+  "properties": {
+    "handle": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "value_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "handle",
+    "kind",
+    "session_id",
+    "value_sha256"
+  ]
+}

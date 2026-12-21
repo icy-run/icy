@@ -1,0 +1,133 @@
+# icy Starter Pack: Orca (Multi-Tool Orchestrator Agent)
+#
+# Tailored for multi-step orchestration across workspace files, inbox drafts,
+# GitHub PR drafts, and local semantic deciders. Defaults inbox/PR workflows to
+# non-egress draft sinks (`gmail__create_draft`, `github__create_pr_draft`) for
+# ALLOW while gating outbound sends and merges to ASK / STAGE via Rule-of-Two.
+#
+# IMPORTANT: Replace the synthetic placeholder `token_sha256` below by running
+# `icy init` (which generates a 256-bit random bearer token and writes its lowercase
+# SHA-256 hex digest here: `printf '%s' "$ICY_AGENT_TOKEN" | sha256sum`).
+
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 12
+rule_of_two_mode = "stage"
+on_ask_timeout = "deny"
+require_passkey_for_leases = true
+allow_totp_for_leases = false
+
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
+
+[agents.orca]
+# Synthetic placeholder digest for `icy-placeholder-orca-token-replace-via-icy-init`.
+# Run `icy init` to mint a real per-agent bearer token and update `token_sha256`.
+token_sha256 = "789c93c7b3d3e59e5028aeff1e54295d89798973e5a14095cbfe08fe3dcf2c41"
+# Set `trusted_harness = true` ONLY if an outer verified `icy-harness` process
+# controls `X-Icy-Task` rotation outside the LLM's control.
+trusted_harness = false
+
+[spend_caps]
+currency = "USD"
+per_session_max = "50.00"
+per_agent_daily_max = "150.00"
+per_user_daily_max = "250.00"
+new_payee_requires_ask = true
+
+[upstreams.files]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+allowed_roots = ["/workspace"]
+mutating_tools = ["write_file", "delete_file"]
+
+[upstreams.gmail]
+transport = "http"
+url = "https://mcp-gmail.example.com/mcp"
+egress_tools = ["send"]
+mutating_tools = ["send", "create_draft"]
+
+[upstreams.github]
+transport = "http"
+url = "https://mcp-github.example.com/mcp"
+egress_tools = ["merge_pr", "push_branch", "create_comment"]
+mutating_tools = ["merge_pr", "push_branch", "create_pr_draft"]
+
+[upstreams.http]
+transport = "http"
+url = "https://mcp-http.example.com/mcp"
+egress_tools = ["post", "put", "request"]
+mutating_tools = ["post", "put"]
+
+[sealed_handles]
+enabled = true
+kinds = ["api_key", "aws_key", "bearer_token", "private_key", "email", "credit_card", "ssn"]
+redact_fields = [
+  "gmail__send.body",
+  "files__write.content",
+  "http__post.body",
+]
+
+[sealed_handles.allowed_sinks]
+"http__request" = ["$.headers.Authorization"]
+
+[canary_tokens]
+enabled = true
+auto_seed_env = true
+
+# Safe read-only inspection and non-egress draft sinks -> ALLOW.
+[[rules]]
+name = "orca_read_and_draft_sinks"
+agent = "orca"
+tools = [
+  "files__read_file",
+  "files__list_directory",
+  "gmail__list_messages",
+  "gmail__get_message",
+  "gmail__create_draft",
+  "github__list_prs",
+  "github__get_pr",
+  "github__get_diff",
+  "github__create_pr_draft",
+]
+verdict = "allow"
+
+# Real egress (email, HTTP POST, PR merges/pushes) requires human ASK / STAGE.
+[[rules]]
+name = "orca_gate_egress_and_merges"
+agent = "orca"
+tools = [
+  "gmail__send",
+  "github__merge_pr",
+  "github__push_branch",
+  "github__create_comment",
+  "http__post",
+  "files__write_file",
+]
+verdict = "ask"
+
+# Deny raw shell execution and destructive deletions.
+[[rules]]
+name = "orca_deny_shell_and_destructive"
+agent = "*"
+tools = [
+  "shell__exec",
+  "files__delete_file",
+  "github__delete_repo",
+]
+verdict = "deny"
+
+[[temporal_rules]]
+name = "orca_egress_burst_guard"
+agent = "orca"
+tools = ["gmail__send", "http__post", "github__merge_pr"]
+window_secs = 300
+threshold = 8
+scope = "session"
+verdict = "ask"

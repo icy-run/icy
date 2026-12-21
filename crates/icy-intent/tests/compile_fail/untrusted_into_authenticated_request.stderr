@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+  --> tests/compile_fail/untrusted_into_authenticated_request.rs:28:50
+   |
+28 |     let _ = TrustedPromptInput::construct(owner, obs, vec![schema]);
+   |             -----------------------------        ^^^ expected `AuthenticatedUserRequest`, found `UntrustedObservation`
+   |             |
+   |             arguments to this function are incorrect
+   |
+note: associated function defined here
+  --> src/isolation.rs
+   |
+   |     pub fn construct(
+   |            ^^^^^^^^^

@@ -1,0 +1,570 @@
+//! In-memory and locally persisted fail-closed Freeze Latch.
+//!
+//! Checked as Step 1 of the hot-path pipeline (before canonicalization or upstream forwarding):
+//! any matching active freeze scope (`Global`, `Device`, `Agent`, or `Session`) immediately
+//! transitions the call to `Verdict::Deny`.
+//!
+//! Supports instant updates from:
+//! - Local CLI / admin control endpoint (`icy freeze` / `icy unfreeze`), and
+//! - Cloud-pushed `CloudToDevice::FreezeCommand` frames AFTER strict Ed25519 signature verification.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+use chrono::{DateTime, Utc};
+use icy_types::FreezeScope;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::error::{LocalError, LocalResult};
+
+/// Default filename for persisted local freeze latch state.
+pub const FREEZE_STATE_FILENAME: &str = "freeze_state.json";
+
+const FREEZE_STATE_VERSION: u32 = 1;
+const BROADCAST_CAPACITY: usize = 64;
+
+/// Origin of a freeze or thaw command.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreezeSource {
+    /// Applied locally via the `icy freeze` / `icy unfreeze` CLI.
+    LocalCli,
+    /// Applied via the loopback `/admin/freeze` or `/admin/unfreeze` HTTP route.
+    LocalAdminApi,
+    /// Pushed over the outbound WSS relay after Ed25519 signature verification.
+    CloudRelay,
+}
+
+/// Recorded active freeze entry for a specific scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreezeEntry {
+    /// Target scope frozen by this entry.
+    pub scope: FreezeScope,
+    /// Timestamp when the freeze was issued.
+    pub issued_at: DateTime<Utc>,
+    /// Authority that issued this freeze.
+    pub source: FreezeSource,
+}
+
+/// Active freeze match returned by [`FreezeLatch::check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreezeMatch {
+    /// Matched freeze scope.
+    pub scope: FreezeScope,
+    /// Timestamp when the matched freeze was issued.
+    pub issued_at: DateTime<Utc>,
+    /// Authority that issued the matched freeze.
+    pub source: FreezeSource,
+}
+
+impl FreezeMatch {
+    /// Returns a concise, audit-safe description of why the call was frozen.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match &self.scope {
+            FreezeScope::Global => "blocked by active global FREEZE".to_owned(),
+            FreezeScope::Device { device_id } => {
+                format!("blocked by active device FREEZE ({device_id})")
+            }
+            FreezeScope::Agent { agent_id } => {
+                format!("blocked by active agent FREEZE ({agent_id})")
+            }
+            FreezeScope::Session { session_id } => {
+                format!("blocked by active session FREEZE ({session_id})")
+            }
+        }
+    }
+}
+
+/// Event emitted on [`FreezeLatch::subscribe`] whenever freeze state changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeNotification {
+    /// Target scope updated.
+    pub scope: FreezeScope,
+    /// `true` when frozen, `false` when thawed.
+    pub active: bool,
+    /// Timestamp of the command.
+    pub issued_at: DateTime<Utc>,
+    /// Authority that issued the command.
+    pub source: FreezeSource,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedFreezeState {
+    version: u32,
+    global: Option<FreezeEntry>,
+    devices: BTreeMap<String, FreezeEntry>,
+    agents: BTreeMap<String, FreezeEntry>,
+    sessions: BTreeMap<String, FreezeEntry>,
+}
+
+#[derive(Debug, Default)]
+struct FreezeStateInner {
+    global: Option<FreezeEntry>,
+    devices: BTreeMap<String, FreezeEntry>,
+    agents: BTreeMap<String, FreezeEntry>,
+    sessions: BTreeMap<String, FreezeEntry>,
+    /// Tracks the latest cloud `issued_at` per canonical scope key to reject stale replays.
+    last_cloud_ts: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl FreezeStateInner {
+    fn to_persisted(&self) -> PersistedFreezeState {
+        PersistedFreezeState {
+            version: FREEZE_STATE_VERSION,
+            global: self.global.clone(),
+            devices: self.devices.clone(),
+            agents: self.agents.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    fn from_persisted(state: PersistedFreezeState) -> LocalResult<Self> {
+        if state.version != FREEZE_STATE_VERSION {
+            return Err(LocalError::Gateway(format!(
+                "unsupported freeze state version {}",
+                state.version
+            )));
+        }
+        Ok(Self {
+            global: state.global,
+            devices: state.devices,
+            agents: state.agents,
+            sessions: state.sessions,
+            last_cloud_ts: BTreeMap::new(),
+        })
+    }
+
+    fn has_scoped_freezes(&self) -> bool {
+        !self.devices.is_empty() || !self.agents.is_empty() || !self.sessions.is_empty()
+    }
+}
+
+/// Fail-closed atomic + `RwLock` freeze latch checked as Step 1 of every hot-path call.
+///
+/// If the internal `RwLock` is ever poisoned, [`Self::check`] fails closed by returning a
+/// [`FreezeScope::Global`] match rather than allowing execution.
+#[derive(Debug)]
+pub struct FreezeLatch {
+    global_active: AtomicBool,
+    scoped_active: AtomicBool,
+    inner: RwLock<FreezeStateInner>,
+    state_file: Option<PathBuf>,
+    tx: broadcast::Sender<FreezeNotification>,
+}
+
+impl Default for FreezeLatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FreezeLatch {
+    /// Creates a new in-memory [`FreezeLatch`] with no active freezes.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        Self {
+            global_active: AtomicBool::new(false),
+            scoped_active: AtomicBool::new(false),
+            inner: RwLock::new(FreezeStateInner::default()),
+            state_file: None,
+            tx,
+        }
+    }
+
+    /// Creates a [`FreezeLatch`] backed by a persisted JSON state file on disk.
+    ///
+    /// If `path` already exists, its active freezes are loaded immediately before serving any
+    /// requests (fail-closed across restarts).
+    pub fn with_state_file(path: impl Into<PathBuf>) -> LocalResult<Self> {
+        let path = path.into();
+        let inner = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            let persisted: PersistedFreezeState = serde_json::from_str(&raw).map_err(|e| {
+                LocalError::Gateway(format!(
+                    "failed to parse freeze state file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            FreezeStateInner::from_persisted(persisted)?
+        } else {
+            FreezeStateInner::default()
+        };
+
+        let global_active = inner.global.is_some();
+        let scoped_active = inner.has_scoped_freezes();
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        Ok(Self {
+            global_active: AtomicBool::new(global_active),
+            scoped_active: AtomicBool::new(scoped_active),
+            inner: RwLock::new(inner),
+            state_file: Some(path),
+            tx,
+        })
+    }
+
+    /// Returns the persisted state file path, if configured.
+    #[must_use]
+    pub fn state_file(&self) -> Option<&Path> {
+        self.state_file.as_deref()
+    }
+
+    /// Subscribes to live freeze/thaw notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<FreezeNotification> {
+        self.tx.subscribe()
+    }
+
+    /// Fast hot-path Step 1 freeze check.
+    ///
+    /// Returns `Some(FreezeMatch)` if `Global`, `Device(device_id)`, `Agent(agent_id)`, or
+    /// `Session(session_id)` is currently frozen. Fails closed to a global freeze if the lock is
+    /// ever poisoned.
+    #[must_use]
+    pub fn check(&self, device_id: &str, agent_id: &str, session_id: &str) -> Option<FreezeMatch> {
+        let global_flag = self.global_active.load(Ordering::Acquire);
+        let scoped_flag = self.scoped_active.load(Ordering::Acquire);
+        if !global_flag && !scoped_flag {
+            return None;
+        }
+
+        let Ok(guard) = self.inner.read() else {
+            return Some(FreezeMatch {
+                scope: FreezeScope::Global,
+                issued_at: Utc::now(),
+                source: FreezeSource::LocalAdminApi,
+            });
+        };
+
+        if let Some(entry) = &guard.global {
+            return Some(FreezeMatch {
+                scope: entry.scope.clone(),
+                issued_at: entry.issued_at,
+                source: entry.source,
+            });
+        }
+        if let Some(entry) = guard.devices.get(device_id) {
+            return Some(FreezeMatch {
+                scope: entry.scope.clone(),
+                issued_at: entry.issued_at,
+                source: entry.source,
+            });
+        }
+        if let Some(entry) = guard.agents.get(agent_id) {
+            return Some(FreezeMatch {
+                scope: entry.scope.clone(),
+                issued_at: entry.issued_at,
+                source: entry.source,
+            });
+        }
+        if let Some(entry) = guard.sessions.get(session_id) {
+            return Some(FreezeMatch {
+                scope: entry.scope.clone(),
+                issued_at: entry.issued_at,
+                source: entry.source,
+            });
+        }
+        None
+    }
+
+    /// Returns `true` if a global freeze is active.
+    #[must_use]
+    pub fn is_global_frozen(&self) -> bool {
+        self.global_active.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if any global or scoped freeze is currently active.
+    #[must_use]
+    pub fn is_any_frozen(&self) -> bool {
+        self.global_active.load(Ordering::Acquire) || self.scoped_active.load(Ordering::Acquire)
+    }
+
+    /// Lists all currently active freeze entries in deterministic order.
+    #[must_use]
+    pub fn active_entries(&self) -> Vec<FreezeEntry> {
+        let Ok(guard) = self.inner.read() else {
+            return vec![FreezeEntry {
+                scope: FreezeScope::Global,
+                issued_at: Utc::now(),
+                source: FreezeSource::LocalAdminApi,
+            }];
+        };
+        let mut entries = Vec::new();
+        if let Some(g) = &guard.global {
+            entries.push(g.clone());
+        }
+        entries.extend(guard.devices.values().cloned());
+        entries.extend(guard.agents.values().cloned());
+        entries.extend(guard.sessions.values().cloned());
+        entries
+    }
+
+    /// Applies a local CLI or admin-endpoint freeze/thaw update and syncs the local state file.
+    pub fn apply_local(
+        &self,
+        scope: FreezeScope,
+        active: bool,
+        source: FreezeSource,
+        now: DateTime<Utc>,
+    ) -> LocalResult<FreezeNotification> {
+        self.apply_inner(scope, active, source, now, false)
+    }
+
+    /// Applies a cloud-pushed freeze/thaw command whose Ed25519 signature has ALREADY been
+    /// verified against the configured cloud `VerifyingKey`.
+    ///
+    /// Rejects stale replays with `issued_at` strictly earlier than the last verified cloud
+    /// command for the same scope.
+    pub fn apply_verified_cloud_command(
+        &self,
+        scope: FreezeScope,
+        active: bool,
+        issued_at: DateTime<Utc>,
+    ) -> LocalResult<FreezeNotification> {
+        self.apply_inner(scope, active, FreezeSource::CloudRelay, issued_at, true)
+    }
+
+    /// Reloads persisted freeze state from disk if a state file is configured.
+    pub fn reload_from_disk(&self) -> LocalResult<()> {
+        let Some(path) = &self.state_file else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(path)?;
+        let persisted: PersistedFreezeState = serde_json::from_str(&raw)?;
+        let loaded = FreezeStateInner::from_persisted(persisted)?;
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| LocalError::Gateway("freeze latch lock poisoned".to_owned()))?;
+        let last_cloud_ts = std::mem::take(&mut guard.last_cloud_ts);
+        *guard = loaded;
+        guard.last_cloud_ts = last_cloud_ts;
+        self.global_active
+            .store(guard.global.is_some(), Ordering::Release);
+        self.scoped_active
+            .store(guard.has_scoped_freezes(), Ordering::Release);
+        Ok(())
+    }
+
+    fn apply_inner(
+        &self,
+        scope: FreezeScope,
+        active: bool,
+        source: FreezeSource,
+        issued_at: DateTime<Utc>,
+        enforce_monotonic_cloud_ts: bool,
+    ) -> LocalResult<FreezeNotification> {
+        validate_scope(&scope)?;
+        let scope_key = canonical_scope_key(&scope);
+
+        let persisted_snapshot = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| LocalError::Gateway("freeze latch lock poisoned".to_owned()))?;
+
+            if enforce_monotonic_cloud_ts {
+                if let Some(&prev) = guard.last_cloud_ts.get(&scope_key)
+                    && issued_at < prev
+                {
+                    return Err(LocalError::Relay(format!(
+                        "rejecting stale cloud FreezeCommand for {scope_key}: issued_at {issued_at} < previous {prev}"
+                    )));
+                }
+                guard.last_cloud_ts.insert(scope_key, issued_at);
+            }
+
+            let entry = FreezeEntry {
+                scope: scope.clone(),
+                issued_at,
+                source,
+            };
+
+            match &scope {
+                FreezeScope::Global => {
+                    guard.global = if active { Some(entry) } else { None };
+                }
+                FreezeScope::Device { device_id } => {
+                    if active {
+                        guard.devices.insert(device_id.clone(), entry);
+                    } else {
+                        guard.devices.remove(device_id);
+                    }
+                }
+                FreezeScope::Agent { agent_id } => {
+                    if active {
+                        guard.agents.insert(agent_id.clone(), entry);
+                    } else {
+                        guard.agents.remove(agent_id);
+                    }
+                }
+                FreezeScope::Session { session_id } => {
+                    if active {
+                        guard.sessions.insert(session_id.clone(), entry);
+                    } else {
+                        guard.sessions.remove(session_id);
+                    }
+                }
+            }
+
+            self.global_active
+                .store(guard.global.is_some(), Ordering::Release);
+            self.scoped_active
+                .store(guard.has_scoped_freezes(), Ordering::Release);
+
+            if self.state_file.is_some() {
+                Some(guard.to_persisted())
+            } else {
+                None
+            }
+        };
+
+        if let (Some(path), Some(snapshot)) = (&self.state_file, persisted_snapshot) {
+            persist_freeze_state(path, &snapshot)?;
+        }
+
+        let notification = FreezeNotification {
+            scope,
+            active,
+            issued_at,
+            source,
+        };
+        let _ = self.tx.send(notification.clone());
+        tracing::info!(
+            scope = ?notification.scope,
+            active = notification.active,
+            source = ?notification.source,
+            "freeze latch state updated"
+        );
+        Ok(notification)
+    }
+}
+
+/// Returns `true` when `scope` covers the given `(device_id, agent_id, session_id)` tuple.
+#[must_use]
+pub fn scope_matches(
+    scope: &FreezeScope,
+    device_id: &str,
+    agent_id: &str,
+    session_id: &str,
+) -> bool {
+    match scope {
+        FreezeScope::Global => true,
+        FreezeScope::Device { device_id: target } => target == device_id,
+        FreezeScope::Agent { agent_id: target } => target == agent_id,
+        FreezeScope::Session { session_id: target } => target == session_id,
+    }
+}
+
+fn validate_scope(scope: &FreezeScope) -> LocalResult<()> {
+    match scope {
+        FreezeScope::Global => Ok(()),
+        FreezeScope::Device { device_id } if !device_id.trim().is_empty() => Ok(()),
+        FreezeScope::Agent { agent_id } if !agent_id.trim().is_empty() => Ok(()),
+        FreezeScope::Session { session_id } if !session_id.trim().is_empty() => Ok(()),
+        other => Err(LocalError::Gateway(format!(
+            "freeze scope target must be non-empty: {other:?}"
+        ))),
+    }
+}
+
+fn canonical_scope_key(scope: &FreezeScope) -> String {
+    match scope {
+        FreezeScope::Global => "global".to_owned(),
+        FreezeScope::Device { device_id } => format!("device:{device_id}"),
+        FreezeScope::Agent { agent_id } => format!("agent:{agent_id}"),
+        FreezeScope::Session { session_id } => format!("session:{session_id}"),
+    }
+}
+
+fn persist_freeze_state(path: &Path, snapshot: &PersistedFreezeState) -> LocalResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let tmp_path = parent.join(format!(".freeze_state.{}.tmp", uuid::Uuid::now_v7()));
+    let json = serde_json::to_string_pretty(snapshot)?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+
+    #[cfg(unix)]
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use tempfile::tempdir;
+
+    #[test]
+    fn freeze_scopes_and_persistence_roundtrip() {
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join(FREEZE_STATE_FILENAME);
+        let latch = FreezeLatch::with_state_file(&state_path).expect("init latch");
+
+        assert!(latch.check("dev-1", "agent-a", "sess-1").is_none());
+
+        let t1 = Utc::now();
+        latch
+            .apply_local(
+                FreezeScope::Agent {
+                    agent_id: "agent-a".to_owned(),
+                },
+                true,
+                FreezeSource::LocalCli,
+                t1,
+            )
+            .expect("freeze agent-a");
+
+        assert!(latch.check("dev-1", "agent-a", "sess-1").is_some());
+        assert!(latch.check("dev-1", "agent-b", "sess-1").is_none());
+
+        // Reload from disk preserves active freeze state fail-closed.
+        let reloaded = FreezeLatch::with_state_file(&state_path).expect("reload latch");
+        assert!(reloaded.check("dev-1", "agent-a", "sess-1").is_some());
+
+        // Global freeze overrides everything, thaw restores cleanly.
+        reloaded
+            .apply_verified_cloud_command(FreezeScope::Global, true, t1 + Duration::seconds(1))
+            .expect("global freeze");
+        assert!(reloaded.check("dev-2", "agent-b", "sess-9").is_some());
+
+        // Stale replay rejected.
+        let stale = reloaded.apply_verified_cloud_command(FreezeScope::Global, false, t1);
+        assert!(stale.is_err(), "stale cloud thaw must be rejected");
+        assert!(reloaded.is_global_frozen());
+
+        reloaded
+            .apply_verified_cloud_command(FreezeScope::Global, false, t1 + Duration::seconds(2))
+            .expect("global thaw");
+        assert!(!reloaded.is_global_frozen());
+        assert!(reloaded.check("dev-2", "agent-b", "sess-9").is_none());
+    }
+}

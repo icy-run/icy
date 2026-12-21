@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JudgeVerdict",
+  "description": "Output from the second-judge tier.\n\n`verdict` is intentionally declared before `explanation` so grammar-constrained JSON\ngeneration commits to the verdict token prior to producing rationale text.",
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "$ref": "#/$defs/Verdict"
+    },
+    "explanation": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "explanation"
+  ],
+  "$defs": {
+    "Verdict": {
+      "description": "Security verdict ordered from least restrictive (`Allow`) to most restrictive (`Deny`).",
+      "type": "string",
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    }
+  }
+}

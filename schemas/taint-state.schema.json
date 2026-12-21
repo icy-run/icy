@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaintState",
+  "description": "Cumulative session or artifact taint state across both lattice axes.",
+  "type": "object",
+  "properties": {
+    "trust": {
+      "$ref": "#/$defs/TrustLevel"
+    },
+    "sens": {
+      "$ref": "#/$defs/SensitivityLevel"
+    },
+    "tainted_sources": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "trust",
+    "sens",
+    "tainted_sources"
+  ],
+  "$defs": {
+    "TrustLevel": {
+      "description": "Integrity / trust lattice ordered from most trusted (`Trusted`) to least trusted (`Untrusted`).",
+      "type": "string",
+      "enum": [
+        "trusted",
+        "sanitized",
+        "derived",
+        "untrusted"
+      ]
+    },
+    "SensitivityLevel": {
+      "description": "Confidentiality / sensitivity lattice ordered `Public < Sensitive`.",
+      "type": "string",
+      "enum": [
+        "public",
+        "sensitive"
+      ]
+    }
+  }
+}

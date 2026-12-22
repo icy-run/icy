@@ -278,6 +278,43 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// One entry of an access control list.
+pub(crate) struct AccessEntry {
+    pub(crate) kind: u32,
+    pub(crate) flags: u32,
+    pub(crate) mask: u32,
+    /// Points into the list. Meaningful only for plain allow and deny entries.
+    pub(crate) sid: PSID,
+}
+
+/// Reads the entries of `dacl`, or returns `None` if it is null or cannot be read completely.
+///
+/// # Safety
+/// `dacl` must be null or point to a valid ACL that outlives the returned entries.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn access_entries(dacl: *const ACL) -> Option<Vec<AccessEntry>> {
+    // SAFETY: the caller guarantees a valid ACL if it is not null.
+    let count = unsafe { dacl.as_ref() }?.AceCount;
+    (0..u32::from(count))
+        .map(|index| {
+            let mut entry: *mut c_void = null_mut();
+            // SAFETY: `dacl` is a valid ACL and `entry` is a valid out pointer.
+            if unsafe { GetAce(dacl, index, &raw mut entry) } == 0 {
+                return None;
+            }
+            // SAFETY: on success `entry` points to an entry in the ACL. Every kind of entry is at
+            // least as large as this one and starts with the same header and mask.
+            let ace = unsafe { entry.cast::<ACCESS_ALLOWED_ACE>().as_ref() }?;
+            Some(AccessEntry {
+                kind: u32::from(ace.Header.AceType),
+                flags: u32::from(ace.Header.AceFlags),
+                mask: ace.Mask,
+                sid: entry.wrapping_byte_add(offset_of!(ACCESS_ALLOWED_ACE, SidStart)),
+            })
+        })
+        .collect()
+}
+
 /// Whether only the owner, administrators and the system can open `file`.
 #[allow(unsafe_code)]
 pub fn is_restricted_to_owner(file: &File) -> io::Result<bool> {
@@ -300,34 +337,26 @@ pub fn is_restricted_to_owner(file: &File) -> io::Result<bool> {
     if code != 0 {
         return Err(io::Error::from_raw_os_error(code.cast_signed()));
     }
-    // A missing DACL gives everyone full access.
-    // SAFETY: a non-null `dacl` is a valid ACL. `GetAce` yields pointers to its entries, and the
-    // SID is read only from entries of the one type that has this layout.
-    let restricted = !dacl.is_null()
-        && unsafe {
-            (0..u32::from((*dacl).AceCount)).all(|index| {
-                let mut entry: *mut c_void = null_mut();
-                if GetAce(dacl, index, &raw mut entry) == 0 {
-                    return false;
+    // SAFETY: `dacl` is null or a valid ACL, and `owner` is a valid SID.
+    let restricted = unsafe {
+        // A missing DACL gives everyone full access.
+        access_entries(dacl).is_some_and(|entries| {
+            entries.iter().all(|entry| match entry.kind {
+                ACCESS_DENIED_ACE_TYPE => true,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    EqualSid(entry.sid, owner) != 0
+                        || [
+                            WinCreatorOwnerRightsSid,
+                            WinLocalSystemSid,
+                            WinBuiltinAdministratorsSid,
+                        ]
+                        .into_iter()
+                        .any(|kind| IsWellKnownSid(entry.sid, kind) != 0)
                 }
-                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                let sid: PSID = (&raw mut (*ace).SidStart).cast();
-                match u32::from((*ace).Header.AceType) {
-                    ACCESS_DENIED_ACE_TYPE => true,
-                    ACCESS_ALLOWED_ACE_TYPE => {
-                        EqualSid(sid, owner) != 0
-                            || [
-                                WinCreatorOwnerRightsSid,
-                                WinLocalSystemSid,
-                                WinBuiltinAdministratorsSid,
-                            ]
-                            .into_iter()
-                            .any(|kind| IsWellKnownSid(sid, kind) != 0)
-                    }
-                    _ => false,
-                }
+                _ => false,
             })
-        };
+        })
+    };
     // SAFETY: `descriptor` came from `GetSecurityInfo`, which documents `LocalFree`.
     unsafe { LocalFree(descriptor) };
     Ok(restricted)

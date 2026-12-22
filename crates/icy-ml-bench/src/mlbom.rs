@@ -411,7 +411,10 @@ pub fn discover_cargo_registry_src() -> Option<PathBuf> {
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
         candidates.push(PathBuf::from(cargo_home).join("registry").join("src"));
     }
-    if let Ok(home) = std::env::var("HOME") {
+    let home = std::env::var("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|_| std::env::var("USERPROFILE"));
+    if let Ok(home) = home {
         candidates.push(
             PathBuf::from(home)
                 .join(".cargo")

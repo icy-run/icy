@@ -38,10 +38,9 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid,
-    GetAce, INHERITED_ACE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    WinCapabilityInternetClientSid,
+    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, INHERITED_ACE,
+    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinCapabilityInternetClientSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -63,6 +62,7 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use crate::win_handle::access_entries;
 use crate::{SandboxError, SandboxProfile};
 
 /// First argument that turns the `icy` binary into the launcher.
@@ -320,23 +320,15 @@ impl Drop for LocalMemory {
 /// `dacl` must be null or point to a valid ACL, and `sid` to a valid SID.
 #[allow(unsafe_code)]
 unsafe fn already_granted(dacl: *const ACL, sid: PSID, access: u32) -> bool {
-    if dacl.is_null() {
-        return false;
-    }
-    // SAFETY: the caller guarantees a valid ACL. `GetAce` yields pointers to entries inside it,
-    // and the SID is read only from entries of the one type that has this layout.
+    // SAFETY: the caller guarantees both, and the SID is compared only for entries that have one.
     unsafe {
-        (0..u32::from((*dacl).AceCount)).any(|index| {
-            let mut entry: *mut c_void = null_mut();
-            if GetAce(dacl, index, &raw mut entry) == 0 {
-                return false;
-            }
-            let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-            let header = (*ace).Header;
-            u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                && u32::from(header.AceFlags) & INHERITED_ACE == 0
-                && (*ace).Mask & access == access
-                && EqualSid((&raw mut (*ace).SidStart).cast(), sid) != 0
+        access_entries(dacl).is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.kind == ACCESS_ALLOWED_ACE_TYPE
+                    && entry.flags & INHERITED_ACE == 0
+                    && entry.mask & access == access
+                    && EqualSid(entry.sid, sid) != 0
+            })
         })
     }
 }

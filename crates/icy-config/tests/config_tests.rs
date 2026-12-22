@@ -16,8 +16,23 @@ use iso_currency::Currency;
 use rust_decimal::Decimal;
 use tempfile::tempdir;
 
+/// Absolute path of a made-up workspace on this system.
+#[cfg(not(windows))]
+macro_rules! workspace {
+    () => {
+        "/workspace"
+    };
+}
+#[cfg(windows)]
+macro_rules! workspace {
+    () => {
+        "C:/workspace"
+    };
+}
+
 /// Verbatim `icy.toml` v0.1 example from `ORCHESTRATOR.md` Section 3.2.
-const SECTION_3_2_ICY_TOML: &str = r#"
+const SECTION_3_2_ICY_TOML: &str = concat!(
+    r#"
 version = 1
 
 [gateway]
@@ -34,8 +49,12 @@ enabled = true
 [upstreams.files]
 transport = "stdio"
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
-allowed_roots = ["/workspace"]
+args = ["-y", "@modelcontextprotocol/server-filesystem", ""#,
+    workspace!(),
+    r#""]
+allowed_roots = [""#,
+    workspace!(),
+    r#""]
 
 [upstreams.gmail]
 transport = "http"
@@ -61,7 +80,8 @@ verdict = "ask"
 agent = "*"
 tools = ["shell__exec", "files__delete_file"]
 verdict = "deny"
-"#;
+"#
+);
 
 fn clean_ctx(agent_id: &str) -> CedarEvalContext {
     CedarEvalContext {

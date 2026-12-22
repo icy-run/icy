@@ -17,7 +17,22 @@ use serde_json::json;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-const BASE_POLICY_TOML: &str = r#"
+/// Absolute path of a made-up workspace on this system.
+#[cfg(not(windows))]
+macro_rules! workspace {
+    () => {
+        "/workspace"
+    };
+}
+#[cfg(windows)]
+macro_rules! workspace {
+    () => {
+        "C:/workspace"
+    };
+}
+
+const BASE_POLICY_TOML: &str = concat!(
+    r#"
 version = 1
 
 [gateway]
@@ -29,8 +44,12 @@ fatigue_cap_15m = 10
 [upstreams.files]
 transport = "stdio"
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
-allowed_roots = ["/workspace"]
+args = ["-y", "@modelcontextprotocol/server-filesystem", ""#,
+    workspace!(),
+    r#""]
+allowed_roots = [""#,
+    workspace!(),
+    r#""]
 
 [upstreams.gmail]
 transport = "http"
@@ -98,7 +117,8 @@ window_secs = 300
 threshold = 2
 scope = "agent"
 verdict = "deny"
-"#;
+"#
+);
 
 fn fixed_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 19, 14, 0, 0)
@@ -1230,7 +1250,8 @@ async fn preexisting_decimal_overflow_in_spend_ledger_fails_closed_to_deny() {
 async fn dry_run_rules_emit_decision_status_without_blocking_and_never_relax_live_floors() {
     use icy_pdp::DecisionStatus;
 
-    const DRY_RUN_POLICY_TOML: &str = r#"
+    const DRY_RUN_POLICY_TOML: &str = concat!(
+        r#"
 version = 1
 
 [gateway]
@@ -1240,7 +1261,9 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "/bin/true"
-allowed_roots = ["/workspace"]
+allowed_roots = [""#,
+        workspace!(),
+        r#""]
 mutating_tools = ["write_file"]
 
 [upstreams.web]
@@ -1309,7 +1332,8 @@ agent = "*"
 tools = ["web__post_webhook"]
 verdict = "ask"
 dry_run = true
-"#;
+"#
+    );
 
     let engine = build_engine(DRY_RUN_POLICY_TOML).await;
     let now = fixed_time();
@@ -1388,7 +1412,8 @@ dry_run = true
 
 #[tokio::test]
 async fn pdp_engine_swap_bundle_atomically_updates_policy_and_rejects_unverified_bundles() {
-    const INITIAL_TOML: &str = r#"
+    const INITIAL_TOML: &str = concat!(
+        r#"
 version = 1
 
 [gateway]
@@ -1398,16 +1423,20 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "/bin/true"
-allowed_roots = ["/workspace"]
+allowed_roots = [""#,
+        workspace!(),
+        r#""]
 
 [[rules]]
 name = "allow_read"
 agent = "*"
 tools = ["files__read_file"]
 verdict = "allow"
-"#;
+"#
+    );
 
-    const UPDATED_TOML: &str = r#"
+    const UPDATED_TOML: &str = concat!(
+        r#"
 version = 1
 
 [gateway]
@@ -1417,14 +1446,17 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "/bin/true"
-allowed_roots = ["/workspace"]
+allowed_roots = [""#,
+        workspace!(),
+        r#""]
 
 [[rules]]
 name = "deny_read"
 agent = "*"
 tools = ["files__read_file"]
 verdict = "deny"
-"#;
+"#
+    );
 
     let engine = build_engine(INITIAL_TOML).await;
     let now = fixed_time();

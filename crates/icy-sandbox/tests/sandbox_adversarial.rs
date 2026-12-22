@@ -12,6 +12,9 @@
 //! 6. macOS Seatbelt SBPL generator produces deny-default profiles with allowlisted paths and
 //!    network denial.
 
+// The children are shell scripts; `windows_appcontainer.rs` covers Windows.
+#![cfg(unix)]
+
 use std::fs;
 
 use icy_sandbox::{SandboxProfile, apply_pre_exec, apply_std_pre_exec, generate_seatbelt_profile};

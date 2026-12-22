@@ -1875,6 +1875,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2182,10 +2183,12 @@ dependencies = [
  "landlock",
  "libc",
  "seccompiler",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

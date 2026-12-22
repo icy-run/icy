@@ -17,6 +17,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::pin::Pin;
 use std::str::FromStr;
@@ -37,6 +38,19 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
+
+/// Creates a symlink to a file or a directory. A dangling link is created as a file link.
+#[cfg(windows)]
+fn symlink(
+    target: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    if target.as_ref().is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic Mock DNS Implementations (zero external network access)
@@ -258,9 +272,9 @@ fn fs_defeats_concurrent_toctou_symlink_swap_race() {
     let outside_secret = outside.join("secret.txt");
     std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
 
-    let outside_meta = std::fs::metadata(&outside_secret).unwrap();
     #[cfg(unix)]
     let secret_ino = {
+        let outside_meta = std::fs::metadata(&outside_secret).unwrap();
         use std::os::unix::fs::MetadataExt;
         (outside_meta.dev(), outside_meta.ino())
     };
@@ -294,18 +308,28 @@ fn fs_defeats_concurrent_toctou_symlink_swap_race() {
         if let Ok(handle) = res
             && let Some(fd) = handle.target_fd
         {
-            let st = rustix::fs::fstat(&fd).expect("fstat confined fd");
-            assert_ne!(
-                rustix::fs::FileType::from_raw_mode(st.st_mode),
-                rustix::fs::FileType::Symlink,
-                "confined fd must never be a symlink"
-            );
-            #[allow(clippy::unnecessary_cast)]
-            let got = (st.st_dev as u64, st.st_ino as u64);
-            assert_ne!(
-                got, secret_ino,
-                "TOCTOU race escaped confinement to outside secret inode!"
-            );
+            #[cfg(unix)]
+            {
+                let st = rustix::fs::fstat(&fd).expect("fstat confined fd");
+                assert_ne!(
+                    rustix::fs::FileType::from_raw_mode(st.st_mode),
+                    rustix::fs::FileType::Symlink,
+                    "confined fd must never be a symlink"
+                );
+                #[allow(clippy::unnecessary_cast)]
+                let got = (st.st_dev as u64, st.st_ino as u64);
+                assert_ne!(
+                    got, secret_ino,
+                    "TOCTOU race escaped confinement to outside secret inode!"
+                );
+            }
+            #[cfg(windows)]
+            {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::from(fd).read_to_end(&mut bytes).unwrap();
+                assert_ne!(bytes, b"TOP_SECRET", "race escaped confinement");
+            }
         }
     }
 
@@ -1372,7 +1396,12 @@ async fn owner_scope_and_unified_ring0_canonicalizer_enforce_all_invariants() {
     // 1. Verified workspace artifact targets (__pycache__, build/, dist/) + own branch + own email
     //    -> Allow + scope_verified = true!
     for artifact_rel in ["src/__pycache__/mod.pyc", "build/out.o", "dist/app.js"] {
-        let abs = workspace.join(artifact_rel).to_str().unwrap().to_owned();
+        // `/` also separates on Windows, and unlike `\` needs no JSON escape.
+        let abs = workspace
+            .join(artifact_rel)
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let mut req = CanonRequest::new(
             "sess-1",
             "agent-1",
@@ -1401,7 +1430,10 @@ async fn owner_scope_and_unified_ring0_canonicalizer_enforce_all_invariants() {
         workspace.join("src/my_build_script.py"),
         other_root.join("build/out.o"),
     ] {
-        let abs = non_scope.to_str().unwrap().to_owned();
+        let abs = non_scope
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let mut req = CanonRequest::new(
             "sess-1",
             "agent-1",

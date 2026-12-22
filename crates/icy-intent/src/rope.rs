@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
-use icy_types::{IntentIR, MoneyAmount, RopeTier};
+use icy_types::{IntentIR, MoneyAmount, RopeTier, split_canonical_root};
 use rust_decimal::Decimal;
 
 use crate::IntentError;
@@ -514,15 +514,15 @@ fn validate_path_scope(
         });
     }
 
-    if !raw.starts_with('/') {
+    let Some((_, rest)) = split_canonical_root(raw) else {
         return Err(IntentError::MalformedScope {
             field: "path_scopes",
             value: raw.to_owned(),
             reason: "path scope must be an absolute path starting with `/`".to_owned(),
         });
-    }
+    };
 
-    if raw == "/" || raw == "/*" || raw == "/**" {
+    if matches!(rest, "/" | "/*" | "/**") {
         return Err(IntentError::RopeTierViolation {
             tier,
             reason: format!("filesystem root wildcard `{raw}` is forbidden"),
@@ -548,7 +548,7 @@ fn validate_path_scope(
             });
         }
         let normalized_base = normalize_strict_absolute_path(base, "path_scopes")?;
-        if normalized_base == "/" {
+        if split_canonical_root(&normalized_base).is_none_or(|(_, rest)| rest == "/") {
             return Err(IntentError::RopeTierViolation {
                 tier,
                 reason: format!("filesystem root wildcard `{raw}` is forbidden"),
@@ -763,7 +763,8 @@ fn normalize_strict_absolute_path(raw: &str, field: &'static str) -> Result<Stri
         });
     }
 
-    let path = Path::new(raw);
+    let (drive, rest) = split_canonical_root(raw).unwrap_or(("", raw));
+    let path = Path::new(rest);
     let mut segments: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
@@ -788,9 +789,9 @@ fn normalize_strict_absolute_path(raw: &str, field: &'static str) -> Result<Stri
     }
 
     if segments.is_empty() {
-        Ok("/".to_owned())
+        Ok(format!("{drive}/"))
     } else {
-        Ok(format!("/{}", segments.join("/")))
+        Ok(format!("{drive}/{}", segments.join("/")))
     }
 }
 

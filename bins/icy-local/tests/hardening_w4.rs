@@ -18,6 +18,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -729,6 +730,7 @@ verdict = "allow"
 // Test 3: `icy service install --dry-run` on Both Linux and macOS Targets
 // =============================================================================
 
+#[cfg(unix)]
 #[test]
 fn w4_service_install_dry_run_linux_and_macos_binary_smoke() {
     let tmp = TempDir::new().expect("tempdir");
@@ -1645,10 +1647,16 @@ async fn w4_stale_state_drift_guard_aborts_release_on_file_and_git_head_mutation
             .await;
     });
 
-    let ws_canon = fs::canonicalize(&workspace_dir).expect("canon ws");
-    let target_canon = fs::canonicalize(&target_file).expect("canon target");
-    let intact_canon = fs::canonicalize(&intact_file).expect("canon intact");
-    let repo_canon = fs::canonicalize(&git_repo).expect("canon repo");
+    // `canonicalize` adds a `\\?\` prefix on Windows, which icy refuses in tool arguments.
+    let canonicalize = |path: &Path| {
+        let full = fs::canonicalize(path)?;
+        let plain = full.to_str().and_then(|s| s.strip_prefix(r"\\?\"));
+        std::io::Result::Ok(plain.map_or(full.clone(), PathBuf::from))
+    };
+    let ws_canon = canonicalize(&workspace_dir).expect("canon ws");
+    let target_canon = canonicalize(&target_file).expect("canon target");
+    let intact_canon = canonicalize(&intact_file).expect("canon intact");
+    let repo_canon = canonicalize(&git_repo).expect("canon repo");
 
     let toml_cfg = format!(
         r#"
@@ -1667,12 +1675,12 @@ enabled = false
 [upstreams.files]
 transport = "http"
 url = "http://{mock_addr}/mcp"
-allowed_roots = ["{ws}"]
+allowed_roots = ['{ws}']
 
 [upstreams.git]
 transport = "http"
 url = "http://{mock_addr}/mcp"
-allowed_roots = ["{ws}"]
+allowed_roots = ['{ws}']
 
 [upstreams.gmail]
 transport = "http"

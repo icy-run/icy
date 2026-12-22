@@ -14,6 +14,9 @@
 //!   rejection, 15-min fatigue cap → `SessionPaused`, admin auth + SSE `/mcp`, and CLI smoke tests
 //!   (`icy init`, `icy login` with `0600` keyfile permissions, `icy log local`, `icy freeze`/`unfreeze`).
 
+// The mock stdio server is a shell script.
+#![cfg(unix)]
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

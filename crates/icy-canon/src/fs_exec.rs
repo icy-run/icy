@@ -3,10 +3,11 @@
 //! Built directly on [`FsConfinement`]'s pinned allowed-root directory descriptors (`dirfd`) and
 //! kernel `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` on Linux (with
 //! component-wise `statat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)` + `(st_dev, st_ino)`
-//! verification on non-Linux Unix targets).
+//! verification on non-Linux Unix targets, and handle-relative `NtCreateFile` on Windows).
 //!
 //! Security invariants:
-//! - Zero `unsafe` code (`std::fs::File::from(OwnedFd)` is safe Rust).
+//! - Zero `unsafe` code here (`std::fs::File::from(OwnedFd)` is safe Rust). The Windows backend
+//!   keeps its system calls in one module, `icy_sandbox::win_handle`.
 //! - Never re-opens a resolved string path; all reads and writes operate strictly through the
 //!   kernel-validated file descriptor or pinned parent directory descriptor.
 //! - Rejects symlinks (intermediate, final, dangling, or raced), magiclinks, `..` traversal,
@@ -16,23 +17,32 @@
 //!   strictly within `parent_fd`.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 
 use icy_types::CanonicalPath;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use rustix::fs::openat;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, fsync, renameat, statat, unlinkat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{ResolveFlags, openat2};
+#[cfg(unix)]
 use rustix::io::Errno;
+#[cfg(unix)]
 use uuid::Uuid;
 
 use crate::CanonError;
+#[cfg(unix)]
+use crate::fs::{AllowedRoot, build_canonical_string, map_open_errno, verify_root_fd};
 use crate::fs::{
-    AllowedRoot, FsConfinement, ResolvedPathHandle, build_canonical_string, map_open_errno,
-    parse_and_prevalidate_input, validate_leaf_name, verify_root_fd,
+    FsConfinement, ResolvedPathHandle, parse_and_prevalidate_input, validate_leaf_name,
 };
+#[cfg(windows)]
+use crate::win_fs::{open_read_under_root, open_write_under_root, write_atomic_under_root};
 
 /// Default upper bound for [`ConfinedFileExecutor::read_confined_bytes`] (64 MiB).
 pub const DEFAULT_MAX_READ_BYTES: usize = 64 * 1024 * 1024;
@@ -87,7 +97,7 @@ impl<'a> ConfinedFileExecutor<'a> {
     /// Opens an existing regular file strictly beneath an allowed root for reading via kernel
     /// FD-backed resolution (`openat2` on Linux, component walk on non-Linux).
     pub fn open_confined_read(&self, raw_path: &str) -> Result<ConfinedReadFile, CanonError> {
-        if raw_path.ends_with('/') {
+        if ends_with_separator(raw_path) {
             return Err(CanonError::InvalidPath {
                 path: raw_path.to_owned(),
                 reason: "cannot open trailing-slash directory path for file read".to_owned(),
@@ -99,10 +109,15 @@ impl<'a> ConfinedFileExecutor<'a> {
             self.fs
                 .dispatch_resolution(raw_path, &parsed, open_read_under_root_linux)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             self.fs
                 .dispatch_resolution(raw_path, &parsed, open_read_under_root_component_walk)
+        }
+        #[cfg(windows)]
+        {
+            self.fs
+                .dispatch_resolution(raw_path, &parsed, open_read_under_root)
         }
     }
 
@@ -159,7 +174,7 @@ impl<'a> ConfinedFileExecutor<'a> {
         raw_path: &str,
         create_new: bool,
     ) -> Result<ConfinedWriteFile, CanonError> {
-        if raw_path.ends_with('/') {
+        if ends_with_separator(raw_path) {
             return Err(CanonError::InvalidPath {
                 path: raw_path.to_owned(),
                 reason: "cannot open trailing-slash directory path for file write".to_owned(),
@@ -184,7 +199,7 @@ impl<'a> ConfinedFileExecutor<'a> {
         raw_path: &str,
         contents: &[u8],
     ) -> Result<CanonicalPath, CanonError> {
-        if raw_path.ends_with('/') {
+        if ends_with_separator(raw_path) {
             return Err(CanonError::InvalidPath {
                 path: raw_path.to_owned(),
                 reason: "cannot write to trailing-slash directory path".to_owned(),
@@ -219,27 +234,50 @@ impl<'a> ConfinedFileExecutor<'a> {
                 reason: "ResolvedPathHandle does not carry a pending_leaf".to_owned(),
             })?;
         validate_leaf_name(leaf, &handle.path.original)?;
-
-        let fd = open_leaf_under_parent(
-            parent_fd.as_fd(),
-            leaf,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-            &handle.path.original,
-        )?;
-        let st = fstat(&fd).map_err(std::io::Error::from)?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-            return Err(CanonError::ToctouDetected {
-                path: handle.path.original.clone(),
-            });
-        }
-
-        let mut file = File::from(fd);
-        file.write_all(contents)?;
-        file.sync_all()?;
-        let _ = fsync(parent_fd);
+        write_new_leaf(parent_fd, leaf, contents, &handle.path.original)?;
         Ok(handle.path.clone())
     }
+}
+
+#[cfg(unix)]
+fn ends_with_separator(raw_path: &str) -> bool {
+    raw_path.ends_with('/')
+}
+
+#[cfg(windows)]
+fn ends_with_separator(raw_path: &str) -> bool {
+    raw_path.ends_with(['/', '\\'])
+}
+
+#[cfg(windows)]
+use crate::win_fs::create_in_parent as write_new_leaf;
+
+#[cfg(unix)]
+fn write_new_leaf(
+    parent_fd: &OwnedFd,
+    leaf: &str,
+    contents: &[u8],
+    raw_path: &str,
+) -> Result<(), CanonError> {
+    let fd = open_leaf_under_parent(
+        parent_fd.as_fd(),
+        leaf,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+        raw_path,
+    )?;
+    let st = fstat(&fd).map_err(std::io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(CanonError::ToctouDetected {
+            path: raw_path.to_owned(),
+        });
+    }
+
+    let mut file = File::from(fd);
+    file.write_all(contents)?;
+    file.sync_all()?;
+    let _ = fsync(parent_fd);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -271,7 +309,7 @@ fn open_read_under_root_linux(
     validate_regular_read_fd(root, raw_path, rel_segments, fd)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn open_read_under_root_component_walk(
     root: &AllowedRoot,
     raw_path: &str,
@@ -315,6 +353,7 @@ fn open_read_under_root_component_walk(
     validate_regular_read_fd(root, raw_path, rel_segments, fd)
 }
 
+#[cfg(unix)]
 fn validate_regular_read_fd(
     root: &AllowedRoot,
     raw_path: &str,
@@ -353,6 +392,7 @@ fn validate_regular_read_fd(
     })
 }
 
+#[cfg(unix)]
 fn open_write_under_root(
     root: &AllowedRoot,
     raw_path: &str,
@@ -406,6 +446,7 @@ fn open_write_under_root(
     })
 }
 
+#[cfg(unix)]
 fn write_atomic_under_root(
     root: &AllowedRoot,
     raw_path: &str,
@@ -452,6 +493,7 @@ fn write_atomic_under_root(
     })
 }
 
+#[cfg(unix)]
 fn reject_existing_symlink_or_non_regular(
     parent_fd: &OwnedFd,
     leaf: &str,
@@ -478,6 +520,7 @@ fn reject_existing_symlink_or_non_regular(
     }
 }
 
+#[cfg(unix)]
 fn resolve_parent_dirfd(
     root: &AllowedRoot,
     raw_path: &str,
@@ -576,6 +619,7 @@ fn resolve_parent_dirfd(
     }
 }
 
+#[cfg(unix)]
 fn open_leaf_under_parent(
     parent_fd: std::os::fd::BorrowedFd<'_>,
     leaf: &str,

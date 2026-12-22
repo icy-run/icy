@@ -156,6 +156,8 @@ mod tests {
 
     use super::*;
 
+    const ROOT: &str = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+
     const BASE_CONFIG_TOML: &str = r#"
 version = 1
 
@@ -166,7 +168,7 @@ default_verdict = "ask"
 [upstreams.fs]
 transport = "stdio"
 command = "/bin/true"
-allowed_roots = ["/tmp"]
+allowed_roots = ["@ROOT@"]
 
 [[rules]]
 name = "allow_fs_read"
@@ -176,7 +178,7 @@ verdict = "allow"
 "#;
 
     fn base_config() -> IcyConfig {
-        parse_config(BASE_CONFIG_TOML).expect("parse base config")
+        parse_config(&BASE_CONFIG_TOML.replace("@ROOT@", ROOT)).expect("parse base config")
     }
 
     fn clean_ctx(agent_id: &str) -> CedarEvalContext {
@@ -335,12 +337,12 @@ version = 1
 [gateway]
 listen = "127.0.0.1:8737"
 default_verdict = "ask"
-extra_cedar_dir = "{}"
+extra_cedar_dir = '{}'
 
 [upstreams.fs]
 transport = "stdio"
 command = "/bin/true"
-allowed_roots = ["/tmp"]
+allowed_roots = ["{ROOT}"]
 "#,
             tmp.path().display()
         );

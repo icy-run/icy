@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use icy_types::{
     ApprovalGrant, CanonicalCall, CanonicalPath, CanonicalUrl, FreezeScope, GrantScope, TaintState,
+    split_canonical_root,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -436,7 +437,7 @@ fn lease_matches(
 
 fn matches_path_pattern(path: &CanonicalPath, pattern: &str) -> bool {
     if !path.verified_beneath_root
-        || !path.canonical.starts_with('/')
+        || split_canonical_root(&path.canonical).is_none()
         || path.canonical.contains('\0')
         || path.canonical.contains('\\')
         || path
@@ -447,7 +448,7 @@ fn matches_path_pattern(path: &CanonicalPath, pattern: &str) -> bool {
         return false;
     }
 
-    if !pattern.starts_with('/')
+    if split_canonical_root(pattern).is_none()
         || pattern.contains('\0')
         || pattern.contains('\\')
         || pattern.split('/').any(|seg| seg == "." || seg == "..")

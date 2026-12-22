@@ -134,9 +134,7 @@ impl DoctorOptions {
     /// Builds default host audit paths from standard CLI flags and environment.
     #[must_use]
     pub fn from_paths(config_path: PathBuf, db_path: PathBuf, key_dir: Option<PathBuf>) -> Self {
-        let home_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home_dir = crate::keys::user_home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let key_dir = key_dir.unwrap_or_else(default_icy_home_dir);
         Self {
@@ -655,13 +653,21 @@ fn check_device_key_permissions(key_dir: &Path) -> HealthCheckResult {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let private = fs::File::open(&key_path)
+            .and_then(|file| icy_sandbox::win_handle::is_restricted_to_owner(&file));
+        let (status, detail) = match private {
+            Ok(true) => (CheckStatus::Pass, "only its owner can open it".to_owned()),
+            Ok(false) => (CheckStatus::Fail, "other users can open it".to_owned()),
+            Err(err) => (CheckStatus::Fail, format!("cannot read permissions: {err}")),
+        };
         HealthCheckResult {
             name: "ed25519_key_permissions".to_owned(),
-            status: CheckStatus::Pass,
-            detail: format!("{} exists (non-Unix ACL check skipped)", key_path.display()),
-            fix_hint: None,
+            fix_hint: (status == CheckStatus::Fail)
+                .then(|| "Replace the key with `icy login`".to_owned()),
+            status,
+            detail: format!("{}: {detail}", key_path.display()),
         }
     }
 }

@@ -5,8 +5,15 @@
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt};
 
+fn main() {
+    // On Windows, `icy` also acts as the launcher of its sandboxed child processes.
+    #[cfg(windows)]
+    icy_sandbox::init_launcher();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let cli = icy_local::Cli::parse();
     let default_level = if matches!(cli.command, icy_local::Command::Hook { .. }) {
         "error"

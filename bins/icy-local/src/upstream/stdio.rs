@@ -32,6 +32,12 @@ fn resolve_command_path(command: &str) -> Option<PathBuf> {
         return None;
     }
 
+    #[cfg(windows)]
+    let command = if raw.extension().is_none() {
+        &format!("{command}.exe")
+    } else {
+        command
+    };
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(command);
@@ -310,21 +316,18 @@ mod tests {
 
     #[test]
     fn stdio_sandbox_profile_derives_from_allowed_roots_and_denies_network() {
-        let roots = vec![PathBuf::from("/workspace/project")];
+        let root = if cfg!(windows) {
+            "C:/workspace/project"
+        } else {
+            "/workspace/project"
+        };
+        let roots = vec![PathBuf::from(root)];
         let profile = build_stdio_sandbox_profile("/bin/sh", &[], &roots);
 
         assert!(!profile.allow_network);
         assert!(profile.allowed_tcp_ports.is_empty());
-        assert!(
-            profile
-                .allowed_read_paths
-                .contains(&PathBuf::from("/workspace/project"))
-        );
-        assert!(
-            profile
-                .allowed_write_paths
-                .contains(&PathBuf::from("/workspace/project"))
-        );
+        assert!(profile.allowed_read_paths.contains(&PathBuf::from(root)));
+        assert!(profile.allowed_write_paths.contains(&PathBuf::from(root)));
         assert!(profile.validate().is_ok());
     }
 }

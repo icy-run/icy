@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/icy-run/icy/actions/workflows/ci.yml"><img src="https://github.com/icy-run/icy/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/icydotrun/icy/actions/workflows/ci.yml"><img src="https://github.com/icydotrun/icy/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
   <a href="./Cargo.toml"><img src="https://img.shields.io/badge/rust-1.89%2B-orange" alt="Minimum Rust version 1.89"></a>
 </p>
@@ -46,7 +46,7 @@ icy runs on Linux and macOS. You need [Rust](https://rustup.rs) 1.89 or newer an
 
 ```bash
 sudo apt-get install -y cvc5     # Ubuntu 24.04; elsewhere, put a cvc5 release on your PATH
-cargo install --locked --git https://github.com/icy-run/icy icy-local
+cargo install --locked --git https://github.com/icydotrun/icy icy-local
 icy selftest
 ```
 

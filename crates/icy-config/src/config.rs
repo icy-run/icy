@@ -216,6 +216,9 @@ pub struct IcyConfig {
     /// Optional approvals through the owner's own Slack app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<SlackConfig>,
+    /// Optional approvals through the owner's own Discord bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord: Option<DiscordConfig>,
     /// Named upstream MCP servers (`[upstreams.<name>]`).
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -415,6 +418,19 @@ pub struct TelegramConfig {
     pub chat_id: i64,
     /// Telegram user IDs allowed to answer.
     pub approver_ids: Vec<i64>,
+}
+
+/// `[discord]` configuration section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    /// Environment variable name holding the bot token. Plaintext tokens are forbidden in
+    /// `icy.toml`.
+    pub token_env: String,
+    /// Channel the bot asks in, by ID.
+    pub channel_id: String,
+    /// Discord user IDs allowed to answer.
+    pub approver_ids: Vec<String>,
 }
 
 /// `[slack]` configuration section.
@@ -740,6 +756,7 @@ impl IcyConfig {
         self.validate_cloud()?;
         self.validate_telegram()?;
         self.validate_slack()?;
+        self.validate_discord()?;
         self.validate_upstreams()?;
         self.validate_agents()?;
         self.validate_spend_caps()?;
@@ -887,6 +904,34 @@ impl IcyConfig {
         if telegram.approver_ids.is_empty() || telegram.approver_ids.iter().any(|id| *id <= 0) {
             return Err(ConfigError::Validation(
                 "telegram.approver_ids must list at least one Telegram user ID (a positive number)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_discord(&self) -> Result<(), ConfigError> {
+        let Some(discord) = &self.discord else {
+            return Ok(());
+        };
+        if !ENV_VAR_NAME_RE.is_match(&discord.token_env) {
+            // The value is not echoed: it may be the token itself, pasted by mistake.
+            return Err(ConfigError::Validation(
+                "discord.token_env must be an environment variable name, never the token itself"
+                    .to_string(),
+            ));
+        }
+        let is_id =
+            |id: &String| (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+        if !is_id(&discord.channel_id) {
+            return Err(ConfigError::Validation(
+                "discord.channel_id must be a Discord channel ID, which is a number in quotes"
+                    .to_string(),
+            ));
+        }
+        if discord.approver_ids.is_empty() || !discord.approver_ids.iter().all(is_id) {
+            return Err(ConfigError::Validation(
+                "discord.approver_ids must list at least one Discord user ID, which is a number in quotes"
                     .to_string(),
             ));
         }

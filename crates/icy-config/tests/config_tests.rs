@@ -2216,3 +2216,20 @@ fn slack_needs_variable_names_a_channel_id_and_approvers() {
         assert!(!format!("{err:?}").contains("secret"));
     }
 }
+
+#[test]
+fn discord_needs_a_variable_name_a_channel_id_and_approvers() {
+    let parse = |token: &str, channel: &str, approvers: &str| {
+        parse_config(&format!(
+            "version = 1\n[discord]\ntoken_env = \"{token}\"\nchannel_id = \"{channel}\"\napprover_ids = {approvers}\n"
+        ))
+    };
+    assert!(parse("ICY_DISCORD_TOKEN", "123456789012345678", r#"["42"]"#).is_ok());
+    let pasted = parse("MTIz.secret-token", "1", r#"["42"]"#).expect_err("a token");
+    assert!(!pasted.to_string().contains("secret-token"), "{pasted}");
+    assert!(parse("ICY_DISCORD_TOKEN", "general", r#"["42"]"#).is_err());
+    assert!(parse("ICY_DISCORD_TOKEN", "../1", r#"["42"]"#).is_err());
+    assert!(parse("ICY_DISCORD_TOKEN", "1", "[]").is_err());
+    assert!(parse("ICY_DISCORD_TOKEN", "1", r#"["someone"]"#).is_err());
+    assert!(parse_config("version = 1\n[discord]\ntoken = \"x\"\n").is_err());
+}

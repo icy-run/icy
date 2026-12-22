@@ -24,6 +24,7 @@ use icy_store_sqlite::SqliteStore;
 use icy_types::{AuditRow, FreezeScope, Verdict};
 use rand::Rng;
 
+use crate::discord::DiscordChannel;
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FREEZE_STATE_FILENAME, FreezeLatch, FreezeSource};
 use crate::gateway::{Gateway, GatewayOptions};
@@ -62,6 +63,12 @@ enabled = false
 # token_env = "ICY_TELEGRAM_TOKEN"   # the variable's name, never the token
 # chat_id = 123456789                # your user ID, or a group's (negative) ID
 # approver_ids = [123456789]         # only these users can answer
+
+# Approve from Discord with your own bot, in a private channel:
+# [discord]
+# token_env = "ICY_DISCORD_TOKEN"         # the variable's name, never the token
+# channel_id = "123456789012345678"
+# approver_ids = ["123456789012345678"]   # only these users can answer
 
 # Approve from Slack with your own app (Socket Mode on, bot scope chat:write):
 # [slack]
@@ -961,13 +968,21 @@ pub async fn run_up(
         .map(SlackChannel::from_config)
         .transpose()?;
 
+    let discord = bundle
+        .config
+        .discord
+        .as_ref()
+        .map(DiscordChannel::from_config)
+        .transpose()?;
+
     let options = GatewayOptions::new(device_keypair)
         .with_cloud_verifying_key(cloud_verifying_key)
         .with_freeze_latch(freeze_latch)
         .with_upstream_timeout(DEFAULT_UPSTREAM_TIMEOUT)
         .with_url_guard_policy(UrlGuardPolicy::default())
         .with_telegram(telegram)
-        .with_slack(slack);
+        .with_slack(slack)
+        .with_discord(discord);
 
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
     let server_cfg = ServerConfig::for_gateway(&gateway).with_admin_token(admin_token);

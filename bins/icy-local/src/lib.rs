@@ -17,6 +17,7 @@
 
 pub mod cli;
 pub mod decider;
+pub mod discord;
 pub mod doctor;
 pub mod error;
 pub mod extract;

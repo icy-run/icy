@@ -415,6 +415,7 @@ impl StaticToolSchema {
             cloud: None,
             telegram: None,
             slack: None,
+            discord: None,
             agents: Default::default(),
             upstreams: Default::default(),
             spend_caps: None,

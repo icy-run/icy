@@ -35,7 +35,7 @@
 
 - **One local URL for every MCP tool.** icy binds to `127.0.0.1` and exposes one streamable-HTTP MCP endpoint (`http://127.0.0.1:8737/mcp`). Behind it, icy runs local `stdio` MCP servers in a sandbox and connects to HTTP ones. Tools are namespaced `upstream__tool`.
 - **Allow, ask, or deny.** Rules live in `icy.toml` and are checked by a solver before icy starts. Anything without a rule is an ask. Spend caps and time-based rules can tighten the answer further.
-- **Approvals on your phone.** Answer asks from Telegram or Slack with your own bot, or through [app.icy.run](https://app.icy.run). No answer, or a channel icy can't reach, means **deny**.
+- **Approvals on your phone.** Answer asks from Telegram, Discord or Slack with your own bot, or through [app.icy.run](https://app.icy.run). No answer, or a channel icy can't reach, means **deny**.
 - **Kill switch.** `icy freeze` denies the next call from every agent, or from one of them.
 - **Checks on the real target.** Paths, URLs, and shell commands are resolved before the rules run, and a tool whose description changed since icy first saw it is caught.
 - **Local log.** Every decision becomes a row in a SQLite file on your machine.
@@ -117,13 +117,17 @@ Each question shows the agent, the tool, and its arguments, with known credentia
 
 `icy service install` doesn't pass on variables from your shell. If you use it, set `ICY_TELEGRAM_TOKEN` in the service's own environment.
 
+#### Discord, with your own bot
+
+Discord works the same way, through a bot you create. Follow [Approve from Discord](docs/discord-approvals.md).
+
 #### Slack, with your own app
 
 Slack works the same way, through an app you create in your own workspace. Follow [Approve from Slack](docs/slack-approvals.md).
 
-#### Discord and the web app
+#### The web app
 
-These are part of [app.icy.run](https://app.icy.run), the hosted service. icy-local doesn't take a Discord bot of your own.
+Connect icy to [app.icy.run](https://app.icy.run), the hosted service, and answer there.
 
 ### 4. Start icy and connect your agent
 

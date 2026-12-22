@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Approvals through your own Discord bot (`[discord]` in `icy.toml`), over Discord's gateway, with no hosted service or public address needed.
 - Approvals through your own Slack app (`[slack]` in `icy.toml`), over Slack's Socket Mode, with no hosted service or public address needed.
 - Approvals through your own Telegram bot (`[telegram]` in `icy.toml`), with no hosted service or public address needed.
 - Core Rust Reference Monitor workspace (`icy-types`, `icy-canon`, `icy-pdp`, `icy-config`, `icy-store-sqlite`, `icy-approve`, `icy-vault`, `icy-decider`, `icy-intent`, `icy-sandbox`, and `icy-local`).
@@ -14,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
 ### Fixed
-- README install, setup, and command sections now match the shipped `icy` binary. Discord approvals are part of app.icy.run, not a bot you configure in icy-local.
+- README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security
 - Enforced fail-closed defaults, strict unknown-field rejection, kernel-backed path confinement, URL/SSRF validation, and RAM-only secret vaulting.

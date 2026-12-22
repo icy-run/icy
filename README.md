@@ -35,7 +35,7 @@
 
 - **One local URL for every MCP tool.** icy binds to `127.0.0.1` and exposes one streamable-HTTP MCP endpoint (`http://127.0.0.1:8737/mcp`). Behind it, icy runs local `stdio` MCP servers in a sandbox and connects to HTTP ones. Tools are namespaced `upstream__tool`.
 - **Allow, ask, or deny.** Rules live in `icy.toml` and are checked by a solver before icy starts. Anything without a rule is an ask. Spend caps and time-based rules can tighten the answer further.
-- **Approvals on your phone.** Answer asks from Telegram, Discord or Slack with your own bot, or through [app.icy.run](https://app.icy.run). No answer, or a channel icy can't reach, means **deny**.
+- **Approvals on your phone.** Answer asks from Telegram, Discord or Slack with your own bot, from [your own inbox on Cloudflare](#your-own-inbox-on-cloudflare), or through [app.icy.run](https://app.icy.run). No answer, or a channel icy can't reach, means **deny**.
 - **Kill switch.** `icy freeze` denies the next call from every agent, or from one of them.
 - **Checks on the real target.** Paths, URLs, and shell commands are resolved before the rules run, and a tool whose description changed since icy first saw it is caught.
 - **Local log.** Every decision becomes a row in a SQLite file on your machine.
@@ -124,6 +124,20 @@ Discord works the same way, through a bot you create. Follow [Approve from Disco
 #### Slack, with your own app
 
 Slack works the same way, through an app you create in your own workspace. Follow [Approve from Slack](docs/slack-approvals.md).
+
+#### Your own inbox on Cloudflare
+
+One click puts a private approvals page on your own Cloudflare account. It's built to fit the free plan. You approve, deny or freeze from any browser, and icy keeps running on your computer.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/icydotrun/icy/tree/main/deploy/cloudflare)
+
+1. Run `openssl rand -hex 32` to make your sign-in token, and save it in a password manager. Never give it to an agent.
+2. Press the button, sign in to Cloudflare, and connect GitHub or GitLab when it asks.
+3. Paste the token as `ICY_INBOX_TOKEN`, then deploy.
+4. Open the `workers.dev` address Cloudflare gives you, and sign in with the token.
+5. Follow **Connect a computer** on that page. It has three steps, with your own address and key filled in.
+
+The [inbox guide](deploy/cloudflare/README.md) covers what the inbox stores and its limits.
 
 #### The web app
 

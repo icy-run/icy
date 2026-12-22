@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Approvals through your own inbox on Cloudflare (`deploy/cloudflare`), set up with a **Deploy to Cloudflare** button.
 - Approvals through your own Discord bot (`[discord]` in `icy.toml`), over Discord's gateway, with no hosted service or public address needed.
 - Approvals through your own Slack app (`[slack]` in `icy.toml`), over Slack's Socket Mode, with no hosted service or public address needed.
 - Approvals through your own Telegram bot (`[telegram]` in `icy.toml`), with no hosted service or public address needed.

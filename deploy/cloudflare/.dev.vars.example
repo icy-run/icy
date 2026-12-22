@@ -1,0 +1,2 @@
+# Your sign-in token, from `openssl rand -hex 32`. At least 32 characters.
+ICY_INBOX_TOKEN=

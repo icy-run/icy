@@ -441,7 +441,13 @@ fn integration_cli_binary_modes_and_cgroup_script() {
         assert!(stderr.contains("frozen-split firewall"), "stderr={stderr}");
     }
 
-    // 7. profile_2gb_cgroup.sh syntax and native fallback execution
+    // 7. profile_2gb_cgroup.sh syntax and native fallback execution (cgroups are Linux-only)
+    #[cfg(unix)]
+    check_cgroup_script(bin);
+}
+
+#[cfg(unix)]
+fn check_cgroup_script(bin: &str) {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
         .join("profile_2gb_cgroup.sh");

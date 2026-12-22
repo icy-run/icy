@@ -2,7 +2,7 @@
 //!
 //! Parses Linux `/proc/self/status` safely with `#![forbid(unsafe_code)]` and computes
 //! exact nearest-rank latency percentiles (`p50`, `p95`, `p99`), `min`, `max`, and `mean`
-//! in microseconds.
+//! in microseconds. On Windows the same figures come from the process working set.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,6 +31,10 @@ pub enum ProfilerError {
 
     #[error("malformed procfs numeric value for `{field}`: `{raw}`")]
     MalformedProcField { field: &'static str, raw: String },
+
+    #[cfg(windows)]
+    #[error("failed to read the process working set: {0}")]
+    WorkingSetRead(#[source] std::io::Error),
 
     #[error("cannot summarize latency histogram with zero samples")]
     EmptyHistogram,
@@ -105,7 +109,24 @@ pub fn parse_proc_status(contents: &str) -> Result<MemorySnapshot, ProfilerError
     })
 }
 
+/// Reads the working set of the current process (`VmPeak`/`VmSize` have no direct equivalent).
+#[cfg(windows)]
+pub fn read_self_memory() -> Result<MemorySnapshot, ProfilerError> {
+    let (rss, peak) =
+        icy_sandbox::win_handle::process_memory().map_err(ProfilerError::WorkingSetRead)?;
+    let (vm_rss_kb, vm_hwm_kb) = (rss / 1024, peak / 1024);
+    Ok(MemorySnapshot {
+        vm_hwm_kb,
+        vm_rss_kb,
+        vm_hwm_mb: (vm_hwm_kb as f64) / 1024.0,
+        vm_rss_mb: (vm_rss_kb as f64) / 1024.0,
+        vm_peak_kb: None,
+        vm_size_kb: None,
+    })
+}
+
 /// Reads and parses `/proc/self/status` for the current process.
+#[cfg(not(windows))]
 pub fn read_self_memory() -> Result<MemorySnapshot, ProfilerError> {
     read_proc_status_file(Path::new("/proc/self/status"))
 }
@@ -313,7 +334,7 @@ Threads:\t1
     }
 
     #[test]
-    fn read_self_memory_succeeds_on_linux() {
+    fn read_self_memory_succeeds() {
         let snap = read_self_memory();
         assert!(snap.is_ok());
         if let Ok(s) = snap {

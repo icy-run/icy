@@ -38,7 +38,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 #[allow(unsafe_code)]
 fn status_to_io(status: NTSTATUS) -> io::Error {
@@ -117,6 +119,23 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Returns `(current, peak)` working set size of this process in bytes.
+#[allow(unsafe_code)]
+pub fn process_memory() -> io::Result<(u64, u64)> {
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C output struct; all-zero is valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = size;
+    // SAFETY: the pseudo-handle is always valid, and `counters` is writable for `size` bytes.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        counters.WorkingSetSize as u64,
+        counters.PeakWorkingSetSize as u64,
+    ))
 }
 
 /// Returns the normalized `\\?\C:\...` path of the object behind an open handle.

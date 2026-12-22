@@ -2112,6 +2112,7 @@ dependencies = [
  "hex",
  "icy-ml-fixtures",
  "icy-ml-types",
+ "icy-sandbox",
  "icy-types",
  "proptest",
  "rand 0.10.5",

@@ -96,8 +96,34 @@ fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Spells out characters that could reorder or hide text, so what an approver reads is what runs.
+pub(crate) fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let hides = matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        );
+        if hides || (ch.is_control() && ch != '\n') {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Shortens `text` and says so, so an approver knows when part of the call is not shown.
 fn clip(text: &str, max: usize) -> String {
+    // Before counting: spelling characters out makes the text longer.
+    let text = &visible(text);
     let total = text.chars().count();
     if total <= max {
         return escape_html(text);
@@ -460,6 +486,23 @@ mod tests {
         {
             assert!(button["callback_data"].as_str().expect("data").len() <= 64);
         }
+    }
+
+    #[test]
+    fn characters_that_reorder_or_hide_text_are_spelled_out() {
+        let ev = event(json!({ "path": "a\u{202E}txt.exe\u{200B}\u{E0041}é" }), 120);
+        let q = channel(TELEGRAM_API).question("agent", &ev, Utc::now());
+        let text = q["text"].as_str().expect("text");
+        assert!(
+            text.contains(r"a\u{202e}txt.exe\u{200b}\u{e0041}é"),
+            "{text}"
+        );
+
+        let ev = event(json!({ "path": "\u{202E}".repeat(3000) }), 120);
+        let q = channel(TELEGRAM_API).question("agent", &ev, Utc::now());
+        let text = q["text"].as_str().expect("text");
+        assert!(text.contains("more characters not shown"));
+        assert!(text.chars().count() <= 4096);
     }
 
     #[test]

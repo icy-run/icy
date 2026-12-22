@@ -210,6 +210,15 @@ pub struct IcyConfig {
     /// Optional managed mobile-approval relay (`app.icy.run`) settings.
     #[serde(default)]
     pub cloud: Option<CloudConfig>,
+    /// Optional approvals through the owner's own Telegram bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<TelegramConfig>,
+    /// Optional approvals through the owner's own Slack app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<SlackConfig>,
+    /// Optional approvals through the owner's own Discord bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord: Option<DiscordConfig>,
     /// Named upstream MCP servers (`[upstreams.<name>]`).
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -397,6 +406,46 @@ pub struct CloudConfig {
     /// Whether outbound cloud relay is enabled.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// `[telegram]` configuration section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    /// Environment variable name holding the bot token. Plaintext tokens are forbidden in `icy.toml`.
+    pub token_env: String,
+    /// Chat the bot asks in: a user ID, or a group's negative ID.
+    pub chat_id: i64,
+    /// Telegram user IDs allowed to answer.
+    pub approver_ids: Vec<i64>,
+}
+
+/// `[discord]` configuration section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    /// Environment variable name holding the bot token. Plaintext tokens are forbidden in
+    /// `icy.toml`.
+    pub token_env: String,
+    /// Channel the bot asks in, by ID.
+    pub channel_id: String,
+    /// Discord user IDs allowed to answer.
+    pub approver_ids: Vec<String>,
+}
+
+/// `[slack]` configuration section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    /// Environment variable name holding the bot token (`xoxb-...`). Plaintext tokens are
+    /// forbidden in `icy.toml`.
+    pub bot_token_env: String,
+    /// Environment variable name holding the app-level token (`xapp-...`) for Socket Mode.
+    pub app_token_env: String,
+    /// Channel the app asks in, by ID (`C...`), not by name.
+    pub channel_id: String,
+    /// Slack member IDs (`U...`) allowed to answer.
+    pub approver_ids: Vec<String>,
 }
 
 /// Supported MCP upstream transport kinds.
@@ -705,6 +754,9 @@ impl IcyConfig {
 
         self.validate_gateway()?;
         self.validate_cloud()?;
+        self.validate_telegram()?;
+        self.validate_slack()?;
+        self.validate_discord()?;
         self.validate_upstreams()?;
         self.validate_agents()?;
         self.validate_spend_caps()?;
@@ -830,6 +882,98 @@ impl IcyConfig {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_telegram(&self) -> Result<(), ConfigError> {
+        let Some(telegram) = &self.telegram else {
+            return Ok(());
+        };
+        if !ENV_VAR_NAME_RE.is_match(&telegram.token_env) {
+            // The value is not echoed: it may be the token itself, pasted by mistake.
+            return Err(ConfigError::Validation(
+                "telegram.token_env must be an environment variable name, never the token itself"
+                    .to_string(),
+            ));
+        }
+        if telegram.chat_id == 0 {
+            return Err(ConfigError::Validation(
+                "telegram.chat_id must be a Telegram user or group ID".to_string(),
+            ));
+        }
+        if telegram.approver_ids.is_empty() || telegram.approver_ids.iter().any(|id| *id <= 0) {
+            return Err(ConfigError::Validation(
+                "telegram.approver_ids must list at least one Telegram user ID (a positive number)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_discord(&self) -> Result<(), ConfigError> {
+        let Some(discord) = &self.discord else {
+            return Ok(());
+        };
+        if !ENV_VAR_NAME_RE.is_match(&discord.token_env) {
+            // The value is not echoed: it may be the token itself, pasted by mistake.
+            return Err(ConfigError::Validation(
+                "discord.token_env must be an environment variable name, never the token itself"
+                    .to_string(),
+            ));
+        }
+        let is_id =
+            |id: &String| (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+        if !is_id(&discord.channel_id) {
+            return Err(ConfigError::Validation(
+                "discord.channel_id must be a Discord channel ID, which is a number in quotes"
+                    .to_string(),
+            ));
+        }
+        if discord.approver_ids.is_empty() || !discord.approver_ids.iter().all(is_id) {
+            return Err(ConfigError::Validation(
+                "discord.approver_ids must list at least one Discord user ID, which is a number in quotes"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_slack(&self) -> Result<(), ConfigError> {
+        let Some(slack) = &self.slack else {
+            return Ok(());
+        };
+        for (field, value) in [
+            ("bot_token_env", &slack.bot_token_env),
+            ("app_token_env", &slack.app_token_env),
+        ] {
+            if !ENV_VAR_NAME_RE.is_match(value) {
+                // The value is not echoed: it may be the token itself, pasted by mistake.
+                return Err(ConfigError::Validation(format!(
+                    "slack.{field} must be an environment variable name, never the token itself"
+                )));
+            }
+        }
+        let is_id = |id: &str, kinds: &[char]| {
+            id.len() > 1
+                && id.starts_with(kinds)
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
+        if !is_id(&slack.channel_id, &['C', 'G', 'D']) {
+            return Err(ConfigError::Validation(
+                "slack.channel_id must be a Slack channel ID such as C0123456789, not a name"
+                    .to_string(),
+            ));
+        }
+        if slack.approver_ids.is_empty()
+            || !slack.approver_ids.iter().all(|id| is_id(id, &['U', 'W']))
+        {
+            return Err(ConfigError::Validation(
+                "slack.approver_ids must list at least one Slack member ID such as U0123456789"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 

@@ -17,6 +17,7 @@
 
 pub mod cli;
 pub mod decider;
+pub mod discord;
 pub mod doctor;
 pub mod error;
 pub mod extract;
@@ -33,6 +34,8 @@ pub mod relay;
 pub mod selftest;
 pub mod server;
 pub mod service;
+pub mod slack;
+pub mod telegram;
 pub mod telemetry;
 pub mod upstream;
 

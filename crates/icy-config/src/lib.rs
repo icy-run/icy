@@ -23,10 +23,11 @@ pub use compiler::{
 pub use config::{
     AgentAuthConfig, CanaryTokensConfig, CloudConfig, DEFAULT_APPROVAL_TIMEOUT_SECS,
     DEFAULT_FATIGUE_CAP_15M, DEFAULT_LISTEN_ADDR, DEFAULT_TELEMETRY_BATCH_SIZE,
-    DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS, GatewayConfig, IcyConfig, MAX_TEMPORAL_WINDOW_SECS,
-    OtlpConfig, PolicyRule, SUPPORTED_CONFIG_VERSION, SUPPORTED_SEALED_HANDLE_KINDS,
-    SealedHandlesConfig, SpendCapsConfig, TelemetryConfig, TemporalRule, TemporalScope,
-    UpstreamConfig, UpstreamTransport, WebhookConfig, load_extra_cedar_policies, parse_config,
+    DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS, DiscordConfig, GatewayConfig, IcyConfig,
+    MAX_TEMPORAL_WINDOW_SECS, OtlpConfig, PolicyRule, SUPPORTED_CONFIG_VERSION,
+    SUPPORTED_SEALED_HANDLE_KINDS, SealedHandlesConfig, SlackConfig, SpendCapsConfig,
+    TelegramConfig, TelemetryConfig, TemporalRule, TemporalScope, UpstreamConfig,
+    UpstreamTransport, WebhookConfig, load_extra_cedar_policies, parse_config,
 };
 pub use error::{ConfigError, FloorViolation};
 pub use icy_types::{

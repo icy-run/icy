@@ -137,7 +137,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// The call's canonical arguments with known credential formats masked.
-fn masked_args(event: &ApprovalEvent) -> String {
+pub(crate) fn masked_args(event: &ApprovalEvent) -> String {
     let mut args = event.canonical_diff.canonical_args.clone();
     // A throwaway vault: the real values are dropped with it.
     SealedVault::with_secret_kinds([

@@ -61,6 +61,7 @@ use crate::pin_update::{
 };
 use crate::policy_sync::apply_policy_sync_frame_with_id;
 use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
+use crate::slack::{SlackChannel, SlackTaskHandle};
 use crate::telegram::{TelegramChannel, TelegramTaskHandle};
 use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
 use crate::upstream::{
@@ -110,6 +111,8 @@ pub struct GatewayOptions {
     pub telemetry_options: Option<TelemetryExporterOptions>,
     /// Optional approvals through the owner's own Telegram bot.
     pub telegram: Option<TelegramChannel>,
+    /// Optional approvals through the owner's own Slack app.
+    pub slack: Option<SlackChannel>,
 }
 
 impl GatewayOptions {
@@ -128,7 +131,15 @@ impl GatewayOptions {
             relay_max_backoff_ms: None,
             telemetry_options: None,
             telegram: None,
+            slack: None,
         }
+    }
+
+    /// Asks through the owner's own Slack app, with or without the cloud relay.
+    #[must_use]
+    pub fn with_slack(mut self, slack: Option<SlackChannel>) -> Self {
+        self.slack = slack;
+        self
     }
 
     /// Asks through the owner's own Telegram bot, with or without the cloud relay.
@@ -194,12 +205,14 @@ pub struct GatewayRuntimeHandle {
     relay_task: Option<RelayTaskHandle>,
     telemetry_task: Option<TelemetryTaskHandle>,
     telegram_task: Option<TelegramTaskHandle>,
+    slack_task: Option<SlackTaskHandle>,
 }
 
 impl GatewayRuntimeHandle {
     /// Gracefully shuts down background tasks (flushing pending audit batches if connected).
     pub async fn shutdown(&mut self) {
         self.telegram_task = None;
+        self.slack_task = None;
         if let Some(mut task) = self.telemetry_task.take() {
             task.shutdown().await;
         }
@@ -403,8 +416,8 @@ struct GatewayRelayHandler {
     upstreams: Arc<UpstreamManager>,
     pin_updates: Arc<PinUpdateRegistry>,
     sse_tx: broadcast::Sender<GatewaySseEvent>,
-    /// Pending approvals were also asked on Telegram, so they outlive a relay disconnect.
-    asks_on_telegram: bool,
+    /// Pending approvals were also asked on Telegram or Slack, so they outlive a relay disconnect.
+    asks_directly: bool,
 }
 
 impl RelayHandler for GatewayRelayHandler {
@@ -614,9 +627,9 @@ impl RelayHandler for GatewayRelayHandler {
     }
 
     fn on_disconnected(&self) {
-        if self.asks_on_telegram {
+        if self.asks_directly {
             tracing::warn!(
-                "WSS relay disconnected; pending approvals can still be answered on Telegram"
+                "WSS relay disconnected; pending approvals can still be answered on Telegram or Slack"
             );
             return;
         }
@@ -890,6 +903,7 @@ pub struct Gateway {
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
     telegram: Option<Arc<TelegramChannel>>,
+    slack: Option<Arc<SlackChannel>>,
     sse_tx: broadcast::Sender<GatewaySseEvent>,
 }
 
@@ -975,6 +989,8 @@ impl Gateway {
 
         let telegram = options.telegram.map(Arc::new);
         let telegram_task = telegram.as_ref().map(|t| t.spawn(Arc::clone(&approvals)));
+        let slack = options.slack.map(Arc::new);
+        let slack_task = slack.as_ref().map(|s| s.spawn(Arc::clone(&approvals)));
 
         let (relay, relay_task) = match cloud_cfg {
             Some(cfg) if cfg.enabled => {
@@ -1004,7 +1020,7 @@ impl Gateway {
                     upstreams: Arc::clone(&upstreams),
                     pin_updates: Arc::clone(&pin_updates),
                     sse_tx: sse_tx.clone(),
-                    asks_on_telegram: telegram.is_some(),
+                    asks_directly: telegram.is_some() || slack.is_some(),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
                 (handle, Some(task))
@@ -1045,6 +1061,7 @@ impl Gateway {
             decider,
             relay,
             telegram,
+            slack,
             sse_tx,
         });
 
@@ -1058,8 +1075,14 @@ impl Gateway {
                 relay_task,
                 telemetry_task,
                 telegram_task,
+                slack_task,
             },
         ))
+    }
+
+    /// Whether questions go to a channel the owner runs, with no need for the cloud relay.
+    fn asks_directly(&self) -> bool {
+        self.telegram.is_some() || self.slack.is_some()
     }
 
     /// Sends an approval request to every configured channel. Succeeds if any of them took it.
@@ -1068,23 +1091,39 @@ impl Gateway {
         agent_id: &str,
         event: icy_types::ApprovalEvent,
     ) -> LocalResult<()> {
-        let asked_on_telegram = match &self.telegram {
-            Some(telegram) => telegram.send(agent_id, &event).await,
-            None => Err(LocalError::Relay(
-                "no approval channel took the request".to_owned(),
-            )),
-        };
+        // At the same time, so a slow channel never delays the others.
+        let (telegram, slack) = tokio::join!(
+            async {
+                match &self.telegram {
+                    Some(telegram) => Some(telegram.send(agent_id, &event).await),
+                    None => None,
+                }
+            },
+            async {
+                match &self.slack {
+                    Some(slack) => Some(slack.send(agent_id, &event).await),
+                    None => None,
+                }
+            },
+        );
+        let mut asked = Err(LocalError::Relay(
+            "no approval channel took the request".to_owned(),
+        ));
+        for sent in [telegram, slack].into_iter().flatten() {
+            if let Err(err) = &sent {
+                tracing::warn!(error = %err, "an approval channel did not take the request");
+            }
+            if asked.is_err() {
+                asked = sent;
+            }
+        }
         // Without the cloud key no answer from the relay could be verified.
         if self.cloud_verifying_key.is_some()
-            && (self.telegram.is_none() || self.relay.is_connected())
+            && (!self.asks_directly() || self.relay.is_connected())
         {
-            let asked_on_cloud = self.relay.send_approval_request(event).await;
-            if let (Err(err), true) = (&asked_on_telegram, self.telegram.is_some()) {
-                tracing::warn!(error = %err, "asked on the cloud relay only");
-            }
-            return asked_on_cloud.or(asked_on_telegram);
+            return self.relay.send_approval_request(event).await.or(asked);
         }
-        asked_on_telegram
+        asked
     }
 
     /// Returns a reference to the deterministic [`PdpEngine`].
@@ -2226,8 +2265,7 @@ impl Gateway {
                                         ));
                                     }
                                 }
-                            } else if self.telegram.is_none() && self.cloud_verifying_key.is_none()
-                            {
+                            } else if !self.asks_directly() && self.cloud_verifying_key.is_none() {
                                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                                 final_verdict = Verdict::Deny;
                                 let msg =
@@ -2235,7 +2273,7 @@ impl Gateway {
                                         .to_owned();
                                 reasons.push("missing_cloud_verifying_key".to_owned());
                                 denial_reason = Some(msg);
-                            } else if self.telegram.is_none() && !self.relay.is_connected() {
+                            } else if !self.asks_directly() && !self.relay.is_connected() {
                                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                                 final_verdict = Verdict::Deny;
                                 let msg =
@@ -2324,7 +2362,7 @@ impl Gateway {
                                         } else if let Err(send_err) =
                                             self.dispatch_approval(&call.agent_id, event).await
                                         {
-                                            if self.telegram.is_some() {
+                                            if self.asks_directly() {
                                                 let _ = self
                                                     .approvals
                                                     .record_terminal_deny(call_id, Utc::now());
@@ -4708,6 +4746,101 @@ verdict = "ask"
         assert!(
             !ask("http://127.0.0.1:1").await.allowed,
             "Telegram was unreachable"
+        );
+        mcp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ask_is_answered_on_slack_without_the_cloud_and_fails_closed() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let toml_cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 2
+
+[slack]
+bot_token_env = "ICY_SLACK_BOT_TOKEN"
+app_token_env = "ICY_SLACK_APP_TOKEN"
+channel_id = "C100"
+approver_ids = ["U42"]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+name = "ask_read"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "ask"
+"#
+        );
+        let bundle = compile_and_verify(&toml_cfg, None)
+            .await
+            .expect("compile_and_verify");
+
+        let ask = async |api: &str| {
+            let slack_cfg = bundle.config.slack.as_ref().expect("slack config");
+            let slack = SlackChannel::new(slack_cfg, "xoxb-test-secret", "xapp-test-secret", api)
+                .expect("channel");
+            let options =
+                GatewayOptions::new(DeviceKeyPair::generate("dev-slack")).with_slack(Some(slack));
+            let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+            let (gw, mut runtime) = Gateway::start(bundle.clone(), store, options)
+                .await
+                .expect("start gateway");
+            let outcome = gw
+                .handle_tool_call(make_tool_input(
+                    "sess-slack",
+                    "agent-1",
+                    "mock__read_file",
+                    json!({ "note": "hello" }),
+                ))
+                .await;
+            // Let the message edit go out before the fake is inspected.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            runtime.shutdown().await;
+            outcome
+        };
+        let (approve, deny) = ("icy_approve", "icy_deny");
+        let fake = crate::slack::tests::spawn_fake_slack;
+
+        // A stranger taps first; only the owner's tap counts.
+        let (api, calls) = fake(vec![("U43", deny), ("U42", approve)]).await;
+        let approved = ask(&api).await;
+        assert!(approved.allowed, "{approved:?}");
+        assert_eq!(approved.approved_by.as_deref(), Some("slack:U42"));
+        {
+            let calls = calls.lock().expect("lock");
+            let body = |method: &str| {
+                let call = calls.iter().find(|(m, _)| m == method);
+                call.unwrap_or_else(|| panic!("no {method}")).1.to_string()
+            };
+            let question = body("chat.postMessage");
+            assert!(
+                question.contains("agent-1") && question.contains("mock__read_file"),
+                "{question}"
+            );
+            assert!(body("chat.postEphemeral").contains("not allowed"));
+            assert!(body("chat.update").contains("Approved by "));
+        }
+
+        let (api, _) = fake(vec![("U42", deny), ("U42", approve)]).await;
+        assert!(!ask(&api).await.allowed, "the owner's first answer was no");
+
+        let (api, _) = fake(vec![("U43", approve)]).await;
+        assert!(!ask(&api).await.allowed, "a stranger approved, then nobody");
+
+        let (api, _) = fake(vec![]).await;
+        assert!(!ask(&api).await.allowed, "nobody answered");
+
+        assert!(
+            !ask("http://127.0.0.1:1").await.allowed,
+            "Slack was unreachable"
         );
         mcp_handle.abort();
     }

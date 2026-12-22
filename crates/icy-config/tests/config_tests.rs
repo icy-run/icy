@@ -2195,3 +2195,24 @@ fn telegram_needs_a_variable_name_a_chat_and_approvers() {
     let err = with("123456789:AAsecret", "42", "[42]").expect_err("pasted token");
     assert!(!format!("{err:?}").contains("AAsecret"));
 }
+
+#[test]
+fn slack_needs_variable_names_a_channel_id_and_approvers() {
+    let with = |bot: &str, app: &str, channel: &str, approvers: &str| {
+        parse_config(&format!(
+            "version = 1\n[slack]\nbot_token_env = \"{bot}\"\napp_token_env = \"{app}\"\nchannel_id = \"{channel}\"\napprover_ids = {approvers}\n"
+        ))
+    };
+    let (bot, app) = ("ICY_SLACK_BOT_TOKEN", "ICY_SLACK_APP_TOKEN");
+    assert!(with(bot, app, "C0123456789", r#"["U0123456789"]"#).is_ok());
+    assert!(with(bot, app, "#approvals", r#"["U0123456789"]"#).is_err());
+    assert!(with(bot, app, "C0123456789", "[]").is_err());
+    assert!(with(bot, app, "C0123456789", r#"["@someone"]"#).is_err());
+    assert!(parse_config("version = 1\n[slack]\ntoken = \"x\"\n").is_err());
+
+    // A token pasted in place of a variable's name is refused, and not repeated in the error.
+    for (bot, app) in [("xoxb-1-secret", app), (bot, "xapp-1-secret")] {
+        let err = with(bot, app, "C0123456789", r#"["U0123456789"]"#).expect_err("pasted token");
+        assert!(!format!("{err:?}").contains("secret"));
+    }
+}

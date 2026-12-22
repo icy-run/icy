@@ -38,6 +38,7 @@ use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
     run_service_uninstall,
 };
+use crate::slack::SlackChannel;
 use crate::telegram::TelegramChannel;
 use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, UpstreamManager, is_explicit_loopback_upstream_url,
@@ -61,6 +62,13 @@ enabled = false
 # token_env = "ICY_TELEGRAM_TOKEN"   # the variable's name, never the token
 # chat_id = 123456789                # your user ID, or a group's (negative) ID
 # approver_ids = [123456789]         # only these users can answer
+
+# Approve from Slack with your own app (Socket Mode on, bot scope chat:write):
+# [slack]
+# bot_token_env = "ICY_SLACK_BOT_TOKEN"   # the variables' names, never the tokens
+# app_token_env = "ICY_SLACK_APP_TOKEN"
+# channel_id = "C0123456789"              # invite the app to this channel
+# approver_ids = ["U0123456789"]          # only these users can answer
 
 [spend_caps]
 currency = "USD"
@@ -946,12 +954,20 @@ pub async fn run_up(
         .map(TelegramChannel::from_config)
         .transpose()?;
 
+    let slack = bundle
+        .config
+        .slack
+        .as_ref()
+        .map(SlackChannel::from_config)
+        .transpose()?;
+
     let options = GatewayOptions::new(device_keypair)
         .with_cloud_verifying_key(cloud_verifying_key)
         .with_freeze_latch(freeze_latch)
         .with_upstream_timeout(DEFAULT_UPSTREAM_TIMEOUT)
         .with_url_guard_policy(UrlGuardPolicy::default())
-        .with_telegram(telegram);
+        .with_telegram(telegram)
+        .with_slack(slack);
 
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
     let server_cfg = ServerConfig::for_gateway(&gateway).with_admin_token(admin_token);

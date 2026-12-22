@@ -413,6 +413,7 @@ impl StaticToolSchema {
             version: icy_config::SUPPORTED_CONFIG_VERSION,
             gateway: icy_config::GatewayConfig::default(),
             cloud: None,
+            telegram: None,
             agents: Default::default(),
             upstreams: Default::default(),
             spend_caps: None,

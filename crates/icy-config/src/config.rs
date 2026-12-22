@@ -210,6 +210,9 @@ pub struct IcyConfig {
     /// Optional managed mobile-approval relay (`app.icy.run`) settings.
     #[serde(default)]
     pub cloud: Option<CloudConfig>,
+    /// Optional approvals through the owner's own Telegram bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<TelegramConfig>,
     /// Named upstream MCP servers (`[upstreams.<name>]`).
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -397,6 +400,18 @@ pub struct CloudConfig {
     /// Whether outbound cloud relay is enabled.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// `[telegram]` configuration section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    /// Environment variable name holding the bot token. Plaintext tokens are forbidden in `icy.toml`.
+    pub token_env: String,
+    /// Chat the bot asks in: a user ID, or a group's negative ID.
+    pub chat_id: i64,
+    /// Telegram user IDs allowed to answer.
+    pub approver_ids: Vec<i64>,
 }
 
 /// Supported MCP upstream transport kinds.
@@ -705,6 +720,7 @@ impl IcyConfig {
 
         self.validate_gateway()?;
         self.validate_cloud()?;
+        self.validate_telegram()?;
         self.validate_upstreams()?;
         self.validate_agents()?;
         self.validate_spend_caps()?;
@@ -830,6 +846,31 @@ impl IcyConfig {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_telegram(&self) -> Result<(), ConfigError> {
+        let Some(telegram) = &self.telegram else {
+            return Ok(());
+        };
+        if !ENV_VAR_NAME_RE.is_match(&telegram.token_env) {
+            // The value is not echoed: it may be the token itself, pasted by mistake.
+            return Err(ConfigError::Validation(
+                "telegram.token_env must be an environment variable name, never the token itself"
+                    .to_string(),
+            ));
+        }
+        if telegram.chat_id == 0 {
+            return Err(ConfigError::Validation(
+                "telegram.chat_id must be a Telegram user or group ID".to_string(),
+            ));
+        }
+        if telegram.approver_ids.is_empty() || telegram.approver_ids.iter().any(|id| *id <= 0) {
+            return Err(ConfigError::Validation(
+                "telegram.approver_ids must list at least one Telegram user ID (a positive number)"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 

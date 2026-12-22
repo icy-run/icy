@@ -33,6 +33,7 @@ pub mod relay;
 pub mod selftest;
 pub mod server;
 pub mod service;
+pub mod telegram;
 pub mod telemetry;
 pub mod upstream;
 

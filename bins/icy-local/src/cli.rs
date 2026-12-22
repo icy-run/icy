@@ -38,6 +38,7 @@ use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
     run_service_uninstall,
 };
+use crate::telegram::TelegramChannel;
 use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, UpstreamManager, is_explicit_loopback_upstream_url,
 };
@@ -54,6 +55,12 @@ fatigue_cap_15m = 10
 [cloud]
 relay_url = "wss://app.icy.run/v1/relay"
 enabled = false
+
+# Approve from Telegram with your own bot (made with @BotFather):
+# [telegram]
+# token_env = "ICY_TELEGRAM_TOKEN"   # the variable's name, never the token
+# chat_id = 123456789                # your user ID, or a group's (negative) ID
+# approver_ids = [123456789]         # only these users can answer
 
 [spend_caps]
 currency = "USD"
@@ -932,11 +939,19 @@ pub async fn run_up(
         .unwrap_or_else(|| home_dir.join(FREEZE_STATE_FILENAME));
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
 
+    let telegram = bundle
+        .config
+        .telegram
+        .as_ref()
+        .map(TelegramChannel::from_config)
+        .transpose()?;
+
     let options = GatewayOptions::new(device_keypair)
         .with_cloud_verifying_key(cloud_verifying_key)
         .with_freeze_latch(freeze_latch)
         .with_upstream_timeout(DEFAULT_UPSTREAM_TIMEOUT)
-        .with_url_guard_policy(UrlGuardPolicy::default());
+        .with_url_guard_policy(UrlGuardPolicy::default())
+        .with_telegram(telegram);
 
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
     let server_cfg = ServerConfig::for_gateway(&gateway).with_admin_token(admin_token);

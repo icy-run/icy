@@ -61,6 +61,7 @@ use crate::pin_update::{
 };
 use crate::policy_sync::apply_policy_sync_frame_with_id;
 use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
+use crate::telegram::{TelegramChannel, TelegramTaskHandle};
 use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
 use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, McpListedTool, PinRefreshReport, PinSyncReport, UpstreamManager,
@@ -107,6 +108,8 @@ pub struct GatewayOptions {
     pub relay_max_backoff_ms: Option<u64>,
     /// Optional tuning overrides for the async OTLP/SIEM telemetry exporter task.
     pub telemetry_options: Option<TelemetryExporterOptions>,
+    /// Optional approvals through the owner's own Telegram bot.
+    pub telegram: Option<TelegramChannel>,
 }
 
 impl GatewayOptions {
@@ -124,7 +127,15 @@ impl GatewayOptions {
             relay_heartbeat_interval: None,
             relay_max_backoff_ms: None,
             telemetry_options: None,
+            telegram: None,
         }
+    }
+
+    /// Asks through the owner's own Telegram bot, with or without the cloud relay.
+    #[must_use]
+    pub fn with_telegram(mut self, telegram: Option<TelegramChannel>) -> Self {
+        self.telegram = telegram;
+        self
     }
 
     /// Configures the cloud Ed25519 verifying key.
@@ -182,11 +193,13 @@ impl GatewayOptions {
 pub struct GatewayRuntimeHandle {
     relay_task: Option<RelayTaskHandle>,
     telemetry_task: Option<TelemetryTaskHandle>,
+    telegram_task: Option<TelegramTaskHandle>,
 }
 
 impl GatewayRuntimeHandle {
     /// Gracefully shuts down background tasks (flushing pending audit batches if connected).
     pub async fn shutdown(&mut self) {
+        self.telegram_task = None;
         if let Some(mut task) = self.telemetry_task.take() {
             task.shutdown().await;
         }
@@ -390,6 +403,8 @@ struct GatewayRelayHandler {
     upstreams: Arc<UpstreamManager>,
     pin_updates: Arc<PinUpdateRegistry>,
     sse_tx: broadcast::Sender<GatewaySseEvent>,
+    /// Pending approvals were also asked on Telegram, so they outlive a relay disconnect.
+    asks_on_telegram: bool,
 }
 
 impl RelayHandler for GatewayRelayHandler {
@@ -599,6 +614,12 @@ impl RelayHandler for GatewayRelayHandler {
     }
 
     fn on_disconnected(&self) {
+        if self.asks_on_telegram {
+            tracing::warn!(
+                "WSS relay disconnected; pending approvals can still be answered on Telegram"
+            );
+            return;
+        }
         let denied = self.approvals.deny_all_pending_on_disconnect();
         tracing::warn!(
             denied_pending = denied.len(),
@@ -868,6 +889,7 @@ pub struct Gateway {
     coalesced_exec: CoalescedExecRegistry,
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
+    telegram: Option<Arc<TelegramChannel>>,
     sse_tx: broadcast::Sender<GatewaySseEvent>,
 }
 
@@ -951,6 +973,9 @@ impl Gateway {
             options.decider.unwrap_or_else(|| Arc::new(NoopDecider));
         let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
 
+        let telegram = options.telegram.map(Arc::new);
+        let telegram_task = telegram.as_ref().map(|t| t.spawn(Arc::clone(&approvals)));
+
         let (relay, relay_task) = match cloud_cfg {
             Some(cfg) if cfg.enabled => {
                 let mut relay_cfg = RelayClientConfig::new(cfg.relay_url, device_id.clone());
@@ -979,6 +1004,7 @@ impl Gateway {
                     upstreams: Arc::clone(&upstreams),
                     pin_updates: Arc::clone(&pin_updates),
                     sse_tx: sse_tx.clone(),
+                    asks_on_telegram: telegram.is_some(),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
                 (handle, Some(task))
@@ -1018,6 +1044,7 @@ impl Gateway {
             coalesced_exec: CoalescedExecRegistry::default(),
             decider,
             relay,
+            telegram,
             sse_tx,
         });
 
@@ -1030,8 +1057,34 @@ impl Gateway {
             GatewayRuntimeHandle {
                 relay_task,
                 telemetry_task,
+                telegram_task,
             },
         ))
+    }
+
+    /// Sends an approval request to every configured channel. Succeeds if any of them took it.
+    async fn dispatch_approval(
+        &self,
+        agent_id: &str,
+        event: icy_types::ApprovalEvent,
+    ) -> LocalResult<()> {
+        let asked_on_telegram = match &self.telegram {
+            Some(telegram) => telegram.send(agent_id, &event).await,
+            None => Err(LocalError::Relay(
+                "no approval channel took the request".to_owned(),
+            )),
+        };
+        // Without the cloud key no answer from the relay could be verified.
+        if self.cloud_verifying_key.is_some()
+            && (self.telegram.is_none() || self.relay.is_connected())
+        {
+            let asked_on_cloud = self.relay.send_approval_request(event).await;
+            if let (Err(err), true) = (&asked_on_telegram, self.telegram.is_some()) {
+                tracing::warn!(error = %err, "asked on the cloud relay only");
+            }
+            return asked_on_cloud.or(asked_on_telegram);
+        }
+        asked_on_telegram
     }
 
     /// Returns a reference to the deterministic [`PdpEngine`].
@@ -2173,7 +2226,8 @@ impl Gateway {
                                         ));
                                     }
                                 }
-                            } else if self.cloud_verifying_key.is_none() {
+                            } else if self.telegram.is_none() && self.cloud_verifying_key.is_none()
+                            {
                                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                                 final_verdict = Verdict::Deny;
                                 let msg =
@@ -2181,7 +2235,7 @@ impl Gateway {
                                         .to_owned();
                                 reasons.push("missing_cloud_verifying_key".to_owned());
                                 denial_reason = Some(msg);
-                            } else if !self.relay.is_connected() {
+                            } else if self.telegram.is_none() && !self.relay.is_connected() {
                                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                                 final_verdict = Verdict::Deny;
                                 let msg =
@@ -2268,9 +2322,16 @@ impl Gateway {
                                             reasons.push("freeze_latch_active".to_owned());
                                             denial_reason = Some(freeze_match.reason());
                                         } else if let Err(send_err) =
-                                            self.relay.send_approval_request(event).await
+                                            self.dispatch_approval(&call.agent_id, event).await
                                         {
-                                            let _ = self.approvals.deny_all_pending_on_disconnect();
+                                            if self.telegram.is_some() {
+                                                let _ = self
+                                                    .approvals
+                                                    .record_terminal_deny(call_id, Utc::now());
+                                            } else {
+                                                let _ =
+                                                    self.approvals.deny_all_pending_on_disconnect();
+                                            }
                                             final_verdict = Verdict::Deny;
                                             reasons.push("relay_send_failed".to_owned());
                                             denial_reason = Some(send_err.to_string());
@@ -4516,6 +4577,138 @@ url = "http://{mcp_addr}/mcp"
         drop(push_tx);
         runtime.shutdown().await;
         ws_server.abort();
+        mcp_handle.abort();
+    }
+
+    /// Plays Telegram: answers every question with `taps` (`user`, `verb`), then stays quiet.
+    async fn spawn_fake_telegram(
+        taps: Vec<(i64, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let questions: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let updates: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = Arc::clone(&questions);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+            let (taps, seen, updates) = (taps.clone(), Arc::clone(&seen), Arc::clone(&updates));
+            async move {
+                let body: Value = serde_json::from_str(&body).expect("json body");
+                let result = match uri.path() {
+                    "/bot1:t/sendMessage" => {
+                        let data = body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                            .as_str()
+                            .expect("callback data")
+                            .to_owned();
+                        let id = data.strip_prefix("a:").expect("approve button");
+                        let mut queue = updates.lock().expect("lock");
+                        for (user, verb) in taps {
+                            let next = queue.len() + 1;
+                            queue.push(json!({ "update_id": next, "callback_query": {
+                                "id": "cb", "from": { "id": user }, "data": format!("{verb}:{id}"),
+                                "message": { "message_id": 1, "chat": { "id": 42 }, "text": "q" },
+                            }}));
+                        }
+                        seen.lock().expect("lock").push(body);
+                        json!({ "message_id": 1 })
+                    }
+                    "/bot1:t/getUpdates" => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let offset = body["offset"].as_u64().expect("offset");
+                        let queue = updates.lock().expect("lock");
+                        queue
+                            .iter()
+                            .filter(|u| u["update_id"].as_u64() >= Some(offset))
+                            .cloned()
+                            .collect()
+                    }
+                    _ => json!(true),
+                };
+                json!({ "ok": true, "result": result }).to_string()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let api = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (api, questions)
+    }
+
+    #[tokio::test]
+    async fn ask_is_answered_on_telegram_without_the_cloud_and_fails_closed() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let toml_cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 1
+
+[telegram]
+token_env = "ICY_TELEGRAM_TOKEN"
+chat_id = 42
+approver_ids = [42]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+name = "ask_read"
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "ask"
+"#
+        );
+        let bundle = compile_and_verify(&toml_cfg, None)
+            .await
+            .expect("compile_and_verify");
+
+        let ask = async |api: &str| {
+            let telegram_cfg = bundle.config.telegram.as_ref().expect("telegram config");
+            let telegram = TelegramChannel::new(telegram_cfg, "1:t", api).expect("channel");
+            let options = GatewayOptions::new(DeviceKeyPair::generate("dev-telegram"))
+                .with_telegram(Some(telegram));
+            let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+            let (gw, mut runtime) = Gateway::start(bundle.clone(), store, options)
+                .await
+                .expect("start gateway");
+            let outcome = gw
+                .handle_tool_call(make_tool_input(
+                    "sess-tg",
+                    "agent-1",
+                    "mock__read_file",
+                    json!({ "note": "hello" }),
+                ))
+                .await;
+            runtime.shutdown().await;
+            outcome
+        };
+
+        // A stranger taps first; only the owner's tap counts.
+        let (api, questions) = spawn_fake_telegram(vec![(43, "d"), (42, "a")]).await;
+        let approved = ask(&api).await;
+        assert!(approved.allowed, "{approved:?}");
+        assert_eq!(approved.approved_by.as_deref(), Some("telegram:42"));
+        let text = questions.lock().expect("lock")[0]["text"].to_string();
+        assert!(
+            text.contains("agent-1") && text.contains("mock__read_file"),
+            "{text}"
+        );
+
+        let (api, _) = spawn_fake_telegram(vec![(42, "d"), (42, "a")]).await;
+        assert!(!ask(&api).await.allowed, "the owner's first answer was no");
+
+        let (api, _) = spawn_fake_telegram(vec![(43, "a")]).await;
+        assert!(!ask(&api).await.allowed, "a stranger approved, then nobody");
+
+        let (api, _) = spawn_fake_telegram(vec![]).await;
+        assert!(!ask(&api).await.allowed, "nobody answered");
+
+        assert!(
+            !ask("http://127.0.0.1:1").await.allowed,
+            "Telegram was unreachable"
+        );
         mcp_handle.abort();
     }
 }

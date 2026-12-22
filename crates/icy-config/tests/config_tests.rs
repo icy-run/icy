@@ -2175,3 +2175,23 @@ token = "plaintext-secret"
         );
     }
 }
+
+#[test]
+fn telegram_needs_a_variable_name_a_chat_and_approvers() {
+    let with = |token_env: &str, chat: &str, approvers: &str| {
+        parse_config(&format!(
+            "version = 1\n[telegram]\ntoken_env = \"{token_env}\"\nchat_id = {chat}\napprover_ids = {approvers}\n"
+        ))
+    };
+    let var = "ICY_TELEGRAM_TOKEN";
+    assert!(with(var, "42", "[42]").is_ok());
+    assert!(with(var, "-1001234567890", "[42]").is_ok());
+    assert!(with(var, "0", "[42]").is_err());
+    assert!(with(var, "42", "[]").is_err());
+    assert!(with(var, "42", "[-42]").is_err());
+    assert!(parse_config("version = 1\n[telegram]\nbot = \"x\"\n").is_err());
+
+    // A token pasted in place of the variable's name is refused, and not repeated in the error.
+    let err = with("123456789:AAsecret", "42", "[42]").expect_err("pasted token");
+    assert!(!format!("{err:?}").contains("AAsecret"));
+}

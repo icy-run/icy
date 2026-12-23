@@ -23,7 +23,7 @@ Every Pull Request must satisfy the following coding, quality, and security stan
 
 ## Reporting Security Issues
 
-Do **not** report undisclosed security vulnerabilities in public issues or PRs. Follow [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories or `security@icy.run`.
+Do **not** report undisclosed security vulnerabilities in public issues or PRs. Follow [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories or `dev@icy.run`.
 
 ## License
 

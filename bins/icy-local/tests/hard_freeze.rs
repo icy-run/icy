@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use icy_canon::validate_jsonrpc_frame;
@@ -57,11 +57,13 @@ fn server(file: &str) {
                 "inputSchema": { "type": "object", "properties": {} }
             }] }),
             Some("tools/call") => {
+                // Not `Stdio::null()`: some Windows versions deny a sandboxed process `NUL`.
+                let log = std::fs::File::create(format!("{file}.log")).expect("log");
                 let process = Command::new(std::env::current_exe().expect("own path"))
                     .args(["tick", file])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdin(log.try_clone().expect("log"))
+                    .stdout(log.try_clone().expect("log"))
+                    .stderr(log)
                     .spawn()
                     .expect("start a process");
                 started.push(process);

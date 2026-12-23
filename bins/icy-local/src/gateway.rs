@@ -5686,7 +5686,17 @@ read_tools = ["mock__read_file"]
 
 [[rules]]
 agent = "*"
-tools = ["mock__read_file", "mock__list_dir", "shell__exec"]
+tools = ["mock__list_dir", "shell__exec"]
+verdict = "allow"
+
+[[rules]]
+agent = "watcher"
+tools = ["mock__read_file"]
+verdict = "allow"
+
+[[rules]]
+agent = "helper"
+tools = ["mock__read_file"]
 verdict = "allow"
 
 [[rules]]
@@ -5733,12 +5743,6 @@ verdict = "deny"
                 "watch_only:would_allow",
             ),
             (
-                "watcher",
-                "mock__exec",
-                Verdict::Ask,
-                "watch_only:would_ask",
-            ),
-            (
                 "helper",
                 "mock__list_dir",
                 Verdict::Allow,
@@ -5753,14 +5757,18 @@ verdict = "deny"
             (
                 "careful",
                 "mock__read_file",
-                Verdict::Allow,
-                "watch_only:would_allow",
+                Verdict::Ask,
+                "watch_only:would_ask",
             ),
         ] {
             let held = call(agent, tool).await;
             assert!(!held.allowed, "{agent} {tool}");
             assert!(!sent(&held).await, "{agent} {tool} was sent");
-            assert_eq!(held.error_code.as_deref(), Some(ERROR_CODE_WATCH_ONLY));
+            assert_eq!(
+                held.error_code.as_deref(),
+                Some(ERROR_CODE_WATCH_ONLY),
+                "{held:?}"
+            );
             assert!(held.reasons.iter().any(|r| r == reason), "{held:?}");
             assert_eq!(held.stage_id, None);
             let row = store

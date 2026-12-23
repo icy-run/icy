@@ -201,6 +201,10 @@ Add `--scope agent --target claude-code` to freeze one agent and any agent it st
 
 If a tool is stuck or doing damage, `icy freeze --hard` freezes every agent and also ends the local tool servers and everything they started. `icy unfreeze` starts them again. Remote servers run elsewhere, so icy can only stop sending them calls.
 
+Anyone on this computer can start a freeze. Lifting one, accepting changed tools and releasing a held action need the admin password. icy creates one in `~/.icy/admin.token` and its commands use it for you. If you set your own with `ICY_ADMIN_TOKEN`, icy needs it for starting a freeze too.
+
+An agent that runs as the same user as icy can read that file. Run agents you don't trust as a separate user or in a container.
+
 ## What icy checks
 
 Each call goes through these steps, and the strictest answer wins. An error or a timeout is a deny.

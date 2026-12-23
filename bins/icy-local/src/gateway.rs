@@ -39,13 +39,14 @@ use icy_store_sqlite::{
     SpendRecord, SqliteStore,
 };
 use icy_types::{
-    AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice, DecisionStatus,
-    DeviceToCloud, FreezeScope, HeldActionDecision, HeldActionStatus, PinApprovalDecision,
-    PinDiffRequest, ProvenanceEntry, SensitivityLevel, StagedAction, StagedActionStatus,
-    StatePrecondition, TaintState, TrustLevel, Verdict,
+    ApprovalEvent, AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice,
+    DecisionStatus, DeviceToCloud, FreezeScope, HeldActionDecision, HeldActionStatus,
+    PinApprovalDecision, PinDiffRequest, ProvenanceEntry, SensitivityLevel, StagedAction,
+    StagedActionStatus, StatePrecondition, TaintState, TrustLevel, Verdict,
 };
 use icy_vault::{
-    AllowedSinks, CanaryEngine, CanaryKind, SealedVault, SeededCanary, redact_canonical_diff,
+    AllowedSinks, CanaryEngine, CanaryKind, RedactionKey, SealedVault, SeededCanary,
+    redact_canonical_diff,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ use crate::error::{LocalError, LocalResult};
 use crate::extract::{ExtractedCallMetadata, classify_return_payload_taint, extract_call_metadata};
 use crate::freeze::{FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource};
 use crate::held::{self, PassRefusal};
-use crate::keys::DeviceKeyPair;
+use crate::keys::{ArgsHashKey, DeviceKeyPair};
 use crate::pin_update::{
     DEFAULT_PIN_DIFF_TTL_SECS, PinUpdateRegistry, build_pin_diff_request,
     verify_pin_approval_decision,
@@ -961,6 +962,7 @@ async fn await_exec_outcome(
 #[derive(Debug)]
 pub struct Gateway {
     device_id: String,
+    args_hash_key: ArgsHashKey,
     approval_timeout_secs: u64,
     cloud_verifying_key: Option<VerifyingKey>,
     freeze_latch: Arc<FreezeLatch>,
@@ -1012,6 +1014,7 @@ impl Gateway {
         let approval_timeout_secs = bundle.config.gateway.approval_timeout_secs;
         let fatigue_cap_15m = bundle.config.gateway.fatigue_cap_15m;
         let device_id = options.device_keypair.device_id().to_owned();
+        let args_hash_key = options.device_keypair.args_hash_key();
         let cloud_cfg = bundle.config.cloud.clone();
         let sealed_handles_cfg = bundle.config.sealed_handles.clone();
         let canary_tokens_config = bundle.config.canary_tokens.clone();
@@ -1147,11 +1150,13 @@ impl Gateway {
         let telemetry_task = TelemetryExporter::spawn_with_options(
             &telemetry_cfg,
             store.clone(),
+            args_hash_key.clone(),
             options.telemetry_options.unwrap_or_default(),
         )?;
 
         let gateway = Arc::new(Self {
             device_id,
+            args_hash_key,
             approval_timeout_secs,
             cloud_verifying_key: options.cloud_verifying_key,
             freeze_latch,
@@ -2492,38 +2497,9 @@ impl Gateway {
                                 // into the Morning Outbox (`staged_actions`) without holding for
                                 // live approval or counting against `fatigue_cap_15m`.
                                 let now = Utc::now();
-                                let redact_fields = self
-                                    .pdp
-                                    .bundle()
-                                    .config
-                                    .sealed_handles
-                                    .redact_fields
-                                    .clone();
-                                let body_sha_res = build_approval_event(
-                                    &call,
-                                    pdp_decision.provenance.clone(),
-                                    pdp_decision.taint_state.clone(),
-                                    self.approval_timeout_secs,
-                                    now,
-                                )
-                                .map_err(|e| e.to_string())
-                                .and_then(|mut ev| {
-                                    if !redact_fields.is_empty() {
-                                        let redacted = redact_canonical_diff(
-                                            &ev.canonical_diff,
-                                            &redact_fields,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        ev.canonical_diff = redacted.diff;
-                                        ev.body_sha256 = compute_approval_body_sha256(
-                                            &ev.canonical_diff,
-                                            &ev.provenance,
-                                            &ev.taint_state,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                    }
-                                    Ok(ev.body_sha256)
-                                });
+                                let body_sha_res = self
+                                    .owner_event(&call, &pdp_decision, now)
+                                    .map(|ev| ev.body_sha256);
                                 match body_sha_res {
                                     Ok(body_sha256) => {
                                         match self
@@ -2583,38 +2559,7 @@ impl Gateway {
                                 denial_reason = Some(msg);
                             } else {
                                 let now = Utc::now();
-                                let redact_fields = self
-                                    .pdp
-                                    .bundle()
-                                    .config
-                                    .sealed_handles
-                                    .redact_fields
-                                    .clone();
-                                let prepared_event = build_approval_event(
-                                    &call,
-                                    pdp_decision.provenance.clone(),
-                                    pdp_decision.taint_state.clone(),
-                                    self.approval_timeout_secs,
-                                    now,
-                                )
-                                .map_err(|e| e.to_string())
-                                .and_then(|mut ev| {
-                                    if !redact_fields.is_empty() {
-                                        let redacted = redact_canonical_diff(
-                                            &ev.canonical_diff,
-                                            &redact_fields,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        ev.canonical_diff = redacted.diff;
-                                        ev.body_sha256 = compute_approval_body_sha256(
-                                            &ev.canonical_diff,
-                                            &ev.provenance,
-                                            &ev.taint_state,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                    }
-                                    Ok(ev)
-                                });
+                                let prepared_event = self.owner_event(&call, &pdp_decision, now);
                                 let reg_result = match prepared_event {
                                     Ok(ev) => self.approvals.register_pending_with_key(
                                         &call.session_id,
@@ -3211,6 +3156,7 @@ impl Gateway {
                 provenance.to_vec(),
                 taint_state.clone(),
                 &self.pdp.bundle().config.sealed_handles.redact_fields,
+                &self.args_hash_key.redaction_key(),
                 staged_at,
             )?)
         } else {
@@ -3433,32 +3379,7 @@ impl Gateway {
         }
 
         let now = Utc::now();
-        let mut event = build_approval_event(
-            call,
-            decision.provenance.clone(),
-            decision.taint_state.clone(),
-            self.approval_timeout_secs,
-            now,
-        )
-        .map_err(|e| format!("approval_event_error:{e}"))?;
-        let redact_fields = self
-            .pdp
-            .bundle()
-            .config
-            .sealed_handles
-            .redact_fields
-            .clone();
-        if !redact_fields.is_empty() {
-            event.canonical_diff = redact_canonical_diff(&event.canonical_diff, &redact_fields)
-                .map_err(|e| format!("approval_redaction_error:{e}"))?
-                .diff;
-            event.body_sha256 = compute_approval_body_sha256(
-                &event.canonical_diff,
-                &event.provenance,
-                &event.taint_state,
-            )
-            .map_err(|e| format!("approval_event_error:{e}"))?;
-        }
+        let event = self.owner_event(call, decision, now)?;
 
         let registered = self
             .approvals
@@ -4256,6 +4177,30 @@ impl Gateway {
         .await
     }
 
+    /// Builds the question for the owner, with the configured fields hidden.
+    fn owner_event(
+        &self,
+        call: &CanonicalCall,
+        decision: &PdpDecision,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<ApprovalEvent, String> {
+        masked_event(
+            call,
+            decision.provenance.clone(),
+            decision.taint_state.clone(),
+            self.approval_timeout_secs,
+            &self.pdp.bundle().config.sealed_handles.redact_fields,
+            &self.args_hash_key.redaction_key(),
+            now,
+        )
+    }
+
+    /// Sends an audit row to the paired service without the plain hash of its arguments.
+    fn send_audit_row(&self, mut row: AuditRow) {
+        row.canonical_args_sha256 = self.args_hash_key.hide(&row.canonical_args_sha256);
+        self.relay.enqueue_audit(row);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finish_early_deny(
         &self,
@@ -4321,7 +4266,7 @@ impl Gateway {
 
         let recorded = match self.store.append_audit(&audit_row).await {
             Ok(_) => {
-                self.relay.enqueue_audit(audit_row);
+                self.send_audit_row(audit_row);
                 true
             }
             Err(err) => {
@@ -4475,7 +4420,7 @@ impl Gateway {
 
         let recorded = match self.store.append_audit(&audit_row).await {
             Ok(_) => {
-                self.relay.enqueue_audit(audit_row);
+                self.send_audit_row(audit_row);
                 true
             }
             Err(err) => {
@@ -4580,6 +4525,33 @@ fn format_resolution_reason(reason: &ResolutionReason) -> String {
             format!("internal_fail_closed:{detail}")
         }
     }
+}
+
+/// Builds an approval request with `redact_fields` hidden. The fingerprint is taken last, over what
+/// the owner sees, so it says nothing about a hidden value beyond its keyed hash.
+fn masked_event(
+    call: &CanonicalCall,
+    provenance: Vec<ProvenanceEntry>,
+    taint_state: TaintState,
+    timeout_secs: u64,
+    redact_fields: &[String],
+    key: &RedactionKey,
+    now: chrono::DateTime<Utc>,
+) -> Result<ApprovalEvent, String> {
+    let mut event = build_approval_event(call, provenance, taint_state, timeout_secs, now)
+        .map_err(|e| format!("approval_event_error:{e}"))?;
+    if !redact_fields.is_empty() {
+        event.canonical_diff = redact_canonical_diff(&event.canonical_diff, redact_fields, key)
+            .map_err(|e| format!("approval_redaction_error:{e}"))?
+            .diff;
+        event.body_sha256 = compute_approval_body_sha256(
+            &event.canonical_diff,
+            &event.provenance,
+            &event.taint_state,
+        )
+        .map_err(|e| format!("approval_event_error:{e}"))?;
+    }
+    Ok(event)
 }
 
 /// Audit reason for a call that watch-only mode held back.
@@ -5302,6 +5274,77 @@ url = "http://{mcp_addr}/mcp"
 
         runtime.shutdown().await;
         mcp_handle.abort();
+    }
+
+    /// Someone who sees the whole request tries every 4-digit code in place of the hidden one.
+    #[test]
+    fn an_approval_request_does_not_give_away_a_short_hidden_value() {
+        let args = json!({ "to": "a@example.com", "code": "4821" });
+        let now = Utc::now();
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: "s".to_owned(),
+            agent_id: "a".to_owned(),
+            task_id: None,
+            upstream: "bank".to_owned(),
+            tool: "confirm".to_owned(),
+            namespaced_tool: "bank__confirm".to_owned(),
+            canonical_args_sha256: canonical_json_sha256(&args).expect("hash"),
+            canonical_args: args,
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+            scope_verified: true,
+            received_at: now,
+        };
+        let fields = ["bank__confirm.code".to_owned()];
+        let ask = |call: &CanonicalCall, key| {
+            let key = RedactionKey::new([key; 32]);
+            masked_event(
+                call,
+                Vec::new(),
+                TaintState::clean(),
+                60,
+                &fields,
+                &key,
+                now,
+            )
+            .expect("event")
+        };
+        let fingerprint = |event: &ApprovalEvent| {
+            compute_approval_body_sha256(
+                &event.canonical_diff,
+                &event.provenance,
+                &event.taint_state,
+            )
+            .expect("fingerprint")
+        };
+
+        let sent = ask(&call, 1);
+        // The fingerprint covers only what is shown.
+        assert_eq!(sent.body_sha256, fingerprint(&sent));
+        let text = serde_json::to_string(&sent).expect("json");
+        assert!(!text.contains("4821"));
+        assert!(!text.contains(&hex::encode(call.canonical_args_sha256)));
+
+        // The attacker knows everything but the device key.
+        for guess in 0..10_000 {
+            let mut guessed = call.clone();
+            guessed.canonical_args["code"] = json!(format!("{guess:04}"));
+            let mut plain = sent.clone();
+            plain.canonical_diff.canonical_args = guessed.canonical_args.clone();
+            assert_ne!(fingerprint(&plain), sent.body_sha256);
+            let tried = ask(&guessed, 2);
+            assert_ne!(tried.body_sha256, sent.body_sha256);
+            assert_ne!(
+                tried.canonical_diff.canonical_args["code"],
+                sent.canonical_diff.canonical_args["code"]
+            );
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(format!(
+                "{guess:04}"
+            )));
+            assert!(!text.contains(&hash[..16]));
+        }
     }
 
     #[tokio::test]

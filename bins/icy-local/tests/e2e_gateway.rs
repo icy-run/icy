@@ -896,6 +896,13 @@ async fn e2e_allow_stdio_and_http_upstreams_audit_and_batch() {
         received_from_cloud.extend(batch);
     }
     assert_eq!(received_from_cloud.len(), 2);
+    for sent in &received_from_cloud {
+        let kept = audit_rows
+            .iter()
+            .find(|row| row.call_id == sent.call_id)
+            .expect("the same call in the local log");
+        assert_ne!(sent.canonical_args_sha256, kept.canonical_args_sha256);
+    }
 
     h.shutdown().await;
 }
@@ -1776,6 +1783,7 @@ async fn e2e_cli_init_login_0600_and_binary_smoke() {
             hard: false,
             gateway_url: "http://127.0.0.1:1".to_owned(),
             state_file: Some(state_file.clone()),
+            key_dir: Some(tmp.path().to_path_buf()),
             admin_token: None,
         },
     };

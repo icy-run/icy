@@ -20,6 +20,9 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use hmac::{Hmac, KeyInit, Mac};
+use icy_vault::RedactionKey;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -32,6 +35,74 @@ pub const DEVICE_KEY_FILENAME: &str = "device.key.pem";
 
 /// Default filename for public device identity metadata inside a key directory.
 pub const DEVICE_META_FILENAME: &str = "device.json";
+
+/// Default filename for the admin password that icy creates when none is set.
+pub const ADMIN_TOKEN_FILENAME: &str = "admin.token";
+
+/// Keyed hash for the argument digests in audit rows that leave this device.
+///
+/// A plain SHA-256 of arguments with a short hidden field can be guessed. This one can't be
+/// checked without the device key, and equal arguments still give equal values.
+#[derive(Clone)]
+pub struct ArgsHashKey([u8; 32]);
+
+impl fmt::Debug for ArgsHashKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ArgsHashKey(<REDACTED>)")
+    }
+}
+
+impl ArgsHashKey {
+    /// Returns the key for the hashes shown in place of single hidden fields.
+    #[must_use]
+    pub fn redaction_key(&self) -> RedactionKey {
+        RedactionKey::new(hmac_sha256(&self.0, b"icy redacted field v1"))
+    }
+
+    /// Returns the value to send in place of `args_sha256`.
+    #[must_use]
+    pub fn hide(&self, args_sha256: &[u8; 32]) -> [u8; 32] {
+        hmac_sha256(&self.0, args_sha256)
+    }
+}
+
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+/// Loads the admin password that icy created in `dir`, or `None` if there isn't one.
+pub fn load_admin_token(dir: &Path) -> LocalResult<Option<String>> {
+    let path = dir.join(ADMIN_TOKEN_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let token = read_secret_file_0600(&path)?.trim().to_owned();
+    if token.is_empty() {
+        return Err(LocalError::Key(format!(
+            "{} is empty; delete it and restart icy to create a new one",
+            path.display()
+        )));
+    }
+    Ok(Some(token))
+}
+
+/// Loads the admin password from `dir`, creating one that only this user can read if needed.
+pub fn load_or_create_admin_token(dir: &Path) -> LocalResult<String> {
+    if let Some(token) = load_admin_token(dir)? {
+        return Ok(token);
+    }
+    create_private_dir(dir)?;
+    let mut secret = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret);
+    let token = encode_hex(&secret);
+    write_secret_file_0600(&dir.join(ADMIN_TOKEN_FILENAME), token.as_bytes())?;
+    Ok(token)
+}
 
 /// Public (non-secret) metadata persisted alongside the device private key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +178,15 @@ impl DeviceKeyPair {
     #[must_use]
     pub fn signing_key(&self) -> &SigningKey {
         &self.signing_key
+    }
+
+    /// Returns the key that hides argument digests in audit rows leaving this device.
+    #[must_use]
+    pub fn args_hash_key(&self) -> ArgsHashKey {
+        ArgsHashKey(hmac_sha256(
+            &self.signing_key.to_bytes(),
+            b"icy audit args hash v1",
+        ))
     }
 
     /// Returns the derived Ed25519 [`VerifyingKey`].
@@ -473,6 +553,35 @@ fn read_regular_non_symlink_file(path: &Path) -> LocalResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admin_password_is_created_once_and_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(load_admin_token(dir.path()).expect("none yet"), None);
+        let token = load_or_create_admin_token(dir.path()).expect("create");
+        assert_eq!(token.len(), 64);
+        assert_eq!(load_or_create_admin_token(dir.path()).expect("keep"), token);
+        assert_eq!(load_admin_token(dir.path()).expect("load"), Some(token));
+
+        // An empty file is an error, not a missing password.
+        fs::write(dir.path().join(ADMIN_TOKEN_FILENAME), "").expect("empty it");
+        assert!(load_admin_token(dir.path()).is_err());
+    }
+
+    #[test]
+    fn hidden_args_hashes_need_the_device_key() {
+        let device = DeviceKeyPair::generate("dev-a");
+        let plain: [u8; 32] = Sha256::digest(b"{\"pin\":\"1234\"}").into();
+        let hidden = device.args_hash_key().hide(&plain);
+        assert_ne!(hidden, plain);
+        assert_eq!(hidden, device.args_hash_key().hide(&plain));
+        assert_ne!(
+            hidden,
+            DeviceKeyPair::generate("dev-b")
+                .args_hash_key()
+                .hide(&plain)
+        );
+    }
     use tempfile::tempdir;
 
     #[test]

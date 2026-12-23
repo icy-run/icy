@@ -31,7 +31,8 @@ use crate::gateway::{Gateway, GatewayOptions};
 use crate::hook::{DEFAULT_HOOK_GATEWAY_URL, HookOptions, evaluate_hook_stdin};
 use crate::ingress::{sha256_token_bytes, sha256_token_hex};
 use crate::keys::{
-    DeviceKeyPair, build_pairing_url, default_icy_home_dir, parse_verifying_key_hex,
+    ADMIN_TOKEN_FILENAME, DeviceKeyPair, build_pairing_url, default_icy_home_dir, load_admin_token,
+    load_or_create_admin_token, parse_verifying_key_hex,
 };
 use crate::mcp_admin::McpAdminServer;
 use crate::server::{AdminFreezeRequest, AdminFreezeResponse, ServerConfig, bind_and_serve};
@@ -162,7 +163,7 @@ pub enum Command {
         /// Optional 64-char hex Ed25519 public verifying key for `icy-cloud`.
         #[arg(long, env = "ICY_CLOUD_PUBKEY_HEX")]
         cloud_pubkey_hex: Option<String>,
-        /// Optional bearer token protecting `/admin/*` endpoints.
+        /// Password for the `/admin/*` routes. If unset, icy creates one in the key directory.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
     },
@@ -195,7 +196,10 @@ pub enum Command {
         /// Optional local freeze state file updated when offline or alongside the running gateway.
         #[arg(long)]
         state_file: Option<PathBuf>,
-        /// Optional bearer token if the running gateway requires admin auth.
+        /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Admin password. If unset, the one icy created is used.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
     },
@@ -213,7 +217,10 @@ pub enum Command {
         /// Optional local freeze state file updated when offline or alongside the running gateway.
         #[arg(long)]
         state_file: Option<PathBuf>,
-        /// Optional bearer token if the running gateway requires admin auth.
+        /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Admin password. If unset, the one icy created is used.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
     },
@@ -481,7 +488,10 @@ pub enum PinCommand {
         /// Optional running loopback gateway URL to refresh live via `/admin/pins/refresh`.
         #[arg(long)]
         gateway_url: Option<String>,
-        /// Optional bearer token if calling `--gateway-url`.
+        /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Admin password for `--gateway-url`. If unset, the one icy created is used.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
     },
@@ -570,9 +580,12 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             hard,
             gateway_url,
             state_file,
+            key_dir,
             admin_token,
         } => {
             let freeze_scope = build_freeze_scope(scope, target)?;
+            // Starting a freeze must work even if the saved password can't be read.
+            let admin_token = saved_admin_token(admin_token, key_dir.as_deref()).unwrap_or(None);
             run_freeze_command(
                 freeze_scope,
                 true,
@@ -588,9 +601,11 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             target,
             gateway_url,
             state_file,
+            key_dir,
             admin_token,
         } => {
             let freeze_scope = build_freeze_scope(scope, target)?;
+            let admin_token = saved_admin_token(admin_token, key_dir.as_deref())?;
             run_freeze_command(
                 freeze_scope,
                 false,
@@ -609,8 +624,13 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                 config,
                 db,
                 gateway_url,
+                key_dir,
                 admin_token,
             } => {
+                let admin_token = match gateway_url {
+                    Some(_) => saved_admin_token(admin_token, key_dir.as_deref())?,
+                    None => None,
+                };
                 run_pin_refresh(&config, &db, gateway_url.as_deref(), admin_token.as_deref()).await
             }
         },
@@ -932,6 +952,14 @@ pub fn format_login_output(info: &LoginOutput) -> String {
     )
 }
 
+/// Returns the given admin password, or else the one `icy up` created in the key directory.
+fn saved_admin_token(given: Option<String>, key_dir: Option<&Path>) -> LocalResult<Option<String>> {
+    match given.filter(|token| !token.trim().is_empty()) {
+        Some(token) => Ok(Some(token)),
+        None => load_admin_token(&key_dir.map_or_else(default_icy_home_dir, Path::to_path_buf)),
+    }
+}
+
 /// Starts the full local MCP gateway (`icy up`) until `Ctrl-C`.
 pub async fn run_up(
     config_path: &Path,
@@ -949,6 +977,17 @@ pub async fn run_up(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_icy_home_dir);
     let (device_keypair, _) = DeviceKeyPair::load_or_generate(&home_dir, None)?;
+
+    let generated_admin_token = if admin_token.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        let token = load_or_create_admin_token(&home_dir)?;
+        tracing::info!(
+            path = %home_dir.join(ADMIN_TOKEN_FILENAME).display(),
+            "no admin password was set, so icy uses the one it created"
+        );
+        Some(token)
+    } else {
+        None
+    };
 
     let cloud_verifying_key = match cloud_pubkey_hex {
         Some(hex) if !hex.trim().is_empty() => Some(parse_verifying_key_hex(hex)?),
@@ -991,7 +1030,11 @@ pub async fn run_up(
         .with_discord(discord);
 
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
-    let server_cfg = ServerConfig::for_gateway(&gateway).with_admin_token(admin_token);
+    let server_cfg = ServerConfig::for_gateway(&gateway);
+    let server_cfg = match generated_admin_token {
+        Some(token) => server_cfg.with_generated_admin_token(token),
+        None => server_cfg.with_admin_token(admin_token),
+    };
 
     let serve_result = bind_and_serve(&listen_addr, Arc::clone(&gateway), server_cfg, async {
         let _ = tokio::signal::ctrl_c().await;

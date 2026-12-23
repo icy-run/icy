@@ -93,8 +93,9 @@ pub use crate::ingress::{
     origin_guard_middleware, sha256_token_bytes, sha256_token_hex, validate_loopback_origin,
 };
 pub use crate::keys::{
-    DEVICE_KEY_FILENAME, DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair,
-    build_pairing_url, parse_verifying_key_hex,
+    ADMIN_TOKEN_FILENAME, ArgsHashKey, DEVICE_KEY_FILENAME, DEVICE_META_FILENAME,
+    DeviceIdentityMetadata, DeviceKeyPair, build_pairing_url, load_admin_token,
+    load_or_create_admin_token, parse_verifying_key_hex,
 };
 pub use crate::mcp::{
     ClassifiedResourceUri, ConfinedFileResourceFetcher, DenyAllResourceFetcher,

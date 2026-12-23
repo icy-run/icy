@@ -14,7 +14,7 @@ use icy_types::{
     CanonicalCall, HeldAction, HeldActionDecision, HeldActionResult, HeldActionStatus,
     ProvenanceEntry, StagedActionStatus, TaintState,
 };
-use icy_vault::redact_canonical_diff;
+use icy_vault::{RedactionKey, redact_canonical_diff};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -83,9 +83,10 @@ pub(crate) fn build_request(
     provenance: Vec<ProvenanceEntry>,
     taint_state: TaintState,
     redact_fields: &[String],
+    key: &RedactionKey,
     now: DateTime<Utc>,
 ) -> LocalResult<HeldAction> {
-    let mut diff = redact_canonical_diff(&build_canonical_diff(call), redact_fields)?.diff;
+    let mut diff = redact_canonical_diff(&build_canonical_diff(call), redact_fields, key)?.diff;
     let mut masked_fields = Vec::new();
     mask(&mut diff.canonical_args, "$", &mut masked_fields);
     let mut request = HeldAction {
@@ -382,6 +383,7 @@ mod tests {
             Vec::new(),
             TaintState::clean(),
             &["mail__send.code".to_owned()],
+            &RedactionKey::new([3; 32]),
             now,
         )
         .expect("request");

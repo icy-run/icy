@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0]
+
+The first release.
+
 ### Added
+- Windows support: a sandbox for local tool servers, and the same file and key checks as on Linux and macOS.
 - Held actions (`held_actions` under `[cloud]`, off by default): the owner can answer an ask later, and a signed yes lets that exact call go out once. See `docs/held-actions.md`.
 - Watch-only agents (`watch_only` and `read_tools` under `[agents.<id>]`): icy checks and records each call but only sends the tools you list.
 - `icy hook` now sends an ask to the owner and waits for the answer, so built-in shell and file tools can be approved from a phone.

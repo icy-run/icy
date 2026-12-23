@@ -53,7 +53,7 @@ icy init --agent claude-code
 
 This writes `icy.toml` in the current folder and prints the agent's key once. The file only stores a hash of it, so save the key now.
 
-**3. Add a tool server.** This example uses the MCP filesystem server. Install it first, because icy runs local servers in a sandbox without network access and `npx` can't download anything from in there.
+**3. Add a tool server.** This example uses the MCP filesystem server. Install it first, because icy runs local servers in a sandbox without network access and `npx` can't download anything from in there. On Linux the sandbox can only run a Node installed under `/usr`, such as `sudo apt-get install -y nodejs npm`. One from nvm won't start.
 
 ```bash
 sudo npm install -g @modelcontextprotocol/server-filesystem

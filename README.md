@@ -1,19 +1,17 @@
 <p align="center">
-  <a href="https://icy.run">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./assets/icy-mark-dark.svg">
-      <img src="./assets/icy-mark-light.svg" width="76" height="76" alt="icy logo, a terminal prompt">
-    </picture>
-  </a>
+  <a href="https://icy.run"><img src="./.github/readme/hero.png" width="880" alt="icy: runtime authorization for always-on agents. A file read is allowed, an email waits for a yes, and a force push is denied."></a>
 </p>
 
 <h1 align="center">icy</h1>
 
-<p align="center"><strong>Trust but verify your agentic workflows.</strong><br>Define, build, and own the notification layer.</p>
+<p align="center">
+  icy is an open-source Rust gateway for AI agents.<br>
+  It allows, asks or denies every tool call sent through it, in 3–4 ms, and no prompt can change its rules.
+</p>
 
 <p align="center">
   <a href="#quickstart"><strong>Quickstart</strong></a> ·
-  <a href="https://icy.run/docs">Docs</a> ·
+  <a href="https://icy.run/docs/">Docs</a> ·
   <a href="https://icy.run">Website</a> ·
   <a href="./SECURITY.md">Security</a> ·
   <a href="https://x.com/icy_run">X</a>
@@ -21,48 +19,41 @@
 
 <p align="center">
   <a href="https://github.com/icydotrun/icy/actions/workflows/ci.yml"><img src="https://github.com/icydotrun/icy/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT or Apache-2.0"></a>
-  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/rust-1.89%2B-orange" alt="Minimum Rust version 1.89"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3E3557" alt="License: MIT or Apache-2.0"></a>
+  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/rust-1.89%2B-3E3557" alt="Minimum Rust version 1.89"></a>
 </p>
+
+Always-on agents send email, edit files and move money while you're away. icy sits between the agent and its tools. You write the rules in one file, and the agent connects to icy instead of connecting to each tool.
+
+- **Allow:** the call runs and gets logged.
+- **Ask:** the call waits for a person. No answer means no.
+- **Deny:** the call never runs.
 
 <p align="center">
-  <img src="./.github/readme/hero.png" width="800" alt="Illustration of an icy approval request on a phone: inbox-helper wants to send an email, with Deny, Chat, and Approve buttons.">
+  <img src="./.github/readme/demo.gif" width="760" alt="Terminal demo. Reading a note is allowed. Reading /etc/passwd is denied because it is outside the allowed folder. Writing a file is an ask, and it is denied because nobody is connected to approve it. After icy freeze, the first read is denied too.">
 </p>
 
-**Don't trust the model. Trust the gate.** Your always-on agents run on models from companies you don't control. **icy** (*I check, you run — Intercept, Confirm, Yield*) is a local-first gateway in Rust that sits between those agents and their tools, and treats every model the same, because it trusts none of them. It has no model inside and sends nothing to any AI company. Your agent connects to one loopback URL on your machine instead of talking to your tools directly. Every call stops at icy first: safe actions run, risky ones wait for your approval on your phone, silence means no, a kill switch freezes everything on the next call, and every decision is logged locally with secrets redacted.
+## Quickstart
 
-## Features
+icy runs on Linux and macOS. It doesn't build on Windows yet.
 
-- **One local URL for every MCP tool.** icy binds to `127.0.0.1` and exposes one streamable-HTTP MCP endpoint (`http://127.0.0.1:8737/mcp`). Behind it, icy runs local `stdio` MCP servers in a sandbox and connects to HTTP ones. Tools are namespaced `upstream__tool`.
-- **Allow, ask, or deny.** Rules live in `icy.toml` and are checked by a solver before icy starts. Anything without a rule is an ask. Spend caps and time-based rules can tighten the answer further.
-- **Approvals on your phone.** Answer asks from Telegram, Discord or Slack with your own bot, from [your own inbox on Cloudflare](#your-own-inbox-on-cloudflare), or through [app.icy.run](https://app.icy.run). No answer, or a channel icy can't reach, means **deny**.
-- **Kill switch.** `icy freeze` denies the next call from every agent, or from one of them.
-- **Checks on the real target.** Paths, URLs, and shell commands are resolved before the rules run, and a tool whose description changed since icy first saw it is caught.
-- **Local log.** Every decision becomes a row in a SQLite file on your machine.
-
-## Install
-
-icy runs on Linux and macOS. You need [Rust](https://rustup.rs) 1.89 or newer and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules.
+**1. Install.** You need [Rust](https://rustup.rs) 1.89 or newer and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules at startup.
 
 ```bash
 sudo apt-get install -y cvc5     # Ubuntu 24.04; elsewhere, put a cvc5 release on your PATH
 cargo install --locked --git https://github.com/icydotrun/icy icy-local
-icy selftest
+icy selftest                     # seven checks, all should pass
 ```
 
-## Quickstart
-
-### 1. Create a config and an agent key
+**2. Create a config and an agent key.**
 
 ```bash
 icy init --agent claude-code
 ```
 
-This writes `icy.toml` in the current folder and prints the agent's key once. The file stores only a hash of it, so save the key now.
+This writes `icy.toml` in the current folder and prints the agent's key once. The file only stores a hash of it, so save the key now.
 
-### 2. Add a tool server
-
-This example uses the MCP filesystem server. Install it first: icy runs local servers in a sandbox without network access, so `npx` can't download anything from in there.
+**3. Add a tool server.** This example uses the MCP filesystem server. Install it first, because icy runs local servers in a sandbox without network access and `npx` can't download anything from in there.
 
 ```bash
 sudo npm install -g @modelcontextprotocol/server-filesystem
@@ -78,22 +69,51 @@ args = ["/home/you/project"]
 allowed_roots = ["/home/you/project"]
 ```
 
-`icy init` already wrote starter rules that allow reading files and deny deleting them. To add your own:
+`icy init` already wrote starter rules that allow reading files and deny deleting them. Anything without a rule is an ask.
+
+**4. Start icy and connect your agent.**
+
+```bash
+OPENSSL_CONF=/dev/null icy up
+```
+
+`OPENSSL_CONF=/dev/null` lets Node-based servers start inside the Linux sandbox. In another terminal, for Claude Code:
+
+```bash
+claude mcp add --transport http icy http://127.0.0.1:8737/mcp \
+  --header "Authorization: Bearer YOUR_AGENT_KEY"
+```
+
+Any MCP client that speaks streamable HTTP works the same way. Run `icy log local` to see each decision.
+
+## Write rules
 
 ```toml
 [[rules]]
 agent = "*"
-tools = ["files__write_file"]
+tools = ["files__read_file", "files__list_directory"]
+verdict = "allow"
+
+[[rules]]
+agent = "*"
+tools = ["gmail__send"]
 verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["git__push_force"]
+verdict = "deny"
 ```
 
-### 3. Choose where you answer asks
+Tools are named `upstream__tool`. You can also set spend caps and time-based rules, such as asking after the tenth email in five minutes. See [`packs/`](./packs) for five starter configs and the [rules docs](https://icy.run/docs/rules/) for the rest.
 
-Without one of these, every ask is denied.
+## Answer asks
 
-#### Telegram, with your own bot
+Pick where your questions go. Until you connect one of these, **every ask is denied**, and so is any ask that nobody answers in time.
 
-The bot is yours and icy connects out to Telegram, so you need no public address and nothing goes through an icy server.
+### Telegram, with your own bot
+
+icy connects out to Telegram, so you need no public address and nothing goes through an icy server.
 
 1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token.
 2. Open your new bot and press **Start**. A bot can't message you first.
@@ -117,15 +137,11 @@ Each question shows the agent, the tool, and its arguments, with known credentia
 
 `icy service install` doesn't pass on variables from your shell. If you use it, set `ICY_TELEGRAM_TOKEN` in the service's own environment.
 
-#### Discord, with your own bot
+### Discord or Slack
 
-Discord works the same way, through a bot you create. Follow [Approve from Discord](docs/discord-approvals.md).
+These work the same way, through a bot or app you create. Follow the [Discord guide](./docs/discord-approvals.md) or the [Slack guide](./docs/slack-approvals.md).
 
-#### Slack, with your own app
-
-Slack works the same way, through an app you create in your own workspace. Follow [Approve from Slack](docs/slack-approvals.md).
-
-#### Your own inbox on Cloudflare
+### Your own inbox on Cloudflare
 
 One click puts a private approvals page on your own Cloudflare account. It's built to fit the free plan. You approve, deny or freeze from any browser, and icy keeps running on your computer.
 
@@ -139,32 +155,45 @@ One click puts a private approvals page on your own Cloudflare account. It's bui
 
 The [inbox guide](deploy/cloudflare/README.md) covers what the inbox stores and its limits.
 
-#### The web app
+### The hosted app
 
-Connect icy to [app.icy.run](https://app.icy.run), the hosted service, and answer there.
+Connect icy to [app.icy.run](https://app.icy.run) and answer there. The [approvals guide](https://icy.run/docs/approvals/) has the steps.
 
-### 4. Start icy and connect your agent
-
-```bash
-OPENSSL_CONF=/dev/null icy up
-```
-
-`OPENSSL_CONF=/dev/null` lets Node-based servers start inside the Linux sandbox. In another terminal, for Claude Code:
+## Stop everything
 
 ```bash
-claude mcp add --transport http icy http://127.0.0.1:8737/mcp \
-  --header "Authorization: Bearer YOUR_AGENT_KEY"
+icy freeze      # the next call from every agent is denied
+icy unfreeze
 ```
 
-Any MCP client that speaks streamable HTTP works the same way.
+Add `--scope agent --target claude-code` to freeze one agent.
 
-## CLI reference
+## What icy checks
+
+Each call goes through these steps, and the strictest answer wins. An error or a timeout is a deny.
+
+1. **Freeze.** Is this agent, session or device stopped?
+2. **The real target.** Paths, URLs and shell commands are resolved first, so `../../.ssh/id_rsa` or a cloud metadata address written as one number doesn't slip past.
+3. **The tool itself.** A tool whose description changed since icy first saw it is caught.
+4. **Your rules.** They compile to [Cedar](https://www.cedarpolicy.com) policies, along with your spend caps.
+5. **What the session has seen.** If it has read both something sensitive and something untrusted, sending data out becomes an ask.
+6. **Approval**, when the answer is ask.
+7. **The log.** Each decision becomes a row in a SQLite file on your machine.
+
+## What icy doesn't do
+
+- **It only sees calls sent through it.** An agent's built-in shell and file tools go around MCP. `icy hook` can cover them, but in 0.1.0 it blocks every shell command, including ones your rules allow.
+- **It isn't a sandbox for your agent.** A process running as your user can read the same files icy can. Run agents you don't trust as a separate user or in a VM.
+- **It doesn't stop prompt injection.** An agent can still be fooled by what it reads. icy limits what it can do next.
+- **It doesn't track model spend.** Spend caps cover payments made through tools, not tokens.
+
+## Commands
 
 | Command | What it does |
 | --- | --- |
 | `icy init` | Write a starter `icy.toml` and print an agent key |
 | `icy up` | Check the rules and start the gateway on `127.0.0.1:8737` |
-| `icy freeze` / `icy unfreeze` | Stop or resume every agent; add `--scope agent --target <name>` for one |
+| `icy freeze` / `icy unfreeze` | Stop or resume every agent, or one of them |
 | `icy log local` | Show recent decisions |
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
@@ -174,18 +203,10 @@ Any MCP client that speaks streamable HTTP works the same way.
 
 `icy --help` lists the rest.
 
-## What icy is not
+## Contributing and security
 
-- **Not a sandbox.** icy governs MCP tool calls routed through it. Built-in agent tools (such as an agent's native shell) bypass MCP unless gated with an `icy hook` hook.
-- **Not a real-time LLM spend meter.** MCP calls do not report model token cost.
-- **Not prompt-injection proof.** icy logs, redacts, and pauses risky actions for human review, but cannot guarantee an agent won't be misled by untrusted tool output.
-
-## Learn more
-
-- [Docs](https://icy.run/docs): configuration, rules, approvals, and the kill switch in depth.
-- [`SECURITY.md`](./SECURITY.md): threat model and how to report a vulnerability.
-- [`SPEC.md`](./SPEC.md): the full technical design.
+[CONTRIBUTING.md](./CONTRIBUTING.md) covers the checks a pull request needs to pass. Please report vulnerabilities privately, as described in [SECURITY.md](./SECURITY.md).
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](./LICENSE-APACHE) or [MIT license](./LICENSE-MIT), at your option.
+[Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT), at your option.

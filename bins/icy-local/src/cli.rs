@@ -1111,6 +1111,7 @@ pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> Local
     let rows = store.list_audit_recent(limit).await?;
     let call_ids: Vec<_> = rows.iter().map(|row| row.call_id).collect();
     let outcomes = store.call_outcomes(&call_ids).await?;
+    let watched = store.watch_only_calls(&call_ids).await?;
     store.close().await;
 
     if as_json {
@@ -1118,11 +1119,12 @@ pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> Local
         for row in &rows {
             let mut entry = serde_json::to_value(row)?;
             entry["result"] = serde_json::to_value(outcomes.get(&row.call_id))?;
+            entry["watch_only_would"] = serde_json::to_value(watched.get(&row.call_id))?;
             entries.push(entry);
         }
         return Ok(serde_json::to_string_pretty(&entries)?);
     }
-    Ok(format_audit_table(&rows, &outcomes))
+    Ok(format_audit_table(&rows, &outcomes, &watched))
 }
 
 /// Explicitly refreshes pinned upstream MCP tool schema SHA-256 digests (`icy pin refresh`).
@@ -1235,6 +1237,7 @@ fn require_target(scope_name: &str, target: Option<String>) -> LocalResult<Strin
 fn format_audit_table(
     rows: &[AuditRow],
     outcomes: &std::collections::HashMap<uuid::Uuid, icy_store_sqlite::CallOutcomeRecord>,
+    watched: &std::collections::HashMap<uuid::Uuid, String>,
 ) -> String {
     if rows.is_empty() {
         return "No audit entries recorded.".to_owned();
@@ -1254,10 +1257,13 @@ fn format_audit_table(
             short_verdict(row.pdp_verdict),
             short_verdict(row.final_verdict),
             row.approved_by.as_deref().unwrap_or("-"),
-            // "-" means icy never sent the call: it was blocked, or the agent runs it itself.
-            outcomes
-                .get(&row.call_id)
-                .map_or("-", |o| o.outcome.as_str()),
+            // "watched" means a watch-only agent's call was recorded and not sent. "-" means icy
+            // never sent the call: it was blocked, or the agent runs it itself.
+            match outcomes.get(&row.call_id) {
+                Some(o) => o.outcome.as_str(),
+                None if watched.contains_key(&row.call_id) => "watched",
+                None => "-",
+            },
             row.latency_ms,
         );
     }

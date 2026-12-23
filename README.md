@@ -35,7 +35,7 @@ Always-on agents send email, edit files and move money while you're away. icy si
 
 ## Quickstart
 
-icy runs on Linux, macOS and Windows. Windows support is new: its sandbox, file and key tests pass there, but the full gateway tests only run on Linux and macOS so far. On Windows, put `cvc5.exe` on your PATH, and set a Node server's `command` to `node.exe` with the server's script in `args`, because icy refuses `.cmd` launchers such as `npx.cmd`.
+icy runs on Linux, macOS and Windows. Windows support is new: its sandbox, file and key tests pass there, but the full gateway tests only run on Linux and macOS so far. On Windows, put `cvc5.exe` on your PATH, and set a Node server's `command` to `node.exe` with the server's script in `args`, because icy refuses `.cmd` launchers such as `npx.cmd`. On some Windows versions, a sandboxed tool server can't open the `NUL` device, so it can fail when it starts another program with its output thrown away.
 
 **1. Install.** You need [Rust](https://rustup.rs) 1.89 or newer and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules at startup.
 
@@ -118,6 +118,25 @@ parent = "release-lead"
 ```
 
 A worker can never do more than its parent. Each call is checked against both sets of rules, and the stricter answer wins.
+
+### Watch an agent before you trust it
+
+A watch-only agent can look but not act. icy runs its checks on each call and records it, but only sends the tools you list:
+
+```toml
+[agents.support]
+token_sha256 = "..."
+watch_only = true
+read_tools = ["mail__list_new", "mail__read_thread"]
+```
+
+- **Everything not listed is held**, including tools added later. Nobody is asked about a held call, and it isn't sent later.
+- **List only tools that change nothing.** icy can't tell whether a tool server is honest about what a tool does, so this list is your decision.
+- **The agent is told.** The result says the call was recorded and not sent. Programs can read `code`, `sent`, `would_have`, `call_id` and `args_sha256` in its `structuredContent`.
+- **Built-in tools** are held too if they go through [`icy hook`](./examples/claude-code-hook.md). icy can't hold back what it doesn't see.
+- **Workers** under a watch-only agent are watch-only as well.
+
+`icy log local` marks held calls as `watched`, and `--json` adds what your rules would have said. The log keeps a fingerprint of the arguments, not the arguments. Restart icy after changing these settings.
 
 ## Answer asks
 

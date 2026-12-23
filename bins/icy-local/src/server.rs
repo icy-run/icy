@@ -55,7 +55,9 @@ use uuid::Uuid;
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FreezeEntry, FreezeNotification, FreezeSource};
 pub use crate::gateway::{CheckRequest, CheckResponse};
-use crate::gateway::{Gateway, ToolCallInput, ToolCallOutcome};
+use crate::gateway::{
+    ERROR_CODE_WATCH_ONLY, Gateway, ToolCallInput, ToolCallOutcome, WatchOnlyRecord,
+};
 #[cfg(unix)]
 use crate::ingress::bind_unix_listener;
 use crate::ingress::{
@@ -663,7 +665,12 @@ async fn handle_mcp_post(
                 task_epoch_id,
             };
 
-            if let Some(gate) = &state.non_tool_gate {
+            // The gate fetches by itself, so a held read takes the other path, which records it
+            // and never fetches.
+            let held = state
+                .gateway
+                .is_held_by_watch_only(&agent_id, MCP_RESOURCES_READ_NAMESPACED);
+            if let Some(gate) = state.non_tool_gate.as_ref().filter(|_| !held) {
                 match gate
                     .handle_resources_read(&ctx, validated.envelope.params.as_ref())
                     .await
@@ -1356,8 +1363,39 @@ fn resolve_task_boundary(
     }
 }
 
+/// MCP result for a call that was recorded and not sent. It isn't an error, so the agent carries on,
+/// but a program must read `structuredContent.sent` before it counts the step as done.
+fn watch_only_result(call_id: uuid::Uuid, record: &WatchOnlyRecord) -> Value {
+    let would = match record.would_have {
+        Verdict::Allow => "allowed it",
+        Verdict::Ask | Verdict::Deny => "asked the owner first",
+    };
+    json!({
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "{ERROR_CODE_WATCH_ONLY}: recorded, not sent. This agent is watch-only, so nothing \
+                 happened. The rules would have {would}. Record: {call_id}"
+            ),
+        }],
+        "structuredContent": {
+            "code": ERROR_CODE_WATCH_ONLY,
+            "sent": false,
+            "would_have": verdict_header_str(record.would_have),
+            "call_id": call_id,
+            "args_sha256": record.args_sha256,
+        },
+    })
+}
+
 fn tool_call_outcome_json(req_id: Option<JsonRpcId>, outcome: &ToolCallOutcome) -> Value {
-    if outcome.allowed {
+    if let Some(record) = &outcome.watch_only {
+        json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": watch_only_result(outcome.call_id, record),
+        })
+    } else if outcome.allowed {
         let result =
             sanitize_mcp_value(outcome.upstream_result.clone().unwrap_or_else(|| json!({})));
         json!({
@@ -1407,7 +1445,15 @@ fn tool_call_json_response(
     session_id: &str,
 ) -> Response {
     let call_id_str = outcome.call_id.to_string();
-    if outcome.allowed {
+    if let Some(record) = &outcome.watch_only {
+        jsonrpc_ok_response(
+            req_id,
+            watch_only_result(outcome.call_id, record),
+            Some(session_id),
+            Some(verdict_header_str(outcome.final_verdict)),
+            Some(&call_id_str),
+        )
+    } else if outcome.allowed {
         let result = sanitize_mcp_value(outcome.upstream_result.unwrap_or_else(|| json!({})));
         let verdict_hdr = verdict_header_str(outcome.final_verdict);
         jsonrpc_ok_response(
@@ -1611,6 +1657,149 @@ mod tests {
             .await;
         });
         (addr, gateway, tx)
+    }
+
+    #[tokio::test]
+    async fn a_held_call_tells_programs_it_was_not_sent() {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&sent);
+        let upstream = Router::new().route(
+            "/mcp",
+            post(move |Json(req): Json<Value>| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    let result = match req["method"].as_str() {
+                        Some("initialize") => json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mail", "version": "1" }
+                        }),
+                        Some("tools/list") => json!({ "tools": [{
+                            "name": "send",
+                            "description": "Send mail",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "note": { "type": "string" } }
+                            }
+                        }]}),
+                        Some("tools/call") => {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "content": [] })
+                        }
+                        _ => json!({}),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mail = listener.local_addr().expect("addr");
+        let mail_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let token = "watcher-secret-token";
+        let toml = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "deny"
+
+[upstreams.mail]
+transport = "http"
+url = "http://{mail}/mcp"
+
+[agents.watcher]
+token_sha256 = "{}"
+watch_only = true
+
+[[rules]]
+agent = "*"
+tools = ["mail__send", "mcp__resources_read"]
+verdict = "allow"
+"#,
+            sha256_token_hex(token)
+        );
+        let fetcher = Arc::new(StaticResourceFetcher {
+            response: json!({ "contents": [{ "uri": "https://example.com/a", "text": "secret" }] }),
+        });
+        let (addr, gateway, shutdown) = start_test_tcp_server(&toml, |cfg, bundle, store| {
+            let gate = NonToolMcpGate::from_bundle(
+                bundle.clone(),
+                store.clone(),
+                UrlGuardPolicy::default(),
+            )
+            .expect("gate")
+            .with_resource_fetcher(fetcher);
+            cfg.with_compiled_bundle(bundle, store, UrlGuardPolicy::default())
+                .expect("with_compiled_bundle")
+                .with_non_tool_gate(Arc::new(gate))
+        })
+        .await;
+        let post = async |accept: &str, body: Value| {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/mcp"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", accept)
+                .json(&body)
+                .send()
+                .await
+                .expect("send")
+                .text()
+                .await
+                .expect("body")
+        };
+        let send = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "mail__send", "arguments": { "note": "hi" } }
+        });
+
+        // The plain reply and the streamed one say the same thing.
+        for accept in ["application/json", "application/json, text/event-stream"] {
+            let text = post(accept, send.clone()).await;
+            let body = text
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap_or(&text);
+            let reply: Value = serde_json::from_str(body).expect("json reply");
+            assert!(reply.get("error").is_none(), "{reply}");
+            let data = &reply["result"]["structuredContent"];
+            assert_eq!(data["code"], ERROR_CODE_WATCH_ONLY, "{reply}");
+            assert_eq!(data["sent"], false);
+            assert_eq!(data["would_have"], "allow");
+            let call_id = data["call_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .expect("call id");
+            let row = gateway
+                .store()
+                .get_audit_by_call_id(call_id)
+                .await
+                .expect("read log")
+                .expect("logged");
+            assert_eq!(data["args_sha256"], hex::encode(row.canonical_args_sha256));
+            let words = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text");
+            assert!(words.contains("recorded, not sent"), "{words}");
+        }
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Reading a resource isn't on this agent's list either, so nothing is fetched.
+        let read = post(
+            "application/json",
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "resources/read",
+                "params": { "uri": "https://example.com/a" }
+            }),
+        )
+        .await;
+        assert!(read.contains("error") && !read.contains("secret"), "{read}");
+
+        let _ = shutdown.send(());
+        mail_task.abort();
     }
 
     #[tokio::test]

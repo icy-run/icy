@@ -527,6 +527,8 @@ mod tests {
                 trusted_harness: false,
                 allowed_upstreams: None,
                 parent: None,
+                watch_only: false,
+                read_tools: Vec::new(),
             },
         );
         map.insert(
@@ -537,6 +539,8 @@ mod tests {
                 trusted_harness: false,
                 allowed_upstreams: None,
                 parent: None,
+                watch_only: false,
+                read_tools: Vec::new(),
             },
         );
         map

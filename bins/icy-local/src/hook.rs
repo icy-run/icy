@@ -17,7 +17,7 @@ use std::time::Duration;
 use icy_types::Verdict;
 use serde_json::{Map, Value, json};
 
-use crate::gateway::{CheckRequest, CheckResponse};
+use crate::gateway::{CheckRequest, CheckResponse, ERROR_CODE_WATCH_ONLY};
 use crate::upstream::is_explicit_loopback_upstream_url;
 
 /// Default local gateway URL consulted by `icy hook`.
@@ -330,6 +330,16 @@ pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDec
         .error_code
         .as_deref()
         .unwrap_or("ICY_POLICY_BLOCKED");
+    if code == ERROR_CODE_WATCH_ONLY {
+        return HookDecision {
+            exit_code: HOOK_EXIT_BLOCKED,
+            stdout: String::new(),
+            stderr: format!(
+                "[icy] Recorded, not run: this agent is watch-only. code={code} call_id={}",
+                check_resp.call_id
+            ),
+        };
+    }
     HookDecision {
         exit_code: HOOK_EXIT_BLOCKED,
         stdout: String::new(),

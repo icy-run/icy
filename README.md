@@ -141,6 +141,20 @@ Each question shows the agent, the tool, and its arguments, with known credentia
 
 These work the same way, through a bot or app you create. Follow the [Discord guide](./docs/discord-approvals.md) or the [Slack guide](./docs/slack-approvals.md).
 
+### Your own inbox on Cloudflare
+
+One click puts a private approvals page on your own Cloudflare account. It's built to fit the free plan. You approve, deny or freeze from any browser, and icy keeps running on your computer.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/icydotrun/icy/tree/main/deploy/cloudflare)
+
+1. Run `openssl rand -hex 32` to make your sign-in token, and save it in a password manager. Never give it to an agent.
+2. Press the button, sign in to Cloudflare, and connect GitHub or GitLab when it asks.
+3. Paste the token as `ICY_INBOX_TOKEN`, then deploy.
+4. Open the `workers.dev` address Cloudflare gives you, and sign in with the token.
+5. Follow **Connect a computer** on that page. It has three steps, with your own address and key filled in.
+
+The [inbox guide](deploy/cloudflare/README.md) covers what the inbox stores and its limits.
+
 ### The hosted app
 
 Connect icy to [app.icy.run](https://app.icy.run) and answer there. The [approvals guide](https://icy.run/docs/approvals/) has the steps.

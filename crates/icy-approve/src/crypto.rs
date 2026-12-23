@@ -13,8 +13,8 @@
 use chrono::{DateTime, Utc};
 pub use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use icy_types::{
-    ApprovalGrant, AuthStrength, CloudToDevice, DeviceToCloud, FreezeScope, GrantScope,
-    PinApprovalDecision, PinDiffRequest, Verdict,
+    ApprovalGrant, AuthStrength, CloudToDevice, DeviceToCloud, FreezeScope, GrantScope, HeldAction,
+    HeldActionDecision, PinApprovalDecision, PinDiffRequest, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,9 @@ pub const DOMAIN_AUTH_CHALLENGE: &[u8] = b"icy.v1.auth_challenge\0";
 pub const DOMAIN_POLICY_SYNC: &[u8] = b"icy.v1.policy_sync\0";
 /// Domain separation prefix for signed `PinApprovalDecision` frames.
 pub const DOMAIN_PIN_APPROVAL_DECISION: &[u8] = b"icy.v1.pin_approval_decision\0";
+
+/// Domain separation prefix for signed [`HeldActionDecision`] frames.
+pub const DOMAIN_HELD_ACTION_DECISION: &[u8] = b"icy.v1.held_action_decision\0";
 
 /// Policy governing which verified [`AuthStrength`] channels may mint multi-use
 /// [`ApprovalGrant`] leases.
@@ -941,6 +944,60 @@ pub fn verify_policy_sync_frame(
     }
 }
 
+/// The bytes the service signs for a [`HeldActionDecision`]: every field but the signature.
+#[must_use]
+pub fn held_action_decision_signing_bytes(decision: &HeldActionDecision) -> Vec<u8> {
+    let mut buf = DOMAIN_HELD_ACTION_DECISION.to_vec();
+    buf.extend_from_slice(decision.stage_id.as_bytes());
+    buf.extend_from_slice(&decision.body_sha256);
+    buf.push(u8::from(decision.approved));
+    buf.push(auth_strength_tag(decision.auth_strength));
+    push_len_prefixed_str(&mut buf, &decision.decided_by);
+    push_timestamp(&mut buf, decision.decided_at);
+    push_timestamp(&mut buf, decision.expires_at);
+    buf
+}
+
+/// Fills in `decision.cloud_sig`.
+#[must_use]
+pub fn sign_held_action_decision(
+    signing_key: &SigningKey,
+    mut decision: HeldActionDecision,
+) -> HeldActionDecision {
+    decision.cloud_sig = signing_key
+        .sign(&held_action_decision_signing_bytes(&decision))
+        .to_bytes();
+    decision
+}
+
+/// Checks that `decision` is signed by the service and answers exactly `held`. The caller checks
+/// the times and that `held` is still waiting.
+pub fn verify_held_action_decision(
+    held: &HeldAction,
+    decision: &HeldActionDecision,
+    cloud_pubkey: &VerifyingKey,
+) -> Result<(), ApproveError> {
+    let signature = Signature::from_bytes(&decision.cloud_sig);
+    cloud_pubkey.verify_strict(&held_action_decision_signing_bytes(decision), &signature)?;
+    if decision.decided_by.trim().is_empty() {
+        return Err(ApproveError::InvalidInput(
+            "held action decision 'decided_by' must be non-empty".to_owned(),
+        ));
+    }
+    if decision.stage_id != held.stage_id {
+        return Err(ApproveError::InvalidInput(
+            "held action decision is for another action".to_owned(),
+        ));
+    }
+    let shown = crate::render::held_action_body_sha256(held)?;
+    if !ct_eq_32(&shown, &held.body_sha256) || !ct_eq_32(&shown, &decision.body_sha256) {
+        return Err(ApproveError::InvalidInput(
+            "held action decision is for a different request".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verified outcome of a signed [`PinApprovalDecision`] checked against its [`PinDiffRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PinApprovalOutcome {
@@ -1213,6 +1270,7 @@ pub(crate) fn cloud_frame_kind(frame: &CloudToDevice) -> &'static str {
         CloudToDevice::FreezeCommand { .. } => "freeze_command",
         CloudToDevice::PolicySync { .. } => "policy_sync",
         CloudToDevice::PinApprovalDecision(_) => "pin_approval_decision",
+        CloudToDevice::HeldActionDecision(_) => "held_action_decision",
     }
 }
 
@@ -1224,5 +1282,7 @@ fn device_frame_kind(frame: &DeviceToCloud) -> &'static str {
         DeviceToCloud::AuditBatch(_) => "audit_batch",
         DeviceToCloud::SessionPaused { .. } => "session_paused",
         DeviceToCloud::PinDiffRequest(_) => "pin_diff_request",
+        DeviceToCloud::HeldAction(_) => "held_action",
+        DeviceToCloud::HeldActionResult(_) => "held_action_result",
     }
 }

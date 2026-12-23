@@ -21,7 +21,8 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use icy_types::{
-    ApprovalEvent, AuditRow, CloudToDevice, DeviceToCloud, PinDiffRequest, RelayFrame,
+    ApprovalEvent, AuditRow, CloudToDevice, DeviceToCloud, HeldAction, HeldActionDecision,
+    HeldActionResult, PinDiffRequest, RelayFrame,
 };
 use rand::RngExt;
 use tokio::sync::{mpsc, watch};
@@ -204,6 +205,10 @@ pub trait RelayHandler: Send + Sync + Debug {
     /// `new_bundle_sha256`, `auth_strength`, and `expires_at` before updating `tool_schema_pins`).
     fn on_pin_approval_decision(&self, _frame: CloudToDevice) {}
 
+    /// Handles an incoming `CloudToDevice::HeldActionDecision` (MUST verify `cloud_sig` and
+    /// `body_sha256` before creating a pass).
+    fn on_held_action_decision(&self, _decision: HeldActionDecision) {}
+
     /// Invoked whenever the active WSS connection drops so pending approvals fail closed to `Deny`.
     fn on_disconnected(&self);
 }
@@ -214,6 +219,8 @@ enum OutboundCommand {
     AuditRow(Box<AuditRow>),
     SessionPaused { session_id: String, reason: String },
     PinDiffRequest(Box<PinDiffRequest>),
+    HeldAction(Box<HeldAction>),
+    HeldActionResult(HeldActionResult),
 }
 
 /// Cloneable handle for submitting frames to the outbound WSS relay client.
@@ -338,6 +345,31 @@ impl RelayHandle {
             && let Err(err) = tx.try_send(OutboundCommand::SessionPaused { session_id, reason })
         {
             tracing::warn!(error = %err, "failed to enqueue SessionPaused frame");
+        }
+    }
+
+    /// Follows whether the relay is connected.
+    #[must_use]
+    pub fn connection_changes(&self) -> watch::Receiver<bool> {
+        self.connected_rx.clone()
+    }
+
+    /// Sends a held action to the owner. Best effort: it is sent again on every reconnect.
+    pub fn send_held_action(&self, held: HeldAction) {
+        self.try_send(OutboundCommand::HeldAction(Box::new(held)));
+    }
+
+    /// Reports what happened to a held action. Best effort, like [`Self::send_held_action`].
+    pub fn send_held_action_result(&self, result: HeldActionResult) {
+        self.try_send(OutboundCommand::HeldActionResult(result));
+    }
+
+    fn try_send(&self, command: OutboundCommand) {
+        if self.is_connected()
+            && let Some(tx) = &self.outbound_tx
+            && let Err(err) = tx.try_send(command)
+        {
+            tracing::warn!(error = %err, "failed to enqueue a held action frame");
         }
     }
 
@@ -585,6 +617,12 @@ async fn connect_and_run_session(
                             DeviceToCloud::SessionPaused { session_id, reason },
                         ).await?;
                     }
+                    Some(OutboundCommand::HeldAction(held)) => {
+                        send_device_frame(&mut sink, DeviceToCloud::HeldAction(*held)).await?;
+                    }
+                    Some(OutboundCommand::HeldActionResult(result)) => {
+                        send_device_frame(&mut sink, DeviceToCloud::HeldActionResult(result)).await?;
+                    }
                     Some(OutboundCommand::PinDiffRequest(req)) => {
                         send_device_frame(
                             &mut sink,
@@ -638,6 +676,9 @@ fn handle_cloud_text(text: &str, handler: &Arc<dyn RelayHandler>) {
         }
         Ok(frame @ CloudToDevice::PinApprovalDecision(_)) => {
             handler.on_pin_approval_decision(frame);
+        }
+        Ok(CloudToDevice::HeldActionDecision(decision)) => {
+            handler.on_held_action_decision(decision);
         }
         Ok(CloudToDevice::AuthChallenge { .. }) => {
             tracing::warn!("ignoring unexpected mid-session AuthChallenge frame");

@@ -15,8 +15,8 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use icy_types::{
-    ApprovalEvent, CanonicalCall, CanonicalDiff, MoneyAmount, ProvenanceEntry, SensitivityLevel,
-    TaintState, TrustLevel,
+    ApprovalEvent, CanonicalCall, CanonicalDiff, HeldAction, MoneyAmount, ProvenanceEntry,
+    SensitivityLevel, TaintState, TrustLevel,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,16 @@ pub fn compute_approval_body_sha256(
         "computed canonical approval body_sha256"
     );
     Ok(digest)
+}
+
+/// Fingerprint of everything in `held` except the fingerprint itself.
+pub fn held_action_body_sha256(held: &HeldAction) -> Result<[u8; 32], ApproveError> {
+    let mut body = serde_json::to_value(held)?;
+    if let Some(body) = body.as_object_mut() {
+        body.remove("body_sha256");
+        body.insert("version".to_owned(), Value::from(1));
+    }
+    canonical_json_sha256(&body)
 }
 
 /// Verifies in constant time that `event.body_sha256` matches the recomputed canonical digest of

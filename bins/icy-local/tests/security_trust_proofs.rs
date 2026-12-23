@@ -388,6 +388,7 @@ verdict = "ask"
             agent_id: "privacy-agent".to_owned(),
             user_id: Some("owner@example.com".to_owned()),
             task_id: Some("task-zero-exfil".to_owned()),
+            stage_id: None,
             raw_frame,
             validated_frame,
         }

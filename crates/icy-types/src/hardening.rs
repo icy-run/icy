@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::CanonicalCall;
+use crate::{CanonicalCall, CanonicalDiff, ProvenanceEntry, TaintState};
 
 /// Verified authentication channel strength attached by `icy-cloud` to every
 /// signed `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.
@@ -270,4 +270,75 @@ pub struct PinApprovalDecision {
     #[serde(with = "crate::codec::hex64")]
     #[schemars(schema_with = "crate::codec::hex64_schema")]
     pub cloud_sig: [u8; 64],
+}
+
+/// Device → Cloud: an action icy holds until the owner answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeldAction {
+    pub stage_id: Uuid,
+    pub agent_id: String,
+    /// The request as the owner sees it. Hidden values are replaced with `{"redacted": true}`.
+    pub canonical_diff: CanonicalDiff,
+    /// JSONPath of each hidden value.
+    pub masked_fields: Vec<String>,
+    pub provenance: Vec<ProvenanceEntry>,
+    pub taint_state: TaintState,
+    /// Fingerprint of every other field in this message.
+    #[serde(with = "crate::codec::hex32")]
+    #[schemars(schema_with = "crate::codec::hex32_schema")]
+    pub body_sha256: [u8; 32],
+    /// Last moment icy accepts an answer.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Cloud → Device: the owner's signed answer to a [`HeldAction`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeldActionDecision {
+    pub stage_id: Uuid,
+    /// The [`HeldAction::body_sha256`] the owner saw.
+    #[serde(with = "crate::codec::hex32")]
+    #[schemars(schema_with = "crate::codec::hex32_schema")]
+    pub body_sha256: [u8; 32],
+    pub approved: bool,
+    pub auth_strength: AuthStrength,
+    pub decided_by: String,
+    pub decided_at: DateTime<Utc>,
+    /// When a yes stops working. icy also ends it 15 minutes after `decided_at`.
+    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::codec::hex64")]
+    #[schemars(schema_with = "crate::codec::hex64_schema")]
+    pub cloud_sig: [u8; 64],
+}
+
+/// Where a held action stands.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldActionStatus {
+    /// The owner hasn't answered.
+    Waiting,
+    /// The owner said yes and the call hasn't been repeated yet.
+    Approved,
+    /// The owner said no.
+    Rejected,
+    /// The question or the yes ran out.
+    Expired,
+    /// Closed without being sent.
+    NotSent,
+    /// Sent, and the tool didn't report an error.
+    Sent,
+    /// Sent, and the tool reported an error.
+    ToolError,
+    /// It may have been sent. Check before trying again.
+    Unknown,
+}
+
+/// Device → Cloud: what happened to a held action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeldActionResult {
+    pub stage_id: Uuid,
+    pub status: HeldActionStatus,
+    pub reported_at: DateTime<Utc>,
 }

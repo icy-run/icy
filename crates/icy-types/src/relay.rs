@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    ApprovalEvent, ApprovalGrant, AuditRow, AuthStrength, PinApprovalDecision, PinDiffRequest,
-    Verdict,
+    ApprovalEvent, ApprovalGrant, AuditRow, AuthStrength, HeldAction, HeldActionDecision,
+    HeldActionResult, PinApprovalDecision, PinDiffRequest, Verdict,
 };
 
 /// Target scope of a signed freeze/thaw command pushed from `icy-cloud`.
@@ -50,6 +50,8 @@ pub enum DeviceToCloud {
         reason: String,
     },
     PinDiffRequest(PinDiffRequest),
+    HeldAction(HeldAction),
+    HeldActionResult(HeldActionResult),
 }
 
 /// Frames sent from `icy-cloud` to `icy-local`.
@@ -102,6 +104,7 @@ pub enum CloudToDevice {
         cloud_sig: [u8; 64],
     },
     PinApprovalDecision(PinApprovalDecision),
+    HeldActionDecision(HeldActionDecision),
 }
 
 /// Top-level bidirectional relay frame envelope.

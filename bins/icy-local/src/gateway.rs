@@ -35,19 +35,21 @@ use icy_intent::{
 };
 use icy_pdp::{PdpDecision, PdpEngine, PdpError, PdpRequest};
 use icy_store_sqlite::{
-    ArtifactKind, CallOutcome, CanaryTokenRecord, DryRunHit, EventRecord, SpendRecord, SqliteStore,
+    ArtifactKind, CallOutcome, CanaryTokenRecord, DryRunHit, EventRecord, HeldActionRecord,
+    SpendRecord, SqliteStore,
 };
 use icy_types::{
     AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice, DecisionStatus,
-    DeviceToCloud, FreezeScope, PinApprovalDecision, PinDiffRequest, SensitivityLevel,
-    StagedAction, StagedActionStatus, StatePrecondition, TaintState, TrustLevel, Verdict,
+    DeviceToCloud, FreezeScope, HeldActionDecision, HeldActionStatus, PinApprovalDecision,
+    PinDiffRequest, ProvenanceEntry, SensitivityLevel, StagedAction, StagedActionStatus,
+    StatePrecondition, TaintState, TrustLevel, Verdict,
 };
 use icy_vault::{
     AllowedSinks, CanaryEngine, CanaryKind, SealedVault, SeededCanary, redact_canonical_diff,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::decider::{NoopDecider, SemanticDecider};
@@ -55,6 +57,7 @@ use crate::discord::{DiscordChannel, DiscordTaskHandle};
 use crate::error::{LocalError, LocalResult};
 use crate::extract::{ExtractedCallMetadata, classify_return_payload_taint, extract_call_metadata};
 use crate::freeze::{FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource};
+use crate::held::{self, PassRefusal};
 use crate::keys::DeviceKeyPair;
 use crate::pin_update::{
     DEFAULT_PIN_DIFF_TTL_SECS, PinUpdateRegistry, build_pin_diff_request,
@@ -254,6 +257,9 @@ pub struct ToolCallInput {
     pub user_id: Option<String>,
     /// Optional task identifier (`X-Icy-Task-Id`) used for `GrantScope::Task` leases and coalescing.
     pub task_id: Option<String>,
+    /// The held action this call repeats (`X-Icy-Stage-Id`). The call then goes out only on the
+    /// owner's yes to that action.
+    pub stage_id: Option<Uuid>,
 }
 
 /// A call that was recorded and not sent, because its agent is watch-only.
@@ -457,6 +463,8 @@ struct GatewayRelayHandler {
     /// Pending approvals were also asked on a channel the owner runs, so they outlive a relay disconnect.
     asks_directly: bool,
     agent_parents: Arc<BTreeMap<String, String>>,
+    /// Set when `[cloud] held_actions` is on.
+    held_reports: Option<mpsc::UnboundedSender<Uuid>>,
 }
 
 impl RelayHandler for GatewayRelayHandler {
@@ -616,6 +624,30 @@ impl RelayHandler for GatewayRelayHandler {
                     );
                 }
             }
+        });
+    }
+
+    fn on_held_action_decision(&self, decision: HeldActionDecision) {
+        let (Some(cloud_vk), Some(reports)) = (self.cloud_verifying_key, self.held_reports.clone())
+        else {
+            tracing::warn!("ignoring an answer to a held action: not set up for them");
+            return;
+        };
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let stage_id = decision.stage_id;
+            match held::apply_decision(&cloud_vk, &store, &decision, Utc::now()).await {
+                Ok(()) => tracing::info!(
+                    %stage_id,
+                    approved = decision.approved,
+                    decided_by = %decision.decided_by,
+                    "the owner answered a held action"
+                ),
+                Err(err) => {
+                    tracing::warn!(%stage_id, error = %err, "refused an answer to a held action");
+                }
+            }
+            let _ = reports.send(stage_id);
         });
     }
 
@@ -957,6 +989,8 @@ pub struct Gateway {
     coalesced_exec: CoalescedExecRegistry,
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
+    /// Set when `[cloud] held_actions` is on.
+    held_reports: Option<mpsc::UnboundedSender<Uuid>>,
     telegram: Option<Arc<TelegramChannel>>,
     slack: Option<Arc<SlackChannel>>,
     discord: Option<Arc<DiscordChannel>>,
@@ -1065,6 +1099,7 @@ impl Gateway {
         let discord = options.discord.map(Arc::new);
         let discord_task = discord.as_ref().map(|d| d.spawn(Arc::clone(&approvals)));
 
+        let mut held_reports = None;
         let (relay, relay_task) = match cloud_cfg {
             Some(cfg) if cfg.enabled => {
                 let mut relay_cfg = RelayClientConfig::new(cfg.relay_url, device_id.clone());
@@ -1077,6 +1112,9 @@ impl Gateway {
                 if let Some(max_ms) = options.relay_max_backoff_ms {
                     relay_cfg.max_backoff_ms = max_ms;
                 }
+
+                let held_channel = cfg.held_actions.then(mpsc::unbounded_channel);
+                held_reports = held_channel.as_ref().map(|(tx, _)| tx.clone());
 
                 let handler = Arc::new(GatewayRelayHandler {
                     device_keypair: options.device_keypair,
@@ -1095,8 +1133,12 @@ impl Gateway {
                     sse_tx: sse_tx.clone(),
                     asks_directly: telegram.is_some() || slack.is_some() || discord.is_some(),
                     agent_parents: Arc::clone(&agent_parents),
+                    held_reports: held_reports.clone(),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
+                if let Some((_, changed)) = held_channel {
+                    tokio::spawn(held::keep_reporting(store.clone(), handle.clone(), changed));
+                }
                 (handle, Some(task))
             }
             _ => (RelayHandle::disabled(), None),
@@ -1137,6 +1179,7 @@ impl Gateway {
             coalesced_exec: CoalescedExecRegistry::default(),
             decider,
             relay,
+            held_reports,
             telegram,
             slack,
             discord,
@@ -2328,6 +2371,37 @@ impl Gateway {
         let mut final_verdict: Verdict;
 
         match composed {
+            // The agent repeats a held action. Only the owner's yes to that action lets it out, and
+            // nobody is asked again. A denial above still wins and leaves the yes unused.
+            Verdict::Allow | Verdict::Ask if input.stage_id.is_some() => {
+                let stage_id = input.stage_id.unwrap_or_default();
+                let checked = held::check_pass(&self.store, stage_id, &call, Utc::now()).await;
+                final_verdict = Verdict::Deny;
+                if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
+                    reasons.push("freeze_latch_active".to_owned());
+                    denial_reason = Some(freeze_match.reason());
+                } else if !matches!(
+                    self.approvals.is_session_paused(&call.session_id),
+                    Ok(false)
+                ) {
+                    reasons.push("session_paused_fail_closed".to_owned());
+                    denial_reason = Some("not sent: this session is paused".to_owned());
+                } else {
+                    match checked {
+                        Ok(decided_by) => {
+                            allowed = true;
+                            final_verdict = composed;
+                            approved_by = Some(format!("held:{decided_by}:{stage_id}"));
+                            reasons.push(format!("held_action_approved:{stage_id}"));
+                        }
+                        Err(refusal) => {
+                            reasons.push(format!("held_action_refused:{stage_id}"));
+                            step6_error_code = Some(refusal.code.to_owned());
+                            denial_reason = Some(refusal.reason);
+                        }
+                    }
+                }
+            }
             Verdict::Allow => match self.approvals.is_session_paused(&call.session_id) {
                 Ok(false) => {
                     allowed = true;
@@ -2457,6 +2531,8 @@ impl Gateway {
                                                 call_id,
                                                 &call,
                                                 body_sha256,
+                                                &pdp_decision.provenance,
+                                                &pdp_decision.taint_state,
                                                 "rule_of_two_staged",
                                             )
                                             .await
@@ -2686,6 +2762,8 @@ impl Gateway {
                                                         call_id,
                                                         &call,
                                                         event_body_sha256,
+                                                        &pdp_decision.provenance,
+                                                        &pdp_decision.taint_state,
                                                     )
                                                     .await
                                                 {
@@ -2816,6 +2894,8 @@ impl Gateway {
                                                         canonical_call_id,
                                                         &call,
                                                         event_body_sha256,
+                                                        &pdp_decision.provenance,
+                                                        &pdp_decision.taint_state,
                                                     )
                                                     .await
                                                 {
@@ -2879,6 +2959,7 @@ impl Gateway {
         let mut upstream_result: Option<Value> = None;
         let mut error_code: Option<String> = step6_error_code;
         let mut sealed_handles_count: u32 = 0;
+        let mut pass_refusal: Option<PassRefusal> = None;
 
         if allowed {
             // Strictly post-policy / pre-upstream: clone args ONLY for upstream forwarding
@@ -2934,6 +3015,56 @@ impl Gateway {
                                 await_exec_outcome(rx).await
                             }
                         }
+                    } else if let Some(stage_id) = input.stage_id {
+                        // Detached from this caller, so a dropped connection can't leave the owner's
+                        // yes used with the result unrecorded.
+                        let upstreams = Arc::clone(&self.upstreams);
+                        let pdp = Arc::clone(&self.pdp);
+                        let store = self.store.clone();
+                        let sealed_vault = Arc::clone(&self.sealed_vault);
+                        let sealed_handles_enabled = self.sealed_handles_enabled;
+                        let vault_sessions = Arc::clone(&self.vault_sessions);
+                        let held_reports = self.held_reports.clone();
+                        let exec_call = call.clone();
+                        let exec_extracted = extracted.clone();
+                        let exec_user_id = input.user_id.clone();
+                        let initial_taint = taint_state.clone();
+                        let policy_sha256 = self.policy_sha256();
+                        let sent = tokio::spawn(async move {
+                            held::use_pass(&store, stage_id, &exec_call).await?;
+                            let outcome = execute_upstream_and_record(
+                                &policy_sha256,
+                                &upstreams,
+                                &pdp,
+                                &store,
+                                &sealed_vault,
+                                sealed_handles_enabled,
+                                &vault_sessions,
+                                &exec_call,
+                                upstream_args,
+                                exec_call.call_id,
+                                &exec_extracted,
+                                exec_user_id.as_deref(),
+                                initial_taint,
+                            )
+                            .await;
+                            if let Some(reports) = held_reports {
+                                let _ = reports.send(stage_id);
+                            }
+                            Ok::<_, PassRefusal>(outcome)
+                        })
+                        .await;
+                        match sent {
+                            Ok(Ok(outcome)) => outcome,
+                            Ok(Err(refusal)) => {
+                                let reason = refusal.reason.clone();
+                                pass_refusal = Some(refusal);
+                                CoalescedExecOutcome::Err(reason)
+                            }
+                            Err(err) => CoalescedExecOutcome::Err(format!(
+                                "the call may have been sent, but its task stopped: {err}"
+                            )),
+                        }
                     } else {
                         execute_upstream_and_record(
                             &self.policy_sha256(),
@@ -2962,6 +3093,16 @@ impl Gateway {
                             taint_state = updated_taint;
                             upstream_result = Some(result);
                             sealed_handles_count = sealed_count;
+                        }
+                        CoalescedExecOutcome::Err(_) if pass_refusal.is_some() => {
+                            allowed = false;
+                            final_verdict = Verdict::Deny;
+                            approved_by = None;
+                            if let Some(refusal) = pass_refusal {
+                                reasons.push("held_action_refused".to_owned());
+                                error_code = Some(refusal.code.to_owned());
+                                denial_reason = Some(refusal.reason);
+                            }
                         }
                         CoalescedExecOutcome::Err(err_msg) => {
                             allowed = false;
@@ -3017,9 +3158,18 @@ impl Gateway {
         canonical_call_id: Uuid,
         call: &CanonicalCall,
         body_sha256: [u8; 32],
+        provenance: &[ProvenanceEntry],
+        taint_state: &TaintState,
     ) -> LocalResult<Uuid> {
-        self.stage_action_with_reason(canonical_call_id, call, body_sha256, "ask_timeout_staged")
-            .await
+        self.stage_action_with_reason(
+            canonical_call_id,
+            call,
+            body_sha256,
+            provenance,
+            taint_state,
+            "ask_timeout_staged",
+        )
+        .await
     }
 
     async fn stage_action_with_reason(
@@ -3027,6 +3177,8 @@ impl Gateway {
         canonical_call_id: Uuid,
         call: &CanonicalCall,
         body_sha256: [u8; 32],
+        provenance: &[ProvenanceEntry],
+        taint_state: &TaintState,
         reason: &str,
     ) -> LocalResult<Uuid> {
         // Deduplicate concurrent coalesced retries that stage the same canonical_call_id.
@@ -3052,7 +3204,23 @@ impl Gateway {
             staged_at,
             state_precondition,
         };
+        let held = if self.held_reports.is_some() {
+            Some(held::build_request(
+                stage_id,
+                call,
+                provenance.to_vec(),
+                taint_state.clone(),
+                &self.pdp.bundle().config.sealed_handles.redact_fields,
+                staged_at,
+            )?)
+        } else {
+            None
+        };
         self.store.insert_staged_action(&action).await?;
+        if let (Some(held), Some(reports)) = (held, &self.held_reports) {
+            self.store.insert_held_action(&held, staged_at).await?;
+            let _ = reports.send(stage_id);
+        }
 
         {
             let mut guard = self
@@ -3077,6 +3245,17 @@ impl Gateway {
         });
 
         Ok(stage_id)
+    }
+
+    /// Where one of `agent_id`'s held actions stands. `None` if this agent has no such action.
+    pub async fn held_action_status(
+        &self,
+        agent_id: &str,
+        stage_id: Uuid,
+    ) -> LocalResult<Option<(HeldActionRecord, HeldActionStatus)>> {
+        Ok(held::status(&self.store, stage_id, Utc::now())
+            .await?
+            .filter(|(record, _)| record.request.agent_id == agent_id))
     }
 
     /// Re-verifies a pending Morning Outbox [`StagedAction`]'s [`icy_types::StatePrecondition`]
@@ -4594,7 +4773,9 @@ mod tests {
     use axum::routing::post;
     use ed25519_dalek::SigningKey;
     use futures_util::{SinkExt, StreamExt};
-    use icy_approve::{sign_policy_sync_frame, verify_auth_challenge_response};
+    use icy_approve::{
+        sign_held_action_decision, sign_policy_sync_frame, verify_auth_challenge_response,
+    };
     use icy_canon::validate_jsonrpc_frame;
     use icy_config::compile_and_verify;
     use icy_store_sqlite::DryRunImpactRow;
@@ -4698,6 +4879,7 @@ mod tests {
             agent_id: agent_id.to_owned(),
             user_id: Some("owner-1".to_owned()),
             task_id: Some("task-1".to_owned()),
+            stage_id: None,
         }
     }
 
@@ -4885,6 +5067,238 @@ dry_run = true
         assert!(!frozen_out.allowed);
         assert_eq!(frozen_out.final_verdict, Verdict::Deny);
         assert_eq!(frozen_out.decision_status, DecisionStatus::Denied);
+
+        runtime.shutdown().await;
+        mcp_handle.abort();
+    }
+
+    /// Plays the paired service: signs the device in, passes on `push_rx` and returns what it gets.
+    async fn spawn_fake_service(
+        device_vk: VerifyingKey,
+        mut push_rx: mpsc::Receiver<CloudToDevice>,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<DeviceToCloud>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (got_tx, got_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+            let (mut sink, mut stream) = ws.split();
+            let nonce = [0x5Au8; 32];
+            let encode = |frame| {
+                WsMessage::Text(
+                    serde_json::to_string(&RelayFrame::CloudToDevice(frame))
+                        .expect("encode")
+                        .into(),
+                )
+            };
+            sink.send(encode(CloudToDevice::AuthChallenge { nonce }))
+                .await
+                .expect("challenge");
+            loop {
+                tokio::select! {
+                    Some(frame) = push_rx.recv() => {
+                        sink.send(encode(frame)).await.expect("push");
+                    }
+                    Some(Ok(message)) = stream.next() => {
+                        let WsMessage::Text(text) = message else { continue };
+                        let RelayFrame::DeviceToCloud(frame) =
+                            serde_json::from_str(text.as_str()).expect("decode")
+                        else {
+                            panic!("unexpected frame from the device");
+                        };
+                        if matches!(frame, DeviceToCloud::AuthChallengeResponse { .. }) {
+                            verify_auth_challenge_response(&device_vk, &nonce, &frame)
+                                .expect("device signature");
+                        }
+                        let _ = got_tx.send(frame);
+                    }
+                    else => return,
+                }
+            }
+        });
+        (addr, got_rx)
+    }
+
+    #[tokio::test]
+    async fn an_approved_held_action_goes_out_once() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let cloud_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let device_kp = DeviceKeyPair::generate("dev-held");
+        let (push, push_rx) = mpsc::channel(8);
+        let (ws_addr, mut got) = spawn_fake_service(device_kp.verifying_key(), push_rx).await;
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 1
+on_ask_timeout = "stage"
+
+[cloud]
+enabled = true
+relay_url = "ws://{ws_addr}/v1/relay"
+held_actions = true
+
+[sealed_handles]
+redact_fields = ["mock__exec.cmd"]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+"#
+        );
+        let bundle = compile_and_verify(&cfg, None).await.expect("config");
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let options =
+            GatewayOptions::new(device_kp).with_cloud_verifying_key(Some(cloud_sk.verifying_key()));
+        let (gw, mut runtime) = Gateway::start(bundle, store, options)
+            .await
+            .expect("start gateway");
+        assert!(gw.relay().wait_connected(Duration::from_secs(3)).await);
+
+        let call = async |cmd: &str, stage_id: Option<Uuid>| {
+            let mut input =
+                make_tool_input("sess-held", "agent-1", "mock__exec", json!({ "cmd": cmd }));
+            input.stage_id = stage_id;
+            gw.handle_tool_call(input).await
+        };
+        let mut next_held = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match got.recv().await.expect("frame") {
+                        DeviceToCloud::HeldAction(held) => return (Some(held), None),
+                        DeviceToCloud::HeldActionResult(result) => return (None, Some(result)),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("held action frame")
+        };
+        let status = async |stage_id| {
+            gw.held_action_status("agent-1", stage_id)
+                .await
+                .expect("status")
+                .map(|(_, status)| status)
+        };
+        let answer = |held: &icy_types::HeldAction, approved| {
+            sign_held_action_decision(
+                &cloud_sk,
+                HeldActionDecision {
+                    stage_id: held.stage_id,
+                    body_sha256: held.body_sha256,
+                    approved,
+                    auth_strength: icy_types::AuthStrength::Passkey,
+                    decided_by: "owner".to_owned(),
+                    decided_at: Utc::now(),
+                    expires_at: Utc::now() + chrono::Duration::minutes(5),
+                    cloud_sig: [0; 64],
+                },
+            )
+        };
+
+        // Nobody answers in time, so the action is held and the owner is asked about it.
+        let first = call("1234", None).await;
+        assert!(!first.allowed);
+        let stage_id = first.stage_id.expect("held");
+        let (Some(held), None) = next_held().await else {
+            panic!("expected the held action");
+        };
+        assert_eq!(held.stage_id, stage_id);
+        assert_eq!(held.agent_id, "agent-1");
+        assert_eq!(
+            held.canonical_diff.canonical_args["cmd"],
+            json!({ "redacted": true })
+        );
+        assert_eq!(held.masked_fields, [r#"$["cmd"]"#]);
+        assert_eq!(status(stage_id).await, Some(HeldActionStatus::Waiting));
+        assert!(
+            gw.held_action_status("agent-2", stage_id)
+                .await
+                .expect("status")
+                .is_none(),
+            "another agent can't see it"
+        );
+
+        // Without a yes, naming the action gets nowhere, and nobody is asked again.
+        let early = call("1234", Some(stage_id)).await;
+        assert!(!early.allowed);
+        assert_eq!(
+            early.error_code.as_deref(),
+            Some(held::ERROR_CODE_PASS_NOT_APPROVED)
+        );
+        assert_eq!(early.stage_id, None);
+
+        // A changed answer is refused, and the question is sent again.
+        let mut forged = answer(&held, false);
+        forged.approved = true;
+        push.send(CloudToDevice::HeldActionDecision(forged))
+            .await
+            .expect("push");
+        assert_eq!(next_held().await.0.expect("asked again"), held);
+        assert_eq!(status(stage_id).await, Some(HeldActionStatus::Waiting));
+
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, true)))
+            .await
+            .expect("push");
+        let result = next_held().await.1.expect("result");
+        assert_eq!(result.status, HeldActionStatus::Approved);
+
+        // Another command doesn't fit the yes, and a freeze stops the right one. Neither uses it.
+        let other = call("5678", Some(stage_id)).await;
+        assert!(!other.allowed);
+        assert_eq!(
+            other.error_code.as_deref(),
+            Some(held::ERROR_CODE_PASS_MISMATCH)
+        );
+        let freeze = |active| {
+            gw.freeze_latch()
+                .apply_local(
+                    FreezeScope::Global,
+                    active,
+                    FreezeSource::LocalCli,
+                    Utc::now(),
+                )
+                .expect("freeze");
+        };
+        freeze(true);
+        assert!(!call("1234", Some(stage_id)).await.allowed);
+        freeze(false);
+        assert_eq!(status(stage_id).await, Some(HeldActionStatus::Approved));
+
+        // Two repeats at the same time: one goes out.
+        let (a, b) = tokio::join!(call("1234", Some(stage_id)), call("1234", Some(stage_id)));
+        let (sent, refused) = if a.allowed { (a, b) } else { (b, a) };
+        assert!(sent.allowed, "{:?}", sent.denial_reason);
+        assert!(!refused.allowed);
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some(held::ERROR_CODE_PASS_USED)
+        );
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::Sent
+        );
+        let again = call("1234", Some(stage_id)).await;
+        assert_eq!(
+            again.error_code.as_deref(),
+            Some(held::ERROR_CODE_PASS_USED)
+        );
+
+        // A no closes the action.
+        let second = call("rm", None).await.stage_id.expect("held");
+        let held = next_held().await.0.expect("second question");
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, false)))
+            .await
+            .expect("push");
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::Rejected
+        );
+        assert!(!call("rm", Some(second)).await.allowed);
 
         runtime.shutdown().await;
         mcp_handle.abort();

@@ -86,6 +86,8 @@ const HEADER_ICY_SESSION_ID: &str = "x-icy-session-id";
 const HEADER_ICY_USER_ID: &str = "x-icy-user-id";
 const HEADER_ICY_TASK_ID: &str = "x-icy-task-id";
 const HEADER_ICY_TASK_EPOCH_ID: &str = "x-icy-task-epoch-id";
+/// Names the held action that a call repeats.
+const HEADER_ICY_STAGE_ID: &str = "x-icy-stage-id";
 const HEADER_ICY_VERDICT: &str = "x-icy-verdict";
 const HEADER_ICY_CALL_ID: &str = "x-icy-call-id";
 
@@ -254,6 +256,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
     Router::new()
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .route("/v1/check", post(handle_v1_check))
+        .route("/v1/actions/{stage_id}", get(handle_v1_action))
         .route("/healthz", get(handle_healthz))
         .route(
             "/admin/freeze",
@@ -561,6 +564,24 @@ async fn handle_mcp_post(
             jsonrpc_ok_response(req_id, result, Some(&session_id), None, None)
         }
         "tools/call" => {
+            // A header that can't be read must not turn a repeat into a fresh call.
+            let stage_id = match headers.get(HEADER_ICY_STAGE_ID) {
+                None => None,
+                Some(raw) => match raw.to_str().ok().and_then(|id| id.trim().parse().ok()) {
+                    Some(id) => Some(id),
+                    None => {
+                        return jsonrpc_error_response(
+                            StatusCode::BAD_REQUEST,
+                            req_id,
+                            -32600,
+                            "X-Icy-Stage-Id must be a UUID",
+                            json!({ "error_code": "ICY_INVALID_STAGE_ID" }),
+                            Some(&session_id),
+                            None,
+                        );
+                    }
+                },
+            };
             let input = ToolCallInput {
                 raw_frame: raw_str.to_owned(),
                 validated_frame: validated,
@@ -568,6 +589,7 @@ async fn handle_mcp_post(
                 agent_id,
                 user_id,
                 task_id,
+                stage_id,
             };
 
             if client_accepts_sse(&headers) {
@@ -829,6 +851,51 @@ async fn handle_resources_read_fallback(
         Some(session_id),
         Some(&check.call_id.to_string()),
     )
+}
+
+/// Tells an agent where one of its own held actions stands.
+async fn handle_v1_action(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    AxumPath(stage_id): AxumPath<String>,
+) -> Response {
+    let agent = match state
+        .agents
+        .authenticate_async(&headers, extract_unix_peer(&extensions), "")
+        .await
+    {
+        Ok(agent) => agent,
+        Err(auth_err) => return auth_err.into_http_response(),
+    };
+    let found = match uuid::Uuid::parse_str(&stage_id) {
+        Ok(id) => state.gateway.held_action_status(&agent.agent_id, id).await,
+        Err(_) => Ok(None),
+    };
+    match found {
+        Ok(Some((record, status))) => axum::Json(json!({
+            "stage_id": record.request.stage_id,
+            "status": status,
+            "answer_by": record.request.expires_at,
+            "send_by": record.pass_expires_at,
+            "call_id": record.used_call_id,
+        }))
+        .into_response(),
+        // The same answer for another agent's action, so ids can't be probed.
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({ "error": "no such held action" })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up a held action");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": "the held action can't be read" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn handle_v1_check(

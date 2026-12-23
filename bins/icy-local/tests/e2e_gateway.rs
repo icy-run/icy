@@ -540,7 +540,9 @@ async fn handle_mock_cloud_ws(socket: WebSocket, state: MockCloudState) {
                                 }
                                 DeviceToCloud::Heartbeat { .. }
                                 | DeviceToCloud::AuthChallengeResponse { .. }
-                                | DeviceToCloud::PinDiffRequest(_) => {}
+                                | DeviceToCloud::PinDiffRequest(_)
+                                | DeviceToCloud::HeldAction(_)
+                                | DeviceToCloud::HeldActionResult(_) => {}
                             }
                         }
                     }

@@ -17,7 +17,8 @@
 //!   are gated fail-closed via [`crate::mcp::NonToolMcpGate`], and untrusted `readOnlyHint` /
 //!   `annotations` are stripped from proxied tool lists and responses.
 //! - Admin control routes (`/admin/freeze`, `/admin/unfreeze`, `/admin/pins/refresh`,
-//!   `/admin/pins/verify`) enforce loopback/UDS peer checks and optional bearer-token authentication.
+//!   `/admin/pins/verify`) enforce loopback/UDS peer checks and the admin password. Starting a freeze
+//!   needs the password only if the owner chose one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -102,8 +103,11 @@ pub struct ServerConfig {
     /// Interval between SSE keepalive frames (`notifications/progress` or comments) emitted while
     /// holding an `Ask` approval on `text/event-stream` responses and on live `GET /mcp` SSE streams.
     pub keepalive_interval: Duration,
-    /// Optional local bearer token protecting `/admin/*` endpoints in addition to loopback check.
+    /// Password for `/admin/*` in addition to the loopback check. Without one, those routes
+    /// refuse everything except starting a freeze.
     pub admin_bearer_token: Option<String>,
+    /// Whether starting a freeze needs the password too. Set when the owner chose the password.
+    pub freeze_needs_token: bool,
     /// Per-agent bearer token and Unix `SO_PEERCRED` authenticator (checks both `[agents.*]`
     /// and active SQLite `agent_tokens` rows).
     pub agents: AgentAuthenticator,
@@ -128,16 +132,26 @@ impl ServerConfig {
             ),
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             admin_bearer_token: None,
+            freeze_needs_token: false,
             agents,
             unix_socket_path: None,
             non_tool_gate: None,
         }
     }
 
-    /// Configures an optional bearer token protecting `/admin/*` routes.
+    /// Uses a password the owner chose for every `/admin/*` route.
     #[must_use]
     pub fn with_admin_token(mut self, token: Option<String>) -> Self {
         self.admin_bearer_token = token.filter(|t| !t.trim().is_empty());
+        self.freeze_needs_token = self.admin_bearer_token.is_some();
+        self
+    }
+
+    /// Uses a password icy created. Starting a freeze stays open, so anyone here can stop agents.
+    #[must_use]
+    pub fn with_generated_admin_token(mut self, token: String) -> Self {
+        self.admin_bearer_token = Some(token).filter(|t| !t.trim().is_empty());
+        self.freeze_needs_token = false;
         self
     }
 
@@ -211,6 +225,7 @@ struct ServerState {
     gateway: Arc<Gateway>,
     keepalive_interval: Duration,
     admin_bearer_token: Option<String>,
+    freeze_needs_token: bool,
     agents: AgentAuthenticator,
     non_tool_gate: Option<Arc<NonToolMcpGate>>,
     /// Per-`(agent_id, session_id)` active `task_epoch_id` locked against untrusted rotation.
@@ -248,6 +263,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         gateway,
         keepalive_interval: config.keepalive_interval,
         admin_bearer_token: config.admin_bearer_token,
+        freeze_needs_token: config.freeze_needs_token,
         agents: config.agents,
         non_tool_gate: config.non_tool_gate,
         session_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1010,7 +1026,7 @@ async fn handle_admin_freeze_post(
     headers: HeaderMap,
     Json(req): Json<AdminFreezeRequest>,
 ) -> Response {
-    if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
+    if let Some(resp) = enforce_freeze_auth(&state, &extensions, &headers) {
         return resp;
     }
     let result = if !req.hard {
@@ -1179,11 +1195,48 @@ fn extract_unix_peer(extensions: &Extensions) -> Option<Option<UnixPeerCred>> {
         .map(|ConnectInfo(info)| info.peer_cred)
 }
 
+/// Starting a freeze only stops agents, so it needs the password only if the owner chose one.
+fn enforce_freeze_auth(
+    state: &ServerState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if state.freeze_needs_token {
+        enforce_admin_auth(state, extensions, headers)
+    } else {
+        enforce_local_peer(extensions)
+    }
+}
+
 fn enforce_admin_auth(
     state: &ServerState,
     extensions: &Extensions,
     headers: &HeaderMap,
 ) -> Option<Response> {
+    if let Some(resp) = enforce_local_peer(extensions) {
+        return Some(resp);
+    }
+    let provided = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    match (&state.admin_bearer_token, provided) {
+        (Some(expected), Some(token))
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
+        {
+            None
+        }
+        _ => Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid admin bearer token" })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+fn enforce_local_peer(extensions: &Extensions) -> Option<Response> {
     let is_loopback_tcp = matches!(
         extensions.get::<ConnectInfo<SocketAddr>>(),
         Some(ConnectInfo(addr)) if addr.ip().is_loopback()
@@ -1201,25 +1254,6 @@ fn enforce_admin_auth(
             )
                 .into_response(),
         );
-    }
-
-    if let Some(expected_token) = &state.admin_bearer_token {
-        let provided = headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        match provided {
-            Some(tok) if constant_time_eq(tok.as_bytes(), expected_token.as_bytes()) => {}
-            _ => {
-                return Some(
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        Json(json!({ "error": "missing or invalid admin bearer token" })),
-                    )
-                        .into_response(),
-                );
-            }
-        }
     }
 
     None
@@ -1867,6 +1901,68 @@ verdict = "allow"
 
         let _ = shutdown.send(());
         mail_task.abort();
+    }
+
+    #[tokio::test]
+    async fn only_starting_a_freeze_works_without_the_admin_password() {
+        const TOML: &str = "version = 1\n[gateway]\nlisten = \"127.0.0.1:8737\"\n";
+        type Setup = fn(ServerConfig) -> ServerConfig;
+        // (setup, may start a freeze with no password, a password that works)
+        let cases: [(Setup, bool, Option<&str>); 3] = [
+            (|cfg| cfg, true, None),
+            (
+                |cfg| cfg.with_generated_admin_token("made-by-icy".to_owned()),
+                true,
+                Some("made-by-icy"),
+            ),
+            (
+                |cfg| cfg.with_admin_token(Some("chosen".to_owned())),
+                false,
+                Some("chosen"),
+            ),
+        ];
+        for (setup, open_freeze, password) in cases {
+            let (addr, gateway, shutdown) =
+                start_test_tcp_server(TOML, |cfg, _, _| setup(cfg)).await;
+            let client = reqwest::Client::new();
+            let post = async |path: &str, token: Option<&str>| {
+                let mut req = client
+                    .post(format!("http://{addr}{path}"))
+                    .json(&json!({ "scope": FreezeScope::Global }));
+                if let Some(token) = token {
+                    req = req.bearer_auth(token);
+                }
+                req.send().await.expect("send").status()
+            };
+
+            let started = post("/admin/freeze", None).await;
+            assert_eq!(started.is_success(), open_freeze, "{started}");
+            assert_eq!(gateway.freeze_latch().is_global_frozen(), open_freeze);
+            gateway
+                .apply_local_freeze(FreezeScope::Global, true, FreezeSource::LocalAdminApi)
+                .await
+                .expect("freeze");
+
+            let release = format!("/admin/staged/{}/release", uuid::Uuid::now_v7());
+            for path in [
+                "/admin/unfreeze",
+                "/admin/pins/refresh",
+                "/admin/pins/verify",
+                &release,
+            ] {
+                for token in [None, Some(""), Some("wrong")] {
+                    let status = post(path, token).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {token:?}");
+                }
+            }
+            assert!(gateway.freeze_latch().is_global_frozen());
+
+            if let Some(password) = password {
+                assert!(post("/admin/unfreeze", Some(password)).await.is_success());
+                assert!(!gateway.freeze_latch().is_global_frozen());
+            }
+            let _ = shutdown.send(());
+        }
     }
 
     #[tokio::test]

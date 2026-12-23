@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security
+- `icy up` always has an admin password. If you don't set one, icy creates it in `~/.icy/admin.token`. Before, any program on the computer could lift a freeze, accept changed tools or release a held action.
+- Hashes of hidden values that leave the device are now keyed, in log rows, telemetry and approval requests, so a short hidden value can't be guessed from them. In log rows, the hash no longer matches the plain SHA-256 in the local log. Match rows by `call_id`.
+- Hiding an argument that holds a path or web address now also hides the resolved path or address in the approval request.
 - Enforced fail-closed defaults, strict unknown-field rejection, kernel-backed path confinement, URL/SSRF validation, and RAM-only secret vaulting.
 - Documented private vulnerability reporting and response SLAs in `SECURITY.md`.
 - Hardened IPv4/IPv6 special-use URL guard classification against CWE-918 SSRF bypasses (RFC 6890 ranges, IPv4-mapped and IPv4-translated SIIT, NAT64, 6to4, Teredo, site-local, SRv6, documentation `3fff::/20`, and other non-global IPv6 blocks) in `crates/icy-canon` and the legacy `src/target.rs` guard. Credit: **Rein**.

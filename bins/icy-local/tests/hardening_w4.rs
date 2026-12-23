@@ -1734,7 +1734,8 @@ verdict = "allow"
     let (gw, mut rt) = Gateway::start(bundle, store.clone(), GatewayOptions::new(kp))
         .await
         .expect("gateway start");
-    let server_cfg = ServerConfig::for_gateway(&gw);
+    let server_cfg =
+        ServerConfig::for_gateway(&gw).with_generated_admin_token("w4-admin".to_owned());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
     let gw_addr = listener.local_addr().expect("gw addr");
     let (sd_tx, sd_rx) = oneshot::channel::<()>();
@@ -1806,6 +1807,7 @@ verdict = "allow"
         .post(format!(
             "http://{gw_addr}/admin/staged/{file_stage_id}/release"
         ))
+        .bearer_auth("w4-admin")
         .send()
         .await
         .expect("release drifted");
@@ -1927,6 +1929,7 @@ verdict = "allow"
         .post(format!(
             "http://{gw_addr}/admin/staged/{intact_stage_id}/release"
         ))
+        .bearer_auth("w4-admin")
         .send()
         .await
         .expect("release intact");

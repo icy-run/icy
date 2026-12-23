@@ -3,7 +3,9 @@
 //! Replaces sensitive argument fields configured in `redact_fields` (for example,
 //! `"gmail__send.body"`, `"files__write.content"`, `"*.password"`, or nested paths such as
 //! `"api__request.headers.authorization"`) with deterministic
-//! `{{ICY_REF:redacted:<sha256_prefix>}}` tokens plus `byte_len` and `sha256` metadata previews.
+//! `{{ICY_REF:redacted:<hash_prefix>}}` tokens plus `byte_len` and `sha256` metadata previews.
+//! `sha256` is an HMAC under a key that stays on this device, because a plain hash of a short value
+//! can be guessed.
 //!
 //! Security invariants:
 //! - Zero plaintext secret or payload bytes survive in redacted [`CanonicalDiff`] JSON.
@@ -14,15 +16,41 @@
 
 use std::collections::BTreeMap;
 
+use hmac::{Hmac, KeyInit, Mac};
 use icy_types::CanonicalDiff;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::sealed::{SealedVault, VaultError};
 
 /// Prefix of every deterministic diff redaction token.
 pub const REDACTED_TOKEN_PREFIX: &str = "{{ICY_REF:redacted:";
+
+/// Device-only key for the hashes shown in place of hidden values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactionKey([u8; 32]);
+
+impl RedactionKey {
+    /// Wraps 32 secret bytes.
+    #[must_use]
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
+    fn hash(&self, value: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0)
+            .expect("HMAC-SHA256 accepts keys of any length");
+        mac.update(value);
+        mac.finalize().into_bytes().into()
+    }
+}
+
+impl std::fmt::Debug for RedactionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedactionKey(<REDACTED>)")
+    }
+}
 
 /// Controls how matched sensitive fields are represented inside `CanonicalDiff.canonical_args`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +77,7 @@ pub struct RedactedField {
     pub token: String,
     /// Exact UTF-8 / canonical JSON byte length of the redacted plaintext value.
     pub byte_len: usize,
-    /// Full lowercase hex SHA-256 digest of the redacted plaintext bytes.
+    /// Lowercase hex HMAC-SHA256 of the redacted plaintext bytes under the [`RedactionKey`].
     pub sha256: String,
 }
 
@@ -275,9 +303,10 @@ fn segments_match(pattern: &[String], candidate: &[String]) -> bool {
 }
 
 /// Compiled, reusable canonical diff field redactor driven by `redact_fields`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffRedactor {
     rules: Vec<CompiledRule>,
+    key: RedactionKey,
     mode: RedactionMode,
 }
 
@@ -286,7 +315,7 @@ impl DiffRedactor {
     ///
     /// Fails closed with [`VaultError::InvalidRedactionPattern`] if any pattern is empty or
     /// syntactically invalid.
-    pub fn new<I, S>(redact_fields: I) -> Result<Self, VaultError>
+    pub fn new<I, S>(redact_fields: I, key: RedactionKey) -> Result<Self, VaultError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -297,6 +326,7 @@ impl DiffRedactor {
         }
         Ok(Self {
             rules,
+            key,
             mode: RedactionMode::StructuredPreview,
         })
     }
@@ -328,6 +358,16 @@ impl DiffRedactor {
             self.redact_args(&diff.namespaced_tool, &diff.canonical_args);
         let mut redacted = diff.clone();
         redacted.canonical_args = canonical_args;
+        if !redactions.is_empty() {
+            // These repeat values from the arguments. Keep the ones that are still shown there.
+            let args = &redacted.canonical_args;
+            redacted
+                .resolved_paths
+                .retain(|path| shows(args, &path.original));
+            redacted
+                .resolved_urls
+                .retain(|url| shows(args, &url.original));
+        }
         RedactedDiff {
             diff: redacted,
             redactions,
@@ -405,6 +445,7 @@ impl DiffRedactor {
                                     &child_json_path,
                                     &rule.raw,
                                     self.mode,
+                                    &self.key,
                                 );
                                 *child_val = replacement;
                                 redactions.push(meta);
@@ -449,8 +490,9 @@ impl DiffRedactor {
 pub fn redact_canonical_diff(
     diff: &CanonicalDiff,
     redact_fields: &[String],
+    key: &RedactionKey,
 ) -> Result<RedactedDiff, VaultError> {
-    let redactor = DiffRedactor::new(redact_fields)?;
+    let redactor = DiffRedactor::new(redact_fields, key.clone())?;
     Ok(redactor.redact_diff(diff))
 }
 
@@ -459,10 +501,11 @@ pub fn redact_canonical_diff(
 pub fn redact_canonical_diff_with_vault(
     diff: &CanonicalDiff,
     redact_fields: &[String],
+    key: &RedactionKey,
     vault: &SealedVault,
     session_id: &str,
 ) -> Result<RedactedDiff, VaultError> {
-    let redactor = DiffRedactor::new(redact_fields)?;
+    let redactor = DiffRedactor::new(redact_fields, key.clone())?;
     Ok(redactor.redact_diff_with_vault(diff, vault, session_id))
 }
 
@@ -510,16 +553,30 @@ fn is_already_redacted(val: &Value) -> bool {
     }
 }
 
+/// Whether `text` appears as a whole word in what is left of the arguments.
+fn shows(value: &Value, text: &str) -> bool {
+    let joins = |c: char| c.is_alphanumeric() || "-_./\\".contains(c);
+    match value {
+        hidden if is_already_redacted(hidden) => false,
+        Value::String(shown) => shown.match_indices(text).any(|(at, _)| {
+            !shown[..at].ends_with(joins) && !shown[at + text.len()..].starts_with(joins)
+        }),
+        Value::Array(items) => items.iter().any(|item| shows(item, text)),
+        Value::Object(map) => map.values().any(|item| shows(item, text)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 fn build_redaction_replacement(
     original: &Value,
     json_path: &str,
     matched_rule: &str,
     mode: RedactionMode,
+    key: &RedactionKey,
 ) -> (Value, RedactedField) {
     let raw_bytes = canonical_value_bytes(original);
     let byte_len = raw_bytes.len();
-    let digest: [u8; 32] = Sha256::digest(&raw_bytes).into();
-    let sha256 = hex::encode(digest);
+    let sha256 = hex::encode(key.hash(&raw_bytes));
     let prefix = &sha256[..16];
     let token = format!("{REDACTED_TOKEN_PREFIX}{prefix}}}}}");
 

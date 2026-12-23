@@ -9,7 +9,7 @@ pub mod sealed;
 
 pub use crate::canary::{CanaryEngine, CanaryKind, SeededCanary};
 pub use crate::redact::{
-    DiffRedactor, REDACTED_TOKEN_PREFIX, RedactedDiff, RedactedField, RedactionMode,
+    DiffRedactor, REDACTED_TOKEN_PREFIX, RedactedDiff, RedactedField, RedactionKey, RedactionMode,
     redact_canonical_diff, redact_canonical_diff_with_vault,
 };
 pub use crate::sealed::{

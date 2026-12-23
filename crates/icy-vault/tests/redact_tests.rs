@@ -8,9 +8,9 @@
 //! - Deterministic `{{ICY_REF:redacted:<sha256_prefix>}}` tokens + `byte_len` & `sha256` previews
 //! - Composition with `SealedVault` and fail-closed invalid rule rejection.
 
-use icy_types::CanonicalDiff;
+use icy_types::{CanonicalDiff, CanonicalPath, CanonicalUrl};
 use icy_vault::{
-    DiffRedactor, REDACTED_TOKEN_PREFIX, RedactionMode, SealedVault, VaultError,
+    DiffRedactor, REDACTED_TOKEN_PREFIX, RedactionKey, RedactionMode, SealedVault, VaultError,
     redact_canonical_diff, redact_canonical_diff_with_vault,
 };
 use serde_json::json;
@@ -26,6 +26,10 @@ fn sample_diff(upstream: &str, tool: &str, canonical_args: serde_json::Value) ->
         resolved_urls: Vec::new(),
         money: None,
     }
+}
+
+fn key() -> RedactionKey {
+    RedactionKey::new([7; 32])
 }
 
 #[test]
@@ -45,18 +49,25 @@ fn redact_exact_tool_fields_zero_plaintext_leak_with_metadata() {
         "gmail__send.body".to_owned(),
         "files__write.content".to_owned(),
     ];
-    let redacted = redact_canonical_diff(&diff, &rules).expect("redact diff");
+    let redacted = redact_canonical_diff(&diff, &rules, &key()).expect("redact diff");
 
     assert!(redacted.is_redacted());
     assert_eq!(redacted.redacted_count(), 1);
 
-    let expected_sha = hex::encode(Sha256::digest(secret_body.as_bytes()));
+    let expected_sha = redacted.redactions[0].sha256.clone();
     let expected_token = format!("{REDACTED_TOKEN_PREFIX}{}}}}}", &expected_sha[..16]);
+
+    // A plain hash could be guessed for a short value, so the shown one needs the device key.
+    let plain_sha = hex::encode(Sha256::digest(secret_body.as_bytes()));
+    let shown = serde_json::to_string(&redacted.diff).expect("serialize");
+    assert!(!shown.contains(&plain_sha[..16]));
+    let other_device =
+        redact_canonical_diff(&diff, &rules, &RedactionKey::new([8; 32])).expect("redact");
+    assert_ne!(other_device.redactions[0].sha256, expected_sha);
 
     assert_eq!(redacted.redactions[0].json_path, "$.body");
     assert_eq!(redacted.redactions[0].matched_rule, "gmail__send.body");
     assert_eq!(redacted.redactions[0].byte_len, secret_body.len());
-    assert_eq!(redacted.redactions[0].sha256, expected_sha);
     assert_eq!(redacted.redactions[0].token, expected_token);
 
     // Non-redacted fields remain intact.
@@ -78,6 +89,56 @@ fn redact_exact_tool_fields_zero_plaintext_leak_with_metadata() {
     );
     assert!(!serialized.contains("board merger memo"));
     assert!(serialized.contains(&expected_token));
+}
+
+#[test]
+fn hiding_a_path_or_address_hides_its_resolved_form_too() {
+    let path = |name: &str| CanonicalPath {
+        original: name.to_owned(),
+        canonical: format!("/work/{name}"),
+        root: "/work".to_owned(),
+        verified_beneath_root: true,
+    };
+    let url = |host: &str| CanonicalUrl {
+        original: format!("https://{host}/a"),
+        normalized: format!("https://{host}/a"),
+        scheme: "https".to_owned(),
+        host_ascii: host.to_owned(),
+        registrable_domain: Some(host.to_owned()),
+        port: 443,
+        resolved_ips: vec!["203.0.113.9".to_owned()],
+    };
+    let mut diff = sample_diff(
+        "files",
+        "sync",
+        json!({
+            "from": "shown.txt",
+            "to": "private-name.txt",
+            "source": "https://shown.example/a",
+            "hook": { "url": "https://private.example/a" }
+        }),
+    );
+    diff.resolved_paths = vec![path("shown.txt"), path("private-name.txt")];
+    diff.resolved_urls = vec![url("shown.example"), url("private.example")];
+
+    let rules = ["files__sync.to".to_owned(), "files__sync.hook".to_owned()];
+    let hidden = redact_canonical_diff(&diff, &rules, &key())
+        .expect("redact")
+        .diff;
+    let text = serde_json::to_string(&hidden).expect("serialize");
+    assert!(!text.contains("private"), "{text}");
+    assert_eq!(hidden.resolved_paths, [path("shown.txt")]);
+    assert_eq!(hidden.resolved_urls, [url("shown.example")]);
+
+    // A hidden name that is part of a visible word stays hidden.
+    let mut short = sample_diff("files", "sync", json!({ "from": "monkey", "to": "key" }));
+    short.resolved_paths = vec![path("key")];
+    let short = redact_canonical_diff(&short, &rules, &key()).expect("redact");
+    assert!(short.diff.resolved_paths.is_empty());
+
+    // With nothing to hide, nothing changes.
+    let same = redact_canonical_diff(&diff, &["other".to_owned()], &key()).expect("redact");
+    assert_eq!(same.diff, diff);
 }
 
 #[test]
@@ -111,7 +172,7 @@ fn redact_wildcard_nested_objects_arrays_and_bare_fields() {
         "api__batch_call.headers.authorization".to_owned(),
         "content".to_owned(),
     ];
-    let redacted = redact_canonical_diff(&diff, &rules).expect("redact nested");
+    let redacted = redact_canonical_diff(&diff, &rules, &key()).expect("redact nested");
     assert_eq!(redacted.redacted_count(), 4);
 
     let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
@@ -156,7 +217,7 @@ fn redact_defeats_dotted_key_smuggling_and_case_bypass_and_structured_values() {
         "files__write.content".to_owned(),
         "*.meta.password".to_owned(),
     ];
-    let redacted = redact_canonical_diff(&diff, &rules).expect("redact bypass attempts");
+    let redacted = redact_canonical_diff(&diff, &rules, &key()).expect("redact bypass attempts");
     assert_eq!(redacted.redacted_count(), 2);
 
     let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
@@ -175,7 +236,7 @@ fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
         json!({ "path": "a.txt", "content": secret }),
     );
 
-    let redactor = DiffRedactor::new(["files__write.content"]).expect("redactor");
+    let redactor = DiffRedactor::new(["files__write.content"], key()).expect("redactor");
     let first = redactor.redact_diff(&diff);
     let second = redactor.redact_diff(&diff);
     assert_eq!(first, second, "redaction tokens must be deterministic");
@@ -186,7 +247,7 @@ fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
     assert_eq!(re_redacted.redacted_count(), 0);
 
     // TokenOnly mode replaces matched value directly with {{ICY_REF:redacted:...}} string.
-    let token_only = DiffRedactor::new(["files__write.content"])
+    let token_only = DiffRedactor::new(["files__write.content"], key())
         .expect("redactor")
         .with_mode(RedactionMode::TokenOnly)
         .redact_diff(&diff);
@@ -218,7 +279,7 @@ fn redact_composes_with_sealed_vault_for_unconfigured_secrets() {
     );
 
     let rules = vec!["gmail__send.body".to_owned()];
-    let redacted = redact_canonical_diff_with_vault(&diff, &rules, &vault, "sess-redact-1")
+    let redacted = redact_canonical_diff_with_vault(&diff, &rules, &key(), &vault, "sess-redact-1")
         .expect("redact with vault");
 
     let serialized = serde_json::to_string(&redacted.diff).expect("serialize");
@@ -240,7 +301,7 @@ fn redact_fails_closed_on_malformed_patterns() {
         "gmail__send.body extra",
         "gmail__send.\nbody",
     ] {
-        let err = DiffRedactor::new([bad]);
+        let err = DiffRedactor::new([bad], key());
         assert!(
             matches!(err, Err(VaultError::InvalidRedactionPattern { .. })),
             "expected malformed pattern '{bad:?}' to fail closed, got {err:?}"

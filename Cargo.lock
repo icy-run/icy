@@ -2235,6 +2235,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "hex",
+ "hmac",
  "icy-types",
  "rand 0.10.5",
  "regex",

@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::error::{LocalError, LocalResult};
+use crate::keys::ArgsHashKey;
 
 /// Durable cursor sink name for the OTLP/HTTP logs exporter.
 pub const TELEMETRY_SINK_OTLP: &str = "otlp";
@@ -112,14 +113,21 @@ impl TelemetryExporter {
     pub fn spawn(
         config: &TelemetryConfig,
         store: SqliteStore,
+        args_hash_key: ArgsHashKey,
     ) -> LocalResult<Option<TelemetryTaskHandle>> {
-        Self::spawn_with_options(config, store, TelemetryExporterOptions::default())
+        Self::spawn_with_options(
+            config,
+            store,
+            args_hash_key,
+            TelemetryExporterOptions::default(),
+        )
     }
 
     /// Spawns background sink exporter tasks with custom [`TelemetryExporterOptions`].
     pub fn spawn_with_options(
         config: &TelemetryConfig,
         store: SqliteStore,
+        args_hash_key: ArgsHashKey,
         options: TelemetryExporterOptions,
     ) -> LocalResult<Option<TelemetryTaskHandle>> {
         if !config.enabled {
@@ -148,6 +156,7 @@ impl TelemetryExporter {
         if let Some(otlp_cfg) = config.otlp.clone() {
             let rx = shutdown_rx.clone();
             let store_clone = store.clone();
+            let hash_key = args_hash_key.clone();
             let client_clone = client.clone();
             let env_lookup = Arc::clone(&options.env_lookup);
             let base_ms = options.base_backoff_ms;
@@ -157,6 +166,7 @@ impl TelemetryExporter {
                 run_sink_loop(
                     TELEMETRY_SINK_OTLP,
                     store_clone,
+                    hash_key,
                     batch_size,
                     flush_interval,
                     base_ms,
@@ -176,6 +186,7 @@ impl TelemetryExporter {
         if let Some(webhook_cfg) = config.webhook.clone() {
             let rx = shutdown_rx.clone();
             let store_clone = store;
+            let hash_key = args_hash_key;
             let client_clone = client;
             let env_lookup = Arc::clone(&options.env_lookup);
             let base_ms = options.base_backoff_ms;
@@ -185,6 +196,7 @@ impl TelemetryExporter {
                 run_sink_loop(
                     TELEMETRY_SINK_WEBHOOK,
                     store_clone,
+                    hash_key,
                     batch_size,
                     flush_interval,
                     base_ms,
@@ -209,6 +221,7 @@ impl TelemetryExporter {
 async fn run_sink_loop<F, Fut>(
     sink_name: &'static str,
     store: SqliteStore,
+    args_hash_key: ArgsHashKey,
     batch_size: usize,
     flush_interval: Duration,
     base_backoff_ms: u64,
@@ -286,7 +299,11 @@ async fn run_sink_loop<F, Fut>(
         let batch_len = indexed_rows.len();
         let redacted: Vec<RedactedAuditEvent> = indexed_rows
             .iter()
-            .map(|item| RedactedAuditEvent::from(&item.row))
+            .map(|item| {
+                let mut event = RedactedAuditEvent::from(&item.row);
+                event.canonical_args_sha256 = args_hash_key.hide(&event.canonical_args_sha256);
+                event
+            })
             .collect();
 
         match send_fn(redacted).await {
@@ -570,4 +587,76 @@ async fn send_webhook_batch(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::DeviceKeyPair;
+    use icy_types::{AuditRow, DecisionStatus, TaintState};
+
+    #[tokio::test]
+    async fn exported_rows_hide_the_args_hash() {
+        let (body_tx, mut body_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |body: String| async move {
+                let _ = body_tx.send(body).await;
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let plain = [0xAB; 32];
+        let store = SqliteStore::open_in_memory().await.expect("sqlite");
+        let row = AuditRow {
+            call_id: uuid::Uuid::now_v7(),
+            session_id: "s".to_owned(),
+            agent_id: "a".to_owned(),
+            task_id: None,
+            namespaced_tool: "mail__send".to_owned(),
+            canonical_args_sha256: plain,
+            ring0_verdict: Verdict::Allow,
+            pdp_verdict: Verdict::Allow,
+            jev_probs: None,
+            second_judge_verdict: None,
+            final_verdict: Verdict::Allow,
+            decision_status: DecisionStatus::AllowedPolicy,
+            taint_state: TaintState::default(),
+            latency_ms: 1,
+            approved_by: None,
+            sealed_handles_count: 0,
+            canary_tripped: None,
+            created_at: chrono::Utc::now(),
+        };
+        store.append_audit(&row).await.expect("append");
+
+        let key = DeviceKeyPair::generate("dev-telemetry").args_hash_key();
+        let config = TelemetryConfig {
+            enabled: true,
+            webhook: Some(WebhookConfig {
+                url,
+                secret_env: None,
+            }),
+            ..TelemetryConfig::default()
+        };
+        let mut task = TelemetryExporter::spawn(&config, store.clone(), key.clone())
+            .expect("spawn")
+            .expect("enabled");
+        let body = tokio::time::timeout(Duration::from_secs(10), body_rx.recv())
+            .await
+            .expect("sent in time")
+            .expect("body");
+        assert!(!body.contains(&hex::encode(plain)), "{body}");
+        assert!(body.contains(&hex::encode(key.hide(&plain))), "{body}");
+
+        // The device's own log keeps the plain hash.
+        let kept = store.list_audit_recent(1).await.expect("rows");
+        assert_eq!(kept[0].canonical_args_sha256, plain);
+        task.shutdown().await;
+        server.abort();
+    }
 }

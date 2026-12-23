@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>icy inbox</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" type="module"></script>
+</head>
+<body>
+<header>
+  <img src="/icon.svg" width="32" height="32" alt="">
+  <h1>icy inbox</h1>
+  <p id="link" role="status"></p>
+  <button id="sign-out" class="quiet" hidden>Sign out</button>
+</header>
+
+<main>
+  <p id="problem" class="banner" role="alert" hidden></p>
+
+  <form id="sign-in" hidden>
+    <h2>Sign in</h2>
+    <label for="token">Your inbox token</label>
+    <input id="token" type="password" autocomplete="current-password" required>
+    <p class="hint">The <code>ICY_INBOX_TOKEN</code> you set when you deployed this inbox.</p>
+    <button class="primary">Sign in</button>
+  </form>
+
+  <section id="pair" hidden>
+    <h2>Pair this computer?</h2>
+    <p>Once paired, its icy can ask you for approval here. Only pair it if you just ran <code>icy login</code> and the fingerprint matches the one in your terminal.</p>
+    <dl>
+      <dt>Computer</dt><dd id="pair-device"></dd>
+      <dt>Fingerprint</dt><dd id="pair-fingerprint"></dd>
+    </dl>
+    <div class="row">
+      <button id="pair-yes" class="primary">Pair</button>
+      <button id="pair-no">Cancel</button>
+    </div>
+  </section>
+
+  <div id="inbox" hidden>
+    <section id="freeze" class="freeze">
+      <p id="freeze-text"></p>
+      <button id="freeze-button"></button>
+    </section>
+
+    <section aria-labelledby="asks-title">
+      <h2 id="asks-title">Waiting for you</h2>
+      <div id="asks" aria-live="polite"></div>
+      <p id="no-asks" class="empty">Nothing is waiting.</p>
+      <button id="notify" class="quiet" hidden>Tell me when something arrives while this page is open</button>
+    </section>
+
+    <section id="notices-section" aria-labelledby="notices-title" hidden>
+      <h2 id="notices-title">Notices</h2>
+      <ul id="notices"></ul>
+    </section>
+
+    <section aria-labelledby="calls-title">
+      <h2 id="calls-title">Recent calls</h2>
+      <ul id="calls"></ul>
+      <p id="no-calls" class="empty">Calls appear here once a computer is connected.</p>
+    </section>
+
+    <section aria-labelledby="devices-title">
+      <h2 id="devices-title">Computers</h2>
+      <ul id="devices"></ul>
+      <details id="connect">
+        <summary>Connect a computer</summary>
+        <ol>
+          <li>In your <code>icy.toml</code>, set the <code>[cloud]</code> section to this:<pre id="step-config"></pre></li>
+          <li>Pair the computer. Open the <code>pair_url</code> this prints:<pre id="step-login"></pre></li>
+          <li>Start icy with this inbox's key, so it takes answers from here:<pre id="step-up"></pre></li>
+        </ol>
+        <p class="hint">icy waits 2 minutes for an answer, then denies. To give yourself longer, raise <code>approval_timeout_secs</code> under <code>[gateway]</code>.</p>
+      </details>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "icy-inbox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A self-hosted approvals inbox for icy, on your own Cloudflare account.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/protocol.test.ts test/inbox.test.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ICY_INBOX_TOKEN": {
+        "description": "Your sign-in token. Make one with `openssl rand -hex 32` and save it in a password manager. Whoever has it can approve your agents' actions, so **never give it to an agent**. It must be at least 32 characters, or the inbox refuses everyone."
+      }
+    }
+  }
+}

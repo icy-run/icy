@@ -1600,6 +1600,7 @@ async fn e2e_fatigue_cap_disconnect_fail_closed_and_admin_endpoints() {
     let freeze_out = run_freeze_command(
         FreezeScope::Global,
         true,
+        false,
         &h.base_url(),
         None,
         Some(&h.admin_token),
@@ -1611,6 +1612,7 @@ async fn e2e_fatigue_cap_disconnect_fail_closed_and_admin_endpoints() {
 
     let thaw_out = run_freeze_command(
         FreezeScope::Global,
+        false,
         false,
         &h.base_url(),
         None,
@@ -1769,6 +1771,7 @@ async fn e2e_cli_init_login_0600_and_binary_smoke() {
         command: icy_local::Command::Freeze {
             scope: CliFreezeScope::Agent,
             target: Some("agent-x".to_owned()),
+            hard: false,
             gateway_url: "http://127.0.0.1:1".to_owned(),
             state_file: Some(state_file.clone()),
             admin_token: None,

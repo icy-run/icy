@@ -5,8 +5,10 @@
 //! - Always targets loopback (`http://127.0.0.1:8737/v1/check` by default, configurable via
 //!   `--gateway-url` / `ICY_GATEWAY_URL`, passing `Authorization: Bearer $ICY_AGENT_TOKEN`).
 //! - Fail-closed exit codes:
-//!   - `Verdict::Allow` -> exit `0`
-//!   - `Verdict::Deny` / `Verdict::Ask` / HTTP error / malformed stdin / unreachable -> exit `2`
+//!   - `Verdict::Allow`, or `Verdict::Ask` that the owner approved -> exit `0`
+//!   - Anything else (deny, no answer, HTTP error, malformed stdin, unreachable) -> exit `2`
+//! - On `Ask`, the hook waits while icy asks the owner, up to `approval_timeout_secs`. Set the
+//!   agent's own hook timeout higher than that, or the agent gives up first.
 //! - When the local gateway is unreachable, prints the exact single actionable stderr line:
 //!   `[icy] Blocked (fail-closed): icy-local is not running on 127.0.0.1:8737. Run 'icy up' or 'icy service install'.`
 
@@ -30,8 +32,12 @@ pub const HOOK_EXIT_BLOCKED: i32 = 2;
 /// Exact single-line stderr message printed when `icy-local` is unreachable.
 pub const HOOK_UNREACHABLE_STDERR: &str = "[icy] Blocked (fail-closed): icy-local is not running on 127.0.0.1:8737. Run 'icy up' or 'icy service install'.";
 
-/// Default timeout for hook `/v1/check` RPC calls.
-pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default time to connect to the gateway.
+pub const DEFAULT_HOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default time to wait for an answer. icy ends the wait itself at `approval_timeout_secs`; this
+/// only stops the hook hanging forever.
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Options controlling `icy hook` execution.
 #[derive(Clone, Debug)]
@@ -174,6 +180,7 @@ pub fn parse_hook_payload(
         namespaced_tool,
         args,
         task_id,
+        wait_for_approval: true,
     })
 }
 
@@ -205,7 +212,7 @@ fn normalize_hook_tool_name(event_name: &str, raw_tool: &str) -> String {
 
 /// Evaluates a hook stdin payload against the local `icy-local` `/v1/check` endpoint.
 ///
-/// Always fails closed with exit code `2` on `Deny`, `Ask`, unreachable gateway, auth errors,
+/// Always fails closed with exit code `2` on `Deny`, an `Ask` nobody approved, unreachable gateway, auth errors,
 /// non-loopback target URLs, or malformed payloads.
 pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDecision {
     let check_url = match build_loopback_check_url(&opts.gateway_url) {
@@ -219,7 +226,7 @@ pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDec
         }
     };
 
-    let req_body =
+    let mut req_body =
         match parse_hook_payload(raw_stdin, &opts.default_session_id, &opts.default_agent_id) {
             Ok(req) => req,
             Err(msg) => {
@@ -231,9 +238,13 @@ pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDec
             }
         };
 
+    // Set here, not by the agent's payload: a hook always wants the owner's answer.
+    req_body.wait_for_approval = true;
+
     let client = match reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_HOOK_CONNECT_TIMEOUT.min(opts.timeout))
         .timeout(opts.timeout)
         .build()
     {
@@ -303,26 +314,29 @@ pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDec
         }
     };
 
-    match check_resp.verdict {
-        Verdict::Allow => HookDecision {
+    let may_run = match check_resp.verdict {
+        Verdict::Allow => true,
+        Verdict::Ask => check_resp.approved_by.is_some(),
+        Verdict::Deny => false,
+    };
+    if may_run {
+        return HookDecision {
             exit_code: HOOK_EXIT_ALLOW,
             stdout: body_text,
             stderr: String::new(),
-        },
-        Verdict::Deny | Verdict::Ask => {
-            let code = check_resp
-                .error_code
-                .as_deref()
-                .unwrap_or("ICY_POLICY_BLOCKED");
-            HookDecision {
-                exit_code: HOOK_EXIT_BLOCKED,
-                stdout: String::new(),
-                stderr: format!(
-                    "[icy] Blocked (fail-closed): verdict={:?} code={code} call_id={}",
-                    check_resp.verdict, check_resp.call_id
-                ),
-            }
-        }
+        };
+    }
+    let code = check_resp
+        .error_code
+        .as_deref()
+        .unwrap_or("ICY_POLICY_BLOCKED");
+    HookDecision {
+        exit_code: HOOK_EXIT_BLOCKED,
+        stdout: String::new(),
+        stderr: format!(
+            "[icy] Blocked (fail-closed): verdict={:?} code={code} call_id={}",
+            check_resp.verdict, check_resp.call_id
+        ),
     }
 }
 
@@ -416,5 +430,43 @@ mod tests {
         let d2 = evaluate_hook_stdin("not-json", &HookOptions::default()).await;
         assert_eq!(d2.exit_code, 2);
         assert!(d2.stderr.contains("invalid JSON"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_runs_only_once_the_owner_approved_it() {
+        for (verdict, approved_by, exit_code) in [
+            ("allow", None, HOOK_EXIT_ALLOW),
+            ("ask", Some("telegram:42"), HOOK_EXIT_ALLOW),
+            ("ask", None, HOOK_EXIT_BLOCKED),
+            ("deny", None, HOOK_EXIT_BLOCKED),
+            ("deny", Some("telegram:42"), HOOK_EXIT_BLOCKED),
+        ] {
+            let app = axum::Router::new().route(
+                "/v1/check",
+                axum::routing::post(
+                    move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        assert_eq!(body["wait_for_approval"], true);
+                        axum::Json(serde_json::json!({
+                            "call_id": uuid::Uuid::now_v7(),
+                            "verdict": verdict,
+                            "approved_by": approved_by,
+                        }))
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let opts = HookOptions {
+                gateway_url: format!("http://{}", listener.local_addr().expect("addr")),
+                ..HookOptions::default()
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            // The payload can't switch the question off.
+            let payload = r#"{"tool_name":"Bash","tool_input":{"command":"git push"},"wait_for_approval":false}"#;
+            let decision = evaluate_hook_stdin(payload, &opts).await;
+            assert_eq!(decision.exit_code, exit_code, "{verdict} {approved_by:?}");
+            server.abort();
+        }
     }
 }

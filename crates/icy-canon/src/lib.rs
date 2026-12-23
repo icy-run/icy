@@ -215,6 +215,9 @@ pub struct CanonRequest {
     pub email_recipients: Vec<String>,
     /// Optional timestamp override (defaults to `Utc::now()`).
     pub received_at: Option<DateTime<Utc>>,
+    /// The agent runs this tool itself (its own shell or file tools), so there is no tool server
+    /// and no schema to pin. Every other check still applies.
+    pub agent_builtin: bool,
 }
 
 impl CanonRequest {
@@ -245,6 +248,7 @@ impl CanonRequest {
             git_branch: None,
             email_recipients: Vec::new(),
             received_at: None,
+            agent_builtin: false,
         }
     }
 }
@@ -531,7 +535,10 @@ impl Ring0Canonicalizer {
                             }
                         }
                     }
-                } else if self.require_pinned_tools && pins.get(&namespaced_tool).is_none() {
+                } else if self.require_pinned_tools
+                    && !req.agent_builtin
+                    && pins.get(&namespaced_tool).is_none()
+                {
                     verdict = verdict.compose(Verdict::Ask);
                     reasons.push(CanonReason::new(
                         "mcp",

@@ -107,6 +107,18 @@ verdict = "deny"
 
 Tools are named `upstream__tool`. You can also set spend caps and time-based rules, such as asking after the tenth email in five minutes. See [`packs/`](./packs) for five starter configs and the [rules docs](https://icy.run/docs/rules/) for the rest.
 
+### Agents that start other agents
+
+Give each worker its own key and name the agent that starts it:
+
+```toml
+[agents.tester]
+token_sha256 = "..."
+parent = "release-lead"
+```
+
+A worker can never do more than its parent. Each call is checked against both sets of rules, and the stricter answer wins.
+
 ## Answer asks
 
 Pick where your questions go. Until you connect one of these, **every ask is denied**, and so is any ask that nobody answers in time.
@@ -166,7 +178,9 @@ icy freeze      # the next call from every agent is denied
 icy unfreeze
 ```
 
-Add `--scope agent --target claude-code` to freeze one agent.
+Add `--scope agent --target claude-code` to freeze one agent and any agent it started.
+
+If a tool is stuck or doing damage, `icy freeze --hard` freezes every agent and also ends the local tool servers and everything they started. `icy unfreeze` starts them again. Remote servers run elsewhere, so icy can only stop sending them calls.
 
 ## What icy checks
 
@@ -178,11 +192,11 @@ Each call goes through these steps, and the strictest answer wins. An error or a
 4. **Your rules.** They compile to [Cedar](https://www.cedarpolicy.com) policies, along with your spend caps.
 5. **What the session has seen.** If it has read both something sensitive and something untrusted, sending data out becomes an ask.
 6. **Approval**, when the answer is ask.
-7. **The log.** Each decision becomes a row in a SQLite file on your machine.
+7. **The log.** Each decision becomes a row in a SQLite file on your machine. Before a call is sent, icy records that it started and which rules applied. If that can't be written, the call isn't sent. Afterwards icy adds the result: succeeded, failed, or unknown if no answer came back.
 
 ## What icy doesn't do
 
-- **It only sees calls sent through it.** An agent's built-in shell and file tools go around MCP. `icy hook` can cover them, but in 0.1.0 it blocks every shell command, including ones your rules allow.
+- **It only sees calls sent through it.** An agent's built-in shell and file tools go around MCP. Add [`icy hook`](./examples/claude-code-hook.md) to cover them: it follows your rules and asks you when a rule or a risky command calls for it.
 - **It isn't a sandbox for your agent.** A process running as your user can read the same files icy can. Run agents you don't trust as a separate user or in a VM.
 - **It doesn't stop prompt injection.** An agent can still be fooled by what it reads. icy limits what it can do next.
 - **It doesn't track model spend.** Spend caps cover payments made through tools, not tokens.
@@ -194,7 +208,8 @@ Each call goes through these steps, and the strictest answer wins. An error or a
 | `icy init` | Write a starter `icy.toml` and print an agent key |
 | `icy up` | Check the rules and start the gateway on `127.0.0.1:8737` |
 | `icy freeze` / `icy unfreeze` | Stop or resume every agent, or one of them |
-| `icy log local` | Show recent decisions |
+| `icy hook` | Check a built-in tool call from Claude Code, Cursor or Hermes |
+| `icy log local` | Show recent decisions and results |
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
 | `icy pin refresh` | Accept changed tool descriptions |

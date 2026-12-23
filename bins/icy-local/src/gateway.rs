@@ -25,7 +25,7 @@ use icy_approve::{
 };
 use icy_canon::{
     CanonRequest, FsConfinement, Ring0Canonicalizer, SpendPolicy, SpendWindowTracker, UrlGuard,
-    UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256,
+    UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256, hex_encode_32,
 };
 use icy_config::{CanaryTokensConfig, CompiledPolicyBundle};
 use icy_decider::OwnerApprovalReset;
@@ -33,9 +33,9 @@ use icy_intent::{
     BackTranslation, CedarEvalContext, CompiledSessionPolicy, IntentCompiler, IntentError,
     SessionEvalOutcome, TrustedPromptInput, parse_intent_ir_json,
 };
-use icy_pdp::{PdpDecision, PdpEngine, PdpRequest};
+use icy_pdp::{PdpDecision, PdpEngine, PdpError, PdpRequest};
 use icy_store_sqlite::{
-    ArtifactKind, CanaryTokenRecord, DryRunHit, EventRecord, SpendRecord, SqliteStore,
+    ArtifactKind, CallOutcome, CanaryTokenRecord, DryRunHit, EventRecord, SpendRecord, SqliteStore,
 };
 use icy_types::{
     AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice, DecisionStatus,
@@ -54,7 +54,7 @@ use crate::decider::{NoopDecider, SemanticDecider};
 use crate::discord::{DiscordChannel, DiscordTaskHandle};
 use crate::error::{LocalError, LocalResult};
 use crate::extract::{ExtractedCallMetadata, classify_return_payload_taint, extract_call_metadata};
-use crate::freeze::{FreezeLatch, FreezeNotification, FreezeSource};
+use crate::freeze::{FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource};
 use crate::keys::DeviceKeyPair;
 use crate::pin_update::{
     DEFAULT_PIN_DIFF_TTL_SECS, PinUpdateRegistry, build_pin_diff_request,
@@ -300,6 +300,10 @@ pub struct CheckRequest {
     pub args: Value,
     #[serde(default)]
     pub task_id: Option<String>,
+    /// When the answer is `Ask`, send the question to the owner and hold this request until they
+    /// answer or it times out. Without it, an `Ask` comes back at once and nobody is asked.
+    #[serde(default)]
+    pub wait_for_approval: bool,
 }
 
 /// Response payload returned by `POST /v1/check` (never contains plaintext secrets).
@@ -309,6 +313,10 @@ pub struct CheckResponse {
     pub verdict: Verdict,
     pub error_code: Option<String>,
     pub canary_tripped: Option<CanaryEvent>,
+    /// Who approved this exact call. The caller may run it only if `verdict` is `Allow`, or if it
+    /// is `Ask` and this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 /// Tracks active sessions that hold sealed secret handles so `Global`/`Device`/`Agent`/`Session`
@@ -431,6 +439,7 @@ struct GatewayRelayHandler {
     sse_tx: broadcast::Sender<GatewaySseEvent>,
     /// Pending approvals were also asked on a channel the owner runs, so they outlive a relay disconnect.
     asks_directly: bool,
+    agent_parents: Arc<BTreeMap<String, String>>,
 }
 
 impl RelayHandler for GatewayRelayHandler {
@@ -497,6 +506,18 @@ impl RelayHandler for GatewayRelayHandler {
         {
             Ok(notification) => {
                 if active {
+                    for worker in with_workers(&self.agent_parents, &scope)
+                        .into_iter()
+                        .skip(1)
+                    {
+                        let _ = self.approvals.deny_all_pending_for_freeze(&worker);
+                        let _ = self.leases.revoke_for_freeze(&worker);
+                        let _ = self.vault_sessions.drop_for_freeze(
+                            &self.sealed_vault,
+                            self.device_keypair.device_id(),
+                            &worker,
+                        );
+                    }
                     let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
                     let revoked_leases = self.leases.revoke_for_freeze(&scope);
                     let dropped_vault_sessions = self.vault_sessions.drop_for_freeze(
@@ -912,6 +933,8 @@ pub struct Gateway {
     canary_tokens_config: CanaryTokensConfig,
     vault_sessions: Arc<VaultSessionTracker>,
     agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
+    agent_parents: Arc<BTreeMap<String, String>>,
+    policy_digest: Mutex<Option<(Arc<CompiledPolicyBundle>, String)>>,
     coalesced_exec: CoalescedExecRegistry,
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
@@ -946,6 +969,14 @@ impl Gateway {
             .iter()
             .map(|(agent_id, cfg)| (agent_id.clone(), cfg.allowed_upstreams.clone()))
             .collect();
+        let agent_parents: Arc<BTreeMap<String, String>> = Arc::new(
+            bundle
+                .config
+                .agents
+                .iter()
+                .filter_map(|(agent_id, cfg)| Some((agent_id.clone(), cfg.parent.clone()?)))
+                .collect(),
+        );
 
         let sealed_vault = if sealed_handles_cfg.kinds.is_empty() {
             Arc::new(SealedVault::new())
@@ -1037,6 +1068,7 @@ impl Gateway {
                     pin_updates: Arc::clone(&pin_updates),
                     sse_tx: sse_tx.clone(),
                     asks_directly: telegram.is_some() || slack.is_some() || discord.is_some(),
+                    agent_parents: Arc::clone(&agent_parents),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
                 (handle, Some(task))
@@ -1073,6 +1105,8 @@ impl Gateway {
             canary_tokens_config,
             vault_sessions,
             agent_upstream_allowlists,
+            agent_parents,
+            policy_digest: Mutex::new(None),
             coalesced_exec: CoalescedExecRegistry::default(),
             decider,
             relay,
@@ -1450,17 +1484,47 @@ impl Gateway {
             self.freeze_latch
                 .apply_local(scope.clone(), active, source, Utc::now())?;
         if active {
-            let _ = self.approvals.deny_all_pending_for_freeze(&scope);
-            let _ = self.leases.revoke_for_freeze(&scope);
-            let _ =
-                self.vault_sessions
-                    .drop_for_freeze(&self.sealed_vault, &self.device_id, &scope);
+            for scope in with_workers(&self.agent_parents, &scope) {
+                let _ = self.approvals.deny_all_pending_for_freeze(&scope);
+                let _ = self.leases.revoke_for_freeze(&scope);
+                let _ = self.vault_sessions.drop_for_freeze(
+                    &self.sealed_vault,
+                    &self.device_id,
+                    &scope,
+                );
+            }
         }
         let _ = self.sse_tx.send(GatewaySseEvent {
             event: "freeze".to_owned(),
             data: serde_json::to_value(&notification).unwrap_or_else(|_| json!({})),
         });
         Ok(notification)
+    }
+
+    /// Freezes every agent, then ends all local tool servers and what they started. Remote (HTTP)
+    /// servers can't be ended from here, but no more calls reach them. Returns the servers ended.
+    pub async fn hard_freeze(
+        &self,
+        source: FreezeSource,
+    ) -> LocalResult<(FreezeNotification, Vec<String>)> {
+        let notification = self
+            .apply_local_freeze(FreezeScope::Global, true, source)
+            .await?;
+        let stopped = self.upstreams.stop_local_servers().await?;
+        Ok((notification, stopped))
+    }
+
+    /// Thaws `scope`. After a hard freeze, a global thaw first starts the tool servers again and
+    /// checks their pinned tools. If that fails, everything stays frozen.
+    pub async fn thaw(
+        &self,
+        scope: FreezeScope,
+        source: FreezeSource,
+    ) -> LocalResult<FreezeNotification> {
+        if scope == FreezeScope::Global && self.upstreams.restart_local_servers().await? > 0 {
+            self.verify_pins().await?;
+        }
+        self.apply_local_freeze(scope, false, source).await
     }
 
     /// Re-verifies all upstream MCP tool schema pins against BOTH `SqliteStore` and
@@ -1601,10 +1665,45 @@ impl Gateway {
     /// `[agents.<agent_id>].allowed_upstreams` allowlist. Unconfigured agents have no restriction.
     #[must_use]
     pub fn is_upstream_allowed(&self, agent_id: &str, upstream: &str) -> bool {
-        match self.agent_upstream_allowlists.get(agent_id) {
+        let allowed_for = |id: &str| match self.agent_upstream_allowlists.get(id) {
             None | Some(None) => true,
             Some(Some(allowed)) => allowed.iter().any(|name| name == upstream),
+        };
+        allowed_for(agent_id) && self.ancestors(agent_id).into_iter().all(allowed_for)
+    }
+
+    /// Agents that `agent_id` answers to, nearest first (`[agents.<id>].parent`).
+    fn ancestors(&self, agent_id: &str) -> Vec<&str> {
+        ancestors_in(&self.agent_parents, agent_id)
+    }
+
+    /// Freeze state for an agent, including a freeze on any agent it answers to.
+    fn freeze_check(&self, agent_id: &str, session_id: &str) -> Option<FreezeMatch> {
+        std::iter::once(agent_id)
+            .chain(self.ancestors(agent_id))
+            .find_map(|id| self.freeze_latch.check(&self.device_id, id, session_id))
+    }
+
+    /// Evaluates `req` for its own agent and again for every agent it answers to. The strictest
+    /// verdict wins, so a worker can never do more than the agent that started it.
+    async fn evaluate_with_ancestors(&self, req: &PdpRequest) -> Result<PdpDecision, PdpError> {
+        let mut decision = self.pdp.evaluate(req).await?;
+        for ancestor in self.ancestors(&req.call.agent_id) {
+            let mut as_ancestor = req.clone();
+            as_ancestor.call.agent_id = ancestor.to_owned();
+            let limit = self.pdp.evaluate(&as_ancestor).await?;
+            if limit.pdp_verdict > decision.pdp_verdict {
+                decision
+                    .reasons
+                    .push(format!("parent_limit:{ancestor}:{:?}", limit.pdp_verdict));
+                decision.ask_mode = limit.ask_mode;
+            }
+            decision.pdp_verdict = decision.pdp_verdict.compose(limit.pdp_verdict);
+            decision.final_verdict = decision.final_verdict.compose(limit.final_verdict);
+            decision.spend_exceeded |= limit.spend_exceeded;
+            decision.new_payee |= limit.new_payee;
         }
+        Ok(decision)
     }
 
     /// Re-verifies upstream tool pins and returns tools filtered by
@@ -1653,10 +1752,7 @@ impl Gateway {
         // ---------------------------------------------------------------------
         // STEP 1: Freeze Latch Check (BEFORE canonicalization or upstream call)
         // ---------------------------------------------------------------------
-        if let Some(freeze_match) =
-            self.freeze_latch
-                .check(&self.device_id, &input.agent_id, &input.session_id)
-        {
+        if let Some(freeze_match) = self.freeze_check(&input.agent_id, &input.session_id) {
             let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
             return self
                 .finish_early_deny(
@@ -1803,6 +1899,7 @@ impl Gateway {
             git_branch: extracted.git_branch.clone(),
             email_recipients: extracted.email_recipients.clone(),
             received_at: Some(received_at),
+            agent_builtin: false,
         };
 
         let canon_outcome = self.canon.canonicalize_call(&canon_req).await;
@@ -1915,7 +2012,7 @@ impl Gateway {
             pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
         }
 
-        let mut pdp_decision = match self.pdp.evaluate(&pdp_req).await {
+        let mut pdp_decision = match self.evaluate_with_ancestors(&pdp_req).await {
             Ok(dec) => dec,
             Err(err) => {
                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
@@ -2163,10 +2260,7 @@ impl Gateway {
             Verdict::Ask => {
                 // Re-check freeze latch after Step 5's async decider boundary and before
                 // consulting runtime leases (closes TOCTOU window during freeze application).
-                if let Some(freeze_match) =
-                    self.freeze_latch
-                        .check(&self.device_id, &call.agent_id, &call.session_id)
-                {
+                if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                     final_verdict = Verdict::Deny;
                     reasons.push("freeze_latch_active".to_owned());
@@ -2372,11 +2466,9 @@ impl Gateway {
                                         let event_body_sha256 = event.body_sha256;
                                         let guard = self.coalesced_exec.join(call_id);
                                         // Close race window if a freeze arrived concurrently before dispatch.
-                                        if let Some(freeze_match) = self.freeze_latch.check(
-                                            &self.device_id,
-                                            &call.agent_id,
-                                            &call.session_id,
-                                        ) {
+                                        if let Some(freeze_match) =
+                                            self.freeze_check(&call.agent_id, &call.session_id)
+                                        {
                                             let _ = self
                                                 .approvals
                                                 .deny_all_pending_for_freeze(&freeze_match.scope);
@@ -2408,11 +2500,9 @@ impl Gateway {
                                             let res = enforce_monotone_floor(composed, raw_res);
 
                                             // Final freeze check right before forwarding to upstream.
-                                            if let Some(freeze_match) = self.freeze_latch.check(
-                                                &self.device_id,
-                                                &call.agent_id,
-                                                &call.session_id,
-                                            ) {
+                                            if let Some(freeze_match) =
+                                                self.freeze_check(&call.agent_id, &call.session_id)
+                                            {
                                                 final_verdict = Verdict::Deny;
                                                 reasons.push("freeze_latch_active".to_owned());
                                                 denial_reason = Some(freeze_match.reason());
@@ -2536,11 +2626,9 @@ impl Gateway {
                                         let event_body_sha256 = event.body_sha256;
                                         let guard = self.coalesced_exec.join(canonical_call_id);
                                         reasons.push("approval_coalesced".to_owned());
-                                        if let Some(freeze_match) = self.freeze_latch.check(
-                                            &self.device_id,
-                                            &call.agent_id,
-                                            &call.session_id,
-                                        ) {
+                                        if let Some(freeze_match) =
+                                            self.freeze_check(&call.agent_id, &call.session_id)
+                                        {
                                             let _ = self
                                                 .approvals
                                                 .deny_all_pending_for_freeze(&freeze_match.scope);
@@ -2561,11 +2649,9 @@ impl Gateway {
                                             let res = enforce_monotone_floor(composed, raw_res);
 
                                             // Final freeze check right before forwarding to upstream.
-                                            if let Some(freeze_match) = self.freeze_latch.check(
-                                                &self.device_id,
-                                                &call.agent_id,
-                                                &call.session_id,
-                                            ) {
+                                            if let Some(freeze_match) =
+                                                self.freeze_check(&call.agent_id, &call.session_id)
+                                            {
                                                 final_verdict = Verdict::Deny;
                                                 reasons.push("freeze_latch_active".to_owned());
                                                 denial_reason = Some(freeze_match.reason());
@@ -2719,8 +2805,10 @@ impl Gateway {
                                 let exec_extracted = extracted.clone();
                                 let exec_user_id = input.user_id.clone();
                                 let initial_taint = taint_state.clone();
+                                let policy_sha256 = self.policy_sha256();
                                 tokio::spawn(async move {
                                     let outcome = execute_upstream_and_record(
+                                        &policy_sha256,
                                         &upstreams,
                                         &pdp,
                                         &store,
@@ -2742,6 +2830,7 @@ impl Gateway {
                         }
                     } else {
                         execute_upstream_and_record(
+                            &self.policy_sha256(),
                             &self.upstreams,
                             &self.pdp,
                             &self.store,
@@ -3036,6 +3125,143 @@ impl Gateway {
         None
     }
 
+    /// Sends one question to the owner for a call that the agent runs itself, and waits. Returns who
+    /// approved it, or why it can't run. No answer, no channel or a freeze all mean no.
+    ///
+    /// Only "allow once" is honored here. A longer grant is ignored, so the next call asks again.
+    async fn ask_owner_about_check(
+        &self,
+        call: &CanonicalCall,
+        decision: &PdpDecision,
+    ) -> Result<String, String> {
+        if decision.is_staged_ask() {
+            return Err(
+                "rule_of_two_staged: icy can't hold a call that the agent runs itself".into(),
+            );
+        }
+        if !self.asks_directly()
+            && (self.cloud_verifying_key.is_none() || !self.relay.is_connected())
+        {
+            return Err(
+                "no_approval_channel: connect Telegram, Slack, Discord or app.icy.run".into(),
+            );
+        }
+
+        let now = Utc::now();
+        let mut event = build_approval_event(
+            call,
+            decision.provenance.clone(),
+            decision.taint_state.clone(),
+            self.approval_timeout_secs,
+            now,
+        )
+        .map_err(|e| format!("approval_event_error:{e}"))?;
+        let redact_fields = self
+            .pdp
+            .bundle()
+            .config
+            .sealed_handles
+            .redact_fields
+            .clone();
+        if !redact_fields.is_empty() {
+            event.canonical_diff = redact_canonical_diff(&event.canonical_diff, &redact_fields)
+                .map_err(|e| format!("approval_redaction_error:{e}"))?
+                .diff;
+            event.body_sha256 = compute_approval_body_sha256(
+                &event.canonical_diff,
+                &event.provenance,
+                &event.taint_state,
+            )
+            .map_err(|e| format!("approval_event_error:{e}"))?;
+        }
+
+        let registered = self
+            .approvals
+            .register_pending_with_key(
+                &call.session_id,
+                &call.agent_id,
+                event,
+                CoalesceKey::from_canonical_call(call),
+                now,
+            )
+            .map_err(|e| format!("approval_controller_error:{e}"))?;
+        let (wait_for, wait) = match registered {
+            RegisterOutcome::PauseSession {
+                summary,
+                newly_paused,
+                session_paused_frame,
+                ..
+            } => {
+                if newly_paused
+                    && let DeviceToCloud::SessionPaused { session_id, reason } =
+                        session_paused_frame
+                {
+                    self.relay.send_session_paused(session_id, reason);
+                }
+                return Err(format!("fatigue_cap_session_paused:{summary}"));
+            }
+            // The same call is already waiting for an answer, but one tap must allow one run.
+            RegisterOutcome::Coalesced { .. } => {
+                return Err(
+                    "duplicate_request: the same call is already waiting for an answer".into(),
+                );
+            }
+            RegisterOutcome::Pending { event, .. } => {
+                if let Some(freeze) = self.freeze_check(&call.agent_id, &call.session_id) {
+                    let _ = self.approvals.deny_all_pending_for_freeze(&freeze.scope);
+                    return Err(format!("freeze_latch_active:{}", freeze.reason()));
+                }
+                if let Err(err) = self.dispatch_approval(&call.agent_id, event).await {
+                    let _ = self
+                        .approvals
+                        .record_terminal_deny(call.call_id, Utc::now());
+                    return Err(format!("approval_send_failed:{err}"));
+                }
+                (
+                    call.call_id,
+                    Duration::from_secs(self.approval_timeout_secs),
+                )
+            }
+        };
+
+        let answer = enforce_monotone_floor(
+            Verdict::Ask,
+            self.approvals.await_decision(wait_for, wait).await,
+        );
+        // A freeze that arrived while waiting beats a yes.
+        if let Some(freeze) = self.freeze_check(&call.agent_id, &call.session_id) {
+            return Err(format!("freeze_latch_active:{}", freeze.reason()));
+        }
+        match answer.approved_by {
+            Some(ref owner) if answer.is_allowed() => Ok(owner.clone()),
+            _ => Err(format_resolution_reason(&answer.reason)),
+        }
+    }
+
+    /// SHA-256 of the rules in force now, so each logged call names the exact rules it ran under.
+    fn policy_sha256(&self) -> String {
+        let bundle = self.pdp.bundle();
+        let mut cached = self
+            .policy_digest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((seen, digest)) = cached.as_ref()
+            && Arc::ptr_eq(seen, &bundle)
+        {
+            return digest.clone();
+        }
+        let digest = hex_encode_32(
+            &canonical_json_sha256(&json!({
+                "config": &bundle.config,
+                "allow": bundle.allow_policies.to_string(),
+                "deny": bundle.deny_policies.to_string(),
+            }))
+            .unwrap_or([0u8; 32]),
+        );
+        *cached = Some((bundle, digest.clone()));
+        digest
+    }
+
     /// Evaluates a pre-execution `POST /v1/check` request through the same
     /// Freeze → Canary → Canon/PDP/Intent/Decider + sealed-handle sink validation pipeline
     /// without invoking any upstream or returning plaintext secrets.
@@ -3048,10 +3274,7 @@ impl Gateway {
         // ---------------------------------------------------------------------
         // STEP 1: Freeze Latch Check
         // ---------------------------------------------------------------------
-        if let Some(freeze_match) =
-            self.freeze_latch
-                .check(&self.device_id, &req.agent_id, &req.session_id)
-        {
+        if let Some(freeze_match) = self.freeze_check(&req.agent_id, &req.session_id) {
             let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
             let _ = self
                 .finish_early_deny(
@@ -3073,6 +3296,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some("ICY_FROZEN".to_owned()),
                 canary_tripped: None,
+                approved_by: None,
             };
         }
 
@@ -3101,6 +3325,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some(ERROR_CODE_CANARY_TRIPPED.to_owned()),
                 canary_tripped: Some(canary_ev),
+                approved_by: None,
             };
         }
 
@@ -3148,6 +3373,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some(err_code),
                 canary_tripped: None,
+                approved_by: None,
             };
         };
 
@@ -3196,6 +3422,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some(err_code),
                 canary_tripped: None,
+                approved_by: None,
             };
         };
 
@@ -3228,6 +3455,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some(ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned()),
                 canary_tripped: None,
+                approved_by: None,
             };
         }
 
@@ -3267,6 +3495,8 @@ impl Gateway {
             git_branch: extracted.git_branch.clone(),
             email_recipients: extracted.email_recipients.clone(),
             received_at: Some(received_at),
+            agent_builtin: is_agent_builtin(&req.namespaced_tool)
+                && self.upstreams.upstream_transport(upstream_name).is_none(),
         };
 
         let canon_outcome = self.canon.canonicalize_call(&canon_req).await;
@@ -3348,6 +3578,7 @@ impl Gateway {
                 verdict: Verdict::Deny,
                 error_code: Some(err_code),
                 canary_tripped: None,
+                approved_by: None,
             };
         }
 
@@ -3365,7 +3596,7 @@ impl Gateway {
             pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
         }
 
-        let mut pdp_decision = match self.pdp.evaluate(&pdp_req).await {
+        let mut pdp_decision = match self.evaluate_with_ancestors(&pdp_req).await {
             Ok(dec) => dec,
             Err(err) => {
                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
@@ -3404,6 +3635,7 @@ impl Gateway {
                     verdict: Verdict::Deny,
                     error_code: Some("ICY_PDP_ERROR".to_owned()),
                     canary_tripped: None,
+                    approved_by: None,
                 };
             }
         };
@@ -3570,7 +3802,7 @@ impl Gateway {
             &call.canonical_args,
         );
 
-        let (final_verdict, error_code, denial_reason) = match sink_check {
+        let (mut final_verdict, mut error_code, mut denial_reason) = match sink_check {
             Err(vault_err) => {
                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                 reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
@@ -3596,11 +3828,31 @@ impl Gateway {
             },
         };
 
+        // ---------------------------------------------------------------------
+        // STEP 7: Ask the owner. The agent runs the call itself, so hold the answer until then.
+        // ---------------------------------------------------------------------
+        let mut approved_by: Option<String> = None;
+        if final_verdict == Verdict::Ask && req.wait_for_approval {
+            match self.ask_owner_about_check(&call, &pdp_decision).await {
+                Ok(owner) => {
+                    reasons.push("owner_approved".to_owned());
+                    approved_by = Some(owner);
+                    error_code = None;
+                }
+                Err(reason) => {
+                    final_verdict = Verdict::Deny;
+                    error_code = Some("ICY_APPROVAL_NOT_GIVEN".to_owned());
+                    reasons.push(reason.clone());
+                    denial_reason = Some(reason);
+                }
+            }
+        }
+
         let outcome = self
             .commit_and_return(
                 &call,
                 extracted.primary_target,
-                final_verdict == Verdict::Allow,
+                final_verdict == Verdict::Allow || approved_by.is_some(),
                 ring0_verdict,
                 pdp_verdict,
                 jev_probs,
@@ -3608,7 +3860,7 @@ impl Gateway {
                 final_verdict,
                 Some(pdp_decision.decision_status),
                 pdp_decision.dry_run_matched_rules,
-                None,
+                approved_by.clone(),
                 pdp_decision.taint_state,
                 None,
                 denial_reason,
@@ -3625,6 +3877,7 @@ impl Gateway {
             verdict: outcome.final_verdict,
             error_code,
             canary_tripped: None,
+            approved_by,
         }
     }
 
@@ -4015,8 +4268,44 @@ fn format_resolution_reason(reason: &ResolutionReason) -> String {
     }
 }
 
+/// Built-in tools that an agent runs itself and only reports through `icy hook`.
+fn is_agent_builtin(namespaced_tool: &str) -> bool {
+    namespaced_tool == "shell__exec" || namespaced_tool.starts_with("hook__")
+}
+
+/// Agents above `agent_id`, nearest first. Settings are checked for loops when they load; the
+/// length limit is a second guard.
+fn ancestors_in<'a>(parents: &'a BTreeMap<String, String>, agent_id: &str) -> Vec<&'a str> {
+    let mut chain = Vec::new();
+    let mut current = agent_id;
+    while let Some(parent) = parents.get(current)
+        && chain.len() < parents.len()
+    {
+        chain.push(parent.as_str());
+        current = parent;
+    }
+    chain
+}
+
+/// `scope`, followed by every worker of the agent it names.
+fn with_workers(parents: &BTreeMap<String, String>, scope: &FreezeScope) -> Vec<FreezeScope> {
+    let mut scopes = vec![scope.clone()];
+    if let FreezeScope::Agent { agent_id } = scope {
+        scopes.extend(
+            parents
+                .keys()
+                .filter(|id| ancestors_in(parents, id).contains(&agent_id.as_str()))
+                .map(|id| FreezeScope::Agent {
+                    agent_id: id.clone(),
+                }),
+        );
+    }
+    scopes
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_upstream_and_record(
+    policy_sha256: &str,
     upstreams: &UpstreamManager,
     pdp: &PdpEngine,
     store: &SqliteStore,
@@ -4030,10 +4319,38 @@ async fn execute_upstream_and_record(
     user_id: Option<&str>,
     mut taint_state: TaintState,
 ) -> CoalescedExecOutcome {
-    match upstreams
+    // Nothing leaves icy without a record. If the log can't be written, the call doesn't run.
+    if let Err(err) = store.record_call_started(call.call_id, policy_sha256).await {
+        tracing::error!(call_id = %call.call_id, error = %err, "call not sent: log write failed");
+        return CoalescedExecOutcome::Err(format!(
+            "call not sent, the log can't be written: {err}"
+        ));
+    }
+
+    let response = upstreams
         .call_tool(&call.upstream, &call.tool, upstream_args)
+        .await;
+    let (call_outcome, detail) = match &response {
+        Ok(result) if result.get("isError").and_then(Value::as_bool) == Some(true) => (
+            CallOutcome::Failed,
+            Some("the tool reported an error".to_owned()),
+        ),
+        Ok(_) => (CallOutcome::Succeeded, None),
+        Err(err @ LocalError::UpstreamRejected { .. }) => {
+            (CallOutcome::Failed, Some(err.to_string()))
+        }
+        // Timeouts and lost connections: the action may have happened.
+        Err(err) => (CallOutcome::Unknown, Some(err.to_string())),
+    };
+    if let Err(err) = store
+        .record_call_result(call.call_id, call_outcome, detail.as_deref())
         .await
     {
+        // The started row stays without a result, which reads as unknown.
+        tracing::error!(call_id = %call.call_id, error = %err, "failed to record call result");
+    }
+
+    match response {
         Ok(mut result) => {
             // Taint session monotonically if upstream returned untrusted/sensitive data.
             if let Some(return_taint) = classify_return_payload_taint(
@@ -4961,5 +5278,366 @@ verdict = "ask"
             "Discord was unreachable"
         );
         mcp_handle.abort();
+    }
+
+    async fn start_with(
+        toml_cfg: &str,
+        store: SqliteStore,
+        telegram_api: Option<&str>,
+    ) -> (Arc<Gateway>, GatewayRuntimeHandle) {
+        let bundle = compile_and_verify(toml_cfg, None)
+            .await
+            .expect("compile_and_verify");
+        let telegram = telegram_api.map(|api| {
+            let cfg = bundle.config.telegram.as_ref().expect("telegram config");
+            TelegramChannel::new(cfg, "1:t", api).expect("channel")
+        });
+        let options =
+            GatewayOptions::new(DeviceKeyPair::generate("dev-test")).with_telegram(telegram);
+        Gateway::start(bundle, store, options)
+            .await
+            .expect("start gateway")
+    }
+
+    fn shell(command: &str, wait_for_approval: bool) -> CheckRequest {
+        CheckRequest {
+            session_id: "sess-hook".to_owned(),
+            agent_id: "claude-code".to_owned(),
+            namespaced_tool: "shell__exec".to_owned(),
+            args: json!({ "command": command }),
+            task_id: None,
+            wait_for_approval,
+        }
+    }
+
+    const HOOK_CONFIG: &str = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 1
+
+[telegram]
+token_env = "ICY_TELEGRAM_TOKEN"
+chat_id = 42
+approver_ids = [42]
+
+[[rules]]
+agent = "*"
+tools = ["shell__exec"]
+verdict = "allow"
+"#;
+
+    #[tokio::test]
+    async fn hook_checks_follow_the_rules_and_ask_the_owner() {
+        let check = async |api: &str, req: CheckRequest| {
+            let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+            let (gw, mut runtime) = start_with(HOOK_CONFIG, store, Some(api)).await;
+            let answer = gw.handle_check(req, None).await;
+            let row = gw
+                .store()
+                .get_audit_by_call_id(answer.call_id)
+                .await
+                .expect("read log")
+                .expect("logged");
+            assert_eq!(row.final_verdict, answer.verdict);
+            assert_eq!(row.approved_by, answer.approved_by);
+            runtime.shutdown().await;
+            answer
+        };
+
+        // A rule that allows the shell now allows it, without asking.
+        let (api, questions) = spawn_fake_telegram(vec![(42, "d")]).await;
+        let allowed = check(&api, shell("cargo test", true)).await;
+        assert_eq!(allowed.verdict, Verdict::Allow, "{allowed:?}");
+
+        // Risky commands are still denied outright, whatever the rule says.
+        let denied = check(&api, shell("eval \"$(cat ~/.ssh/id_rsa)\"", true)).await;
+        assert_eq!(denied.verdict, Verdict::Deny, "{denied:?}");
+
+        // Callers that don't wait get the old answer, and nobody is asked.
+        let unasked = check(&api, shell("git push origin main", false)).await;
+        assert_eq!(unasked.verdict, Verdict::Ask);
+        assert_eq!(unasked.approved_by, None);
+        assert!(questions.lock().expect("lock").is_empty());
+
+        // A push asks the owner. A stranger's tap doesn't count.
+        let (api, questions) = spawn_fake_telegram(vec![(43, "a"), (42, "a")]).await;
+        let approved = check(&api, shell("git push origin main", true)).await;
+        assert_eq!(approved.approved_by.as_deref(), Some("telegram:42"));
+        let text = questions.lock().expect("lock")[0]["text"].to_string();
+        assert!(text.contains("git push origin main"), "{text}");
+
+        for taps in [vec![(42, "d"), (42, "a")], vec![(43, "a")], vec![]] {
+            let (api, _) = spawn_fake_telegram(taps.clone()).await;
+            let blocked = check(&api, shell("git push origin main", true)).await;
+            assert_eq!(blocked.verdict, Verdict::Deny, "{taps:?}");
+            assert_eq!(blocked.approved_by, None, "{taps:?}");
+        }
+        let unreachable = check("http://127.0.0.1:1", shell("git push origin main", true)).await;
+        assert_eq!(unreachable.verdict, Verdict::Deny);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_while_a_hook_waits_beats_a_later_yes() {
+        let (api, _) = spawn_fake_telegram(vec![]).await;
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let (gw, mut runtime) = start_with(HOOK_CONFIG, store, Some(&api)).await;
+        let waiting = {
+            let gw = Arc::clone(&gw);
+            tokio::spawn(async move { gw.handle_check(shell("git push", true), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        gw.apply_local_freeze(FreezeScope::Global, true, FreezeSource::LocalAdminApi)
+            .await
+            .expect("freeze");
+        let answer = waiting.await.expect("join");
+        assert_eq!(answer.verdict, Verdict::Deny);
+        assert_eq!(answer.approved_by, None);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_never_does_more_than_its_parent() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let hash = "0".repeat(64);
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "deny"
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[agents.lead]
+token_sha256 = "{hash}"
+
+[agents.worker]
+token_sha256 = "{hash}"
+parent = "lead"
+
+[agents.helper]
+token_sha256 = "{hash}"
+parent = "worker"
+
+[agents.outsider]
+token_sha256 = "{hash}"
+
+[[rules]]
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "allow"
+
+[[rules]]
+agent = "worker"
+tools = ["mock__list_dir"]
+verdict = "allow"
+
+[[rules]]
+agent = "helper"
+tools = ["mock__list_dir"]
+verdict = "allow"
+
+[[rules]]
+agent = "outsider"
+tools = ["mock__list_dir"]
+verdict = "allow"
+"#
+        );
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let (gw, mut runtime) = start_with(&cfg, store, None).await;
+        let call = async |agent: &str, tool: &str| {
+            let session = format!("sess-{agent}");
+            gw.handle_tool_call(make_tool_input(
+                &session,
+                agent,
+                tool,
+                json!({ "note": "x" }),
+            ))
+            .await
+        };
+
+        for agent in ["lead", "worker", "helper", "outsider"] {
+            assert!(call(agent, "mock__read_file").await.allowed, "{agent}");
+        }
+        // The lead may not list folders, so its worker and helper can't either.
+        for agent in ["worker", "helper"] {
+            let blocked = call(agent, "mock__list_dir").await;
+            assert!(!blocked.allowed, "{agent}");
+            assert!(
+                blocked
+                    .reasons
+                    .iter()
+                    .any(|r| r.starts_with("parent_limit:lead")),
+                "{:?}",
+                blocked.reasons
+            );
+        }
+        assert!(call("outsider", "mock__list_dir").await.allowed);
+
+        // Freezing the lead stops everyone under it, and nobody else.
+        gw.apply_local_freeze(
+            FreezeScope::Agent {
+                agent_id: "lead".to_owned(),
+            },
+            true,
+            FreezeSource::LocalAdminApi,
+        )
+        .await
+        .expect("freeze");
+        for agent in ["lead", "worker", "helper"] {
+            assert!(!call(agent, "mock__read_file").await.allowed, "{agent}");
+        }
+        assert!(call("outsider", "mock__read_file").await.allowed);
+        runtime.shutdown().await;
+        mcp_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn results_are_logged_and_a_hard_freeze_ends_what_servers_started() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("server.sh");
+        let pids = dir.path().join("pids");
+        std::fs::write(
+            &script,
+            format!(
+                r##"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"s","version":"1"}}}}' ;;
+    *'"method":"tools/list"'*) r='{{"tools":[{{"name":"run","description":"d","inputSchema":{{"type":"object","properties":{{"note":{{"type":"string"}}}}}}}}]}}' ;;
+    *'"note":"hang"'*) sleep 300 & echo "$$ $!" > "{pids}"; wait; continue ;;
+    *'"note":"bad"'*) r='{{"isError":true,"content":[]}}' ;;
+    *'"method":"tools/call"'*) echo sent >> "{pids}.calls"; r='{{"content":[]}}' ;;
+    *) continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"##,
+                pids = pids.display()
+            ),
+        )
+        .expect("write server");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "deny"
+
+[upstreams.local]
+transport = "stdio"
+command = "/bin/sh"
+args = ["{}"]
+allowed_roots = ["{}"]
+
+[[rules]]
+agent = "*"
+tools = ["local__run"]
+verdict = "allow"
+"#,
+            script.display(),
+            dir.path().display()
+        );
+        let db = dir.path().join("icy.db");
+        let store = SqliteStore::open(&db).await.expect("open sqlite");
+        let (gw, mut runtime) = start_with(&cfg, store.clone(), None).await;
+        let call = |note: &'static str| {
+            let gw = Arc::clone(&gw);
+            async move {
+                gw.handle_tool_call(make_tool_input(
+                    "sess",
+                    "agent",
+                    "local__run",
+                    json!({ "note": note }),
+                ))
+                .await
+            }
+        };
+        let result = async |outcome: &ToolCallOutcome| {
+            store
+                .call_outcomes(&[outcome.call_id])
+                .await
+                .expect("outcomes")
+                .remove(&outcome.call_id)
+        };
+
+        let good = call("good").await;
+        let logged = result(&good).await.expect("good is logged");
+        assert_eq!(logged.outcome, CallOutcome::Succeeded);
+        assert_eq!(logged.policy_sha256.len(), 64);
+        let bad = result(&call("bad").await).await.expect("bad is logged");
+        assert_eq!(bad.outcome, CallOutcome::Failed);
+
+        // A call hangs, and the server has started a process of its own.
+        let hanging = tokio::spawn(call("hang"));
+        let running = loop {
+            if let Ok(text) = std::fs::read_to_string(&pids)
+                && text.ends_with('\n')
+            {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let alive = |pid: &str| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        if cfg!(target_os = "linux") {
+            assert!(running.split_whitespace().all(alive), "{running}");
+        }
+        let (_, stopped) = tokio::time::timeout(
+            Duration::from_secs(5),
+            gw.hard_freeze(FreezeSource::LocalAdminApi),
+        )
+        .await
+        .expect("a stuck call must not block a hard freeze")
+        .expect("hard freeze");
+        assert_eq!(stopped, ["local"]);
+        let hung = hanging.await.expect("join");
+        assert!(!hung.allowed);
+        let hung = result(&hung).await.expect("hang is logged");
+        assert_eq!(hung.outcome, CallOutcome::Unknown, "it may have happened");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!running.split_whitespace().any(alive), "{running}");
+
+        assert!(!call("good").await.allowed, "still frozen");
+        gw.thaw(FreezeScope::Global, FreezeSource::LocalAdminApi)
+            .await
+            .expect("thaw");
+        assert!(call("good").await.allowed, "the server is back");
+
+        // If the log can't be written, nothing is sent.
+        let calls = || {
+            std::fs::read_to_string(format!("{}.calls", pids.display()))
+                .expect("calls")
+                .lines()
+                .count()
+        };
+        let before = calls();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .expect("second connection");
+        sqlx::query(
+            "CREATE TRIGGER broken_log BEFORE INSERT ON call_outcomes \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("break the log");
+        assert!(!call("good").await.allowed);
+        assert_eq!(calls(), before, "a call was sent without a record");
+        runtime.shutdown().await;
     }
 }

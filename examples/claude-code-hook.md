@@ -1,65 +1,56 @@
-# Approve Claude Code's own tools with icy
+# Gate Claude Code's built-in tools with icy
 
-icy governs the MCP tools that go through it. Claude Code's built-in tools (its shell, file
-edits, web fetches) don't. A `PreToolUse` hook closes that gap: before Claude Code runs a
-tool, it calls `icy ask`, which sends the request to your phone and waits.
+icy governs the MCP tools that go through it. Claude Code's own tools (its shell, file edits, web
+fetches) don't. A `PreToolUse` hook closes that gap: before Claude Code runs a tool, it calls
+`icy hook`, which checks your rules.
 
-`icy ask` exits `0` when you approve and `2` when you deny, when nobody answers in time, or
-when the daemon can't be reached. Claude Code treats exit code `2` from a `PreToolUse` hook as
-"block this call" and shows the reason to the model.
+- **Allow:** the hook exits `0` and the tool runs.
+- **Ask:** icy sends the question to your phone and the hook waits. It exits `0` if you approve and
+  `2` if you say no, nobody answers in time, or no approval channel is connected.
+- **Deny:** the hook exits `2`. Claude Code blocks the call and shows the reason to the model.
+
+If icy isn't running, the hook exits `2`.
 
 ## Setup
 
-1. Run `icy daemon` with an approval adapter configured (see `icy.toml`).
-2. Make sure the agent exists: `icy agent add claude-code`.
-3. Add the hook to `~/.claude/settings.json` (all projects) or `.claude/settings.json`
-   (one project):
+1. Connect a way to answer asks, such as [your own Telegram bot](../README.md#answer-asks), then
+   start icy with `icy up`.
+2. Give the hook the agent's key: `export ICY_AGENT_TOKEN=...` in the shell that starts Claude Code.
+3. In `icy.toml`, take `shell__exec` out of the starter's `deny` rule, then allow it. Commands that
+   reach the network or delete files still ask, and dangerous ones are still denied:
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "icy ask --agent claude-code --summary -",
-            "timeout": 180
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+   ```toml
+   [[rules]]
+   agent = "claude-code"
+   tools = ["shell__exec"]
+   verdict = "allow"
+   ```
 
-`--summary -` reads the hook's JSON from stdin and turns it into one line, such as
-`Bash: git push origin main`. Long secrets in it are redacted before it leaves your machine.
+   Other built-in tools are named `hook__` plus the tool in lower case, such as `hook__write`. Files
+   can only be changed inside a folder that one of your `[upstreams]` lists in `allowed_roots`. With
+   no such folder, every file edit is denied.
+4. Add the hook to `~/.claude/settings.json` (all projects) or `.claude/settings.json` (one
+   project):
 
-Keep `timeout` (seconds) longer than `[approvals] timeout_seconds`, so icy decides, not
-Claude Code.
+   ```json
+   {
+     "hooks": {
+       "PreToolUse": [
+         {
+           "matcher": "Bash",
+           "hooks": [{ "type": "command", "command": "icy hook", "timeout": 180 }]
+         }
+       ]
+     }
+   }
+   ```
 
-## Choosing what to gate
+To cover file edits too, set `matcher` to `Bash|Write|Edit`.
 
-Asking about every shell command gets old fast. Match only the tools that act on the world,
-for example `"matcher": "Bash|Write|Edit"`, and let reads through. `icy freeze claude-code`
-blocks the hook's approvals too, so the kill switch covers both paths.
+Keep `timeout` (seconds) higher than `approval_timeout_secs` in `icy.toml` (120 by default), so icy
+ends the wait, not Claude Code.
 
-## Record without asking
+## Good to know
 
-To log every built-in tool call and its result without approvals (for example to collect real
-traffic for testing), use `icy observe`. It never blocks: if the daemon is down it exits `0`
-and the call runs normally.
-
-```json
-{
-  "hooks": {
-    "PreToolUse":  [{ "matcher": "*", "hooks": [{ "type": "command", "command": "icy observe --agent claude-code", "timeout": 5 }] }],
-    "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "icy observe --agent claude-code", "timeout": 5 }] }]
-  }
-}
-```
-
-Rows show up in `icy log` with the tool as `hook:<Tool>` and the decision `observed`. Previews
-are redacted the same way as MCP calls.
+- One tap allows one command. Longer approvals ("allow for this task") don't apply to hooks.
+- icy decides, but Claude Code runs the command, so `icy log local` can't show its result.

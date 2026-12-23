@@ -358,6 +358,16 @@ impl DiffRedactor {
             self.redact_args(&diff.namespaced_tool, &diff.canonical_args);
         let mut redacted = diff.clone();
         redacted.canonical_args = canonical_args;
+        if !redactions.is_empty() {
+            // These repeat values from the arguments. Keep the ones that are still shown there.
+            let args = &redacted.canonical_args;
+            redacted
+                .resolved_paths
+                .retain(|path| shows(args, &path.original));
+            redacted
+                .resolved_urls
+                .retain(|url| shows(args, &url.original));
+        }
         RedactedDiff {
             diff: redacted,
             redactions,
@@ -540,6 +550,20 @@ fn is_already_redacted(val: &Value) -> bool {
                 && map.get("sha256").and_then(Value::as_str).is_some()
         }
         _ => false,
+    }
+}
+
+/// Whether `text` appears as a whole word in what is left of the arguments.
+fn shows(value: &Value, text: &str) -> bool {
+    let joins = |c: char| c.is_alphanumeric() || "-_./\\".contains(c);
+    match value {
+        hidden if is_already_redacted(hidden) => false,
+        Value::String(shown) => shown.match_indices(text).any(|(at, _)| {
+            !shown[..at].ends_with(joins) && !shown[at + text.len()..].starts_with(joins)
+        }),
+        Value::Array(items) => items.iter().any(|item| shows(item, text)),
+        Value::Object(map) => map.values().any(|item| shows(item, text)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 

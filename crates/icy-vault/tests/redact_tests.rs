@@ -8,7 +8,7 @@
 //! - Deterministic `{{ICY_REF:redacted:<sha256_prefix>}}` tokens + `byte_len` & `sha256` previews
 //! - Composition with `SealedVault` and fail-closed invalid rule rejection.
 
-use icy_types::CanonicalDiff;
+use icy_types::{CanonicalDiff, CanonicalPath, CanonicalUrl};
 use icy_vault::{
     DiffRedactor, REDACTED_TOKEN_PREFIX, RedactionKey, RedactionMode, SealedVault, VaultError,
     redact_canonical_diff, redact_canonical_diff_with_vault,
@@ -89,6 +89,56 @@ fn redact_exact_tool_fields_zero_plaintext_leak_with_metadata() {
     );
     assert!(!serialized.contains("board merger memo"));
     assert!(serialized.contains(&expected_token));
+}
+
+#[test]
+fn hiding_a_path_or_address_hides_its_resolved_form_too() {
+    let path = |name: &str| CanonicalPath {
+        original: name.to_owned(),
+        canonical: format!("/work/{name}"),
+        root: "/work".to_owned(),
+        verified_beneath_root: true,
+    };
+    let url = |host: &str| CanonicalUrl {
+        original: format!("https://{host}/a"),
+        normalized: format!("https://{host}/a"),
+        scheme: "https".to_owned(),
+        host_ascii: host.to_owned(),
+        registrable_domain: Some(host.to_owned()),
+        port: 443,
+        resolved_ips: vec!["203.0.113.9".to_owned()],
+    };
+    let mut diff = sample_diff(
+        "files",
+        "sync",
+        json!({
+            "from": "shown.txt",
+            "to": "private-name.txt",
+            "source": "https://shown.example/a",
+            "hook": { "url": "https://private.example/a" }
+        }),
+    );
+    diff.resolved_paths = vec![path("shown.txt"), path("private-name.txt")];
+    diff.resolved_urls = vec![url("shown.example"), url("private.example")];
+
+    let rules = ["files__sync.to".to_owned(), "files__sync.hook".to_owned()];
+    let hidden = redact_canonical_diff(&diff, &rules, &key())
+        .expect("redact")
+        .diff;
+    let text = serde_json::to_string(&hidden).expect("serialize");
+    assert!(!text.contains("private"), "{text}");
+    assert_eq!(hidden.resolved_paths, [path("shown.txt")]);
+    assert_eq!(hidden.resolved_urls, [url("shown.example")]);
+
+    // A hidden name that is part of a visible word stays hidden.
+    let mut short = sample_diff("files", "sync", json!({ "from": "monkey", "to": "key" }));
+    short.resolved_paths = vec![path("key")];
+    let short = redact_canonical_diff(&short, &rules, &key()).expect("redact");
+    assert!(short.diff.resolved_paths.is_empty());
+
+    // With nothing to hide, nothing changes.
+    let same = redact_canonical_diff(&diff, &["other".to_owned()], &key()).expect("redact");
+    assert_eq!(same.diff, diff);
 }
 
 #[test]

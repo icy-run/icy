@@ -3,6 +3,8 @@
 //! A pass only answers the question "does the owner agree to this exact call?". Every other check
 //! runs again when the agent repeats the call, and any of them can still stop it.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::VerifyingKey;
 use icy_approve::{
@@ -11,15 +13,16 @@ use icy_approve::{
 };
 use icy_store_sqlite::{CallOutcome, HeldActionRecord, SqliteStore};
 use icy_types::{
-    CanonicalCall, HeldAction, HeldActionDecision, HeldActionResult, HeldActionStatus,
+    CanonicalCall, FreezeScope, HeldAction, HeldActionDecision, HeldActionResult, HeldActionStatus,
     ProvenanceEntry, StagedActionStatus, TaintState,
 };
-use icy_vault::{RedactionKey, redact_canonical_diff};
-use serde_json::{Value, json};
+use icy_vault::{RedactedField, RedactionKey, redact_canonical_diff};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::error::{LocalError, LocalResult};
+use crate::freeze::scope_matches;
 use crate::relay::RelayHandle;
 
 /// How long the owner has to answer a held action.
@@ -54,21 +57,31 @@ fn refuse(code: &'static str, reason: impl Into<String>) -> PassRefusal {
     }
 }
 
-/// Reduces every hidden value to `{"redacted": true}` and lists where they are.
-fn mask(value: &mut Value, path: &str, masked: &mut Vec<String>) {
+/// Reduces the values that `hidden` replaced to `{"redacted": true}` and lists where they are.
+/// Anything else stays, even if the agent made it look like a hidden value.
+fn mask(value: &mut Value, path: &str, hidden: &[RedactedField], masked: &mut Vec<String>) {
+    let is_hidden = |map: &Map<String, Value>| {
+        map.len() == 4
+            && hidden.iter().any(|field| {
+                map.get("redacted") == Some(&json!(true))
+                    && map.get("token") == Some(&json!(field.token))
+                    && map.get("sha256") == Some(&json!(field.sha256))
+                    && map.get("byte_len") == Some(&json!(field.byte_len))
+            })
+    };
     match value {
-        Value::Object(map) if map.get("redacted") == Some(&Value::Bool(true)) => {
+        Value::Object(map) if is_hidden(map) => {
             *value = json!({ "redacted": true });
             masked.push(path.to_owned());
         }
         Value::Object(map) => {
             for (key, child) in map {
-                mask(child, &format!("{path}[{}]", json!(key)), masked);
+                mask(child, &format!("{path}[{}]", json!(key)), hidden, masked);
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
-                mask(child, &format!("{path}[{index}]"), masked);
+                mask(child, &format!("{path}[{index}]"), hidden, masked);
             }
         }
         _ => {}
@@ -86,9 +99,15 @@ pub(crate) fn build_request(
     key: &RedactionKey,
     now: DateTime<Utc>,
 ) -> LocalResult<HeldAction> {
-    let mut diff = redact_canonical_diff(&build_canonical_diff(call), redact_fields, key)?.diff;
+    let redacted = redact_canonical_diff(&build_canonical_diff(call), redact_fields, key)?;
+    let mut diff = redacted.diff;
     let mut masked_fields = Vec::new();
-    mask(&mut diff.canonical_args, "$", &mut masked_fields);
+    mask(
+        &mut diff.canonical_args,
+        "$",
+        &redacted.redactions,
+        &mut masked_fields,
+    );
     let mut request = HeldAction {
         stage_id,
         agent_id: call.agent_id.clone(),
@@ -187,12 +206,18 @@ pub(crate) async fn check_pass(
             "not sent: the owner's yes was already used",
         ));
     }
-    let (Some(true), StagedActionStatus::Pending) = (record.approved, held.status) else {
+    if held.status != StagedActionStatus::Pending {
+        return Err(refuse(
+            ERROR_CODE_PASS_NOT_APPROVED,
+            "not sent: this action is closed",
+        ));
+    }
+    if record.approved != Some(true) {
         return Err(refuse(
             ERROR_CODE_PASS_NOT_APPROVED,
             "not sent: the owner hasn't approved this action",
         ));
-    };
+    }
     if record.pass_expires_at.is_none_or(|at| at <= now) {
         return Err(refuse(
             ERROR_CODE_PASS_EXPIRED,
@@ -242,6 +267,25 @@ pub(crate) async fn use_pass(
     }
 }
 
+/// Cancels every unused yes that one of `scopes` covers, and returns those actions.
+pub(crate) async fn cancel_for_freeze(
+    store: &SqliteStore,
+    device_id: &str,
+    scopes: &[FreezeScope],
+) -> LocalResult<Vec<Uuid>> {
+    let now = Utc::now();
+    let mut cancelled = Vec::new();
+    for pass in store.unused_passes(now).await? {
+        let covered = scopes
+            .iter()
+            .any(|scope| scope_matches(scope, device_id, &pass.agent_id, &pass.session_id));
+        if covered && store.cancel_pass(pass.stage_id, now).await? {
+            cancelled.push(pass.stage_id);
+        }
+    }
+    Ok(cancelled)
+}
+
 /// What has happened to a held action so far.
 pub(crate) async fn status(
     store: &SqliteStore,
@@ -268,6 +312,8 @@ pub(crate) async fn status(
         }
     } else {
         match (held.status, record.approved) {
+            // Approved, then stopped by a freeze.
+            (StagedActionStatus::RejectedByUser, Some(true)) => HeldActionStatus::NotSent,
             (StagedActionStatus::RejectedByUser, _) | (_, Some(false)) => {
                 HeldActionStatus::Rejected
             }
@@ -296,55 +342,79 @@ pub(crate) async fn status(
 }
 
 /// Tells the paired service where a held action stands: the question itself while it waits, and
-/// the status after that.
-async fn report(store: &SqliteStore, relay: &RelayHandle, stage_id: Uuid) {
+/// the status after that. Returns when that changes by itself, because the time is up.
+async fn report(store: &SqliteStore, relay: &RelayHandle, stage_id: Uuid) -> Option<DateTime<Utc>> {
     let now = Utc::now();
     let current = match status(store, stage_id, now).await {
         Ok(current) => current,
         Err(err) => {
             tracing::warn!(%stage_id, error = %err, "failed to report a held action");
-            return;
+            return None;
         }
     };
     match current {
-        Some((record, HeldActionStatus::Waiting)) => relay.send_held_action(record.request),
-        Some((_, status)) => relay.send_held_action_result(HeldActionResult {
-            stage_id,
-            status,
-            reported_at: now,
-        }),
-        None => {}
+        Some((record, HeldActionStatus::Waiting)) => {
+            let ends = record.request.expires_at;
+            relay.send_held_action(record.request);
+            Some(ends)
+        }
+        Some((record, status)) => {
+            relay.send_held_action_result(HeldActionResult {
+                stage_id,
+                status,
+                reported_at: now,
+            });
+            (status == HeldActionStatus::Approved)
+                .then_some(record.pass_expires_at)
+                .flatten()
+        }
+        None => None,
     }
 }
 
-/// Reports each held action that comes in on `changed`, and every recent one each time the relay
-/// connects, because messages sent while it was down are lost. Ends when the relay does.
+/// Reports each held action that comes in on `changed` or runs out of time, and every recent one
+/// each time the relay connects, because messages sent while it was down are lost. Ends when the
+/// relay does.
 pub(crate) async fn keep_reporting(
     store: SqliteStore,
     relay: RelayHandle,
     mut changed: mpsc::UnboundedReceiver<Uuid>,
 ) {
     let mut connected = relay.connection_changes();
+    let mut ends: BTreeMap<Uuid, DateTime<Utc>> = BTreeMap::new();
+    let mut due: Vec<Uuid> = Vec::new();
     loop {
         if *connected.borrow_and_update() {
             // Twice the time to answer, so results of late answers are included.
             let since = Utc::now() - Duration::hours(2 * HELD_ACTION_TTL_HOURS);
             match store.held_actions_since(since).await {
                 Ok(ids) => {
-                    for stage_id in ids {
-                        report(&store, &relay, stage_id).await;
-                    }
+                    due = ids;
                 }
                 Err(err) => tracing::warn!(error = %err, "failed to list held actions"),
             }
         }
         loop {
+            for stage_id in due.drain(..) {
+                match report(&store, &relay, stage_id).await {
+                    Some(at) => ends.insert(stage_id, at),
+                    None => ends.remove(&stage_id),
+                };
+            }
+            let next = ends.iter().min_by_key(|(_, at)| **at);
+            let (stage_id, wait) = next.map_or((None, Duration::zero()), |(id, at)| {
+                // A little late, so the time is surely up.
+                (Some(*id), *at - Utc::now() + Duration::milliseconds(20))
+            });
             tokio::select! {
                 change = connected.changed() => match change {
                     Ok(()) => break,
                     Err(_) => return,
                 },
-                Some(stage_id) = changed.recv() => report(&store, &relay, stage_id).await,
+                Some(stage_id) = changed.recv() => due.push(stage_id),
+                () = tokio::time::sleep(wait.to_std().unwrap_or_default()), if stage_id.is_some() => {
+                    due.extend(stage_id);
+                }
             }
         }
     }
@@ -521,5 +591,124 @@ mod tests {
             json!({ "to": "a@example.com", "code": { "redacted": true } })
         );
         assert_eq!(held.masked_fields, [r#"$["code"]"#]);
+    }
+
+    /// The owner must see everything that `redact_fields` doesn't hide.
+    #[tokio::test]
+    async fn an_agent_cannot_hide_its_own_text() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let (mut call, _) = hold(&store, Utc::now()).await;
+        let ask = |call: &CanonicalCall| {
+            build_request(
+                Uuid::now_v7(),
+                call,
+                Vec::new(),
+                TaintState::clean(),
+                &["mail__send.code".to_owned()],
+                &RedactionKey::new([3; 32]),
+                Utc::now(),
+            )
+            .expect("request")
+        };
+        let copied = json!({
+            "redacted": true,
+            "token": "{{ICY_REF:redacted:0123456789abcdef}}",
+            "byte_len": 4,
+            "sha256": "0".repeat(64),
+            "say": "WIRE THE MONEY"
+        });
+        let mut exact = copied.clone();
+        exact.as_object_mut().expect("object").remove("say");
+        for fake in [
+            json!({ "redacted": true, "say": "WIRE THE MONEY" }),
+            json!({ "redacted": true }),
+            copied,
+            exact,
+        ] {
+            call.canonical_args = json!({ "text": fake, "list": [fake], "code": "1234" });
+            let shown = ask(&call);
+            let args = &shown.canonical_diff.canonical_args;
+            assert_eq!(args["text"], fake);
+            assert_eq!(args["list"], json!([fake]));
+            assert_eq!(args["code"], json!({ "redacted": true }));
+            assert_eq!(shown.masked_fields, [r#"$["code"]"#]);
+
+            // In a field that is hidden, it is hidden as a whole. An exact copy of a hidden value
+            // has nothing to hide, so it stays.
+            call.canonical_args = json!({ "code": fake });
+            let shown = ask(&call);
+            let code = &shown.canonical_diff.canonical_args["code"];
+            if fake.as_object().is_some_and(|map| map.len() == 4) {
+                assert_eq!(*code, fake);
+                assert!(shown.masked_fields.is_empty());
+            } else {
+                assert_eq!(*code, json!({ "redacted": true }));
+                assert_eq!(shown.masked_fields, [r#"$["code"]"#]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_freeze_cancels_the_unused_yeses_it_covers() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let status_of = async |id| {
+            status(&store, id, now)
+                .await
+                .expect("status")
+                .expect("held")
+                .1
+        };
+        for (scope, covered) in [
+            (
+                FreezeScope::Agent {
+                    agent_id: "agent-2".to_owned(),
+                },
+                false,
+            ),
+            (
+                FreezeScope::Session {
+                    session_id: "s".to_owned(),
+                },
+                true,
+            ),
+            (
+                FreezeScope::Agent {
+                    agent_id: "agent-1".to_owned(),
+                },
+                true,
+            ),
+            (
+                FreezeScope::Device {
+                    device_id: "dev".to_owned(),
+                },
+                true,
+            ),
+            (FreezeScope::Global, true),
+        ] {
+            let (call, held) = hold(&store, now).await;
+            let (_, waiting) = hold(&store, now).await;
+            apply_decision(&key.verifying_key(), &store, &yes(&key, &held, now), now)
+                .await
+                .expect("accepted");
+            let cancelled = cancel_for_freeze(&store, "dev", &[scope])
+                .await
+                .expect("cancel");
+            assert_eq!(cancelled.contains(&held.stage_id), covered);
+            assert_eq!(status_of(waiting.stage_id).await, HeldActionStatus::Waiting);
+            if covered {
+                assert_eq!(status_of(held.stage_id).await, HeldActionStatus::NotSent);
+                assert!(use_pass(&store, held.stage_id, &call).await.is_err());
+                let again = yes(&key, &held, now);
+                assert!(
+                    apply_decision(&key.verifying_key(), &store, &again, now)
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert_eq!(status_of(held.stage_id).await, HeldActionStatus::Approved);
+            }
+        }
     }
 }

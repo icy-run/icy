@@ -44,6 +44,7 @@ GET /v1/actions/<stage_id>
 - **One call.** The agent, the tool, the arguments and the files must be the same as when it was held. If a file or repository it depends on has changed, the call isn't sent.
 - **Fifteen minutes** from when the owner answered, or less if the service sets an earlier `expires_at`.
 - **Nothing else.** Your rules, freezes, paused sessions and watch-only mode are all checked again and still win. If one of them stops the call, the yes stays unused until it runs out.
+- **A freeze ends it.** Every unused yes the freeze covers is cancelled (`not_sent`) and stays cancelled after the freeze. A yes that arrives during a freeze isn't accepted, and icy asks again.
 
 A yes is marked as used before the call is sent. If icy stops in between, the status is `unknown` and the yes can't be used again.
 

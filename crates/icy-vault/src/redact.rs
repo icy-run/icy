@@ -537,17 +537,30 @@ fn format_child_json_path(parent: &str, key: &str) -> String {
     }
 }
 
+/// Exactly what [`build_redaction_replacement`] makes, so that nothing extra is left unhidden.
 fn is_already_redacted(val: &Value) -> bool {
+    let is_hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let is_token = |text: &str| {
+        text.strip_prefix(REDACTED_TOKEN_PREFIX)
+            .and_then(|rest| rest.strip_suffix("}}"))
+            .is_some_and(|hash| is_hex(hash, 16))
+    };
+    let text = |map: &Map<String, Value>, key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
     match val {
-        Value::String(s) => s.starts_with(REDACTED_TOKEN_PREFIX) && s.ends_with("}}"),
+        Value::String(s) => is_token(s),
         Value::Object(map) => {
-            map.get("redacted").and_then(Value::as_bool) == Some(true)
-                && map
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.starts_with(REDACTED_TOKEN_PREFIX) && t.ends_with("}}"))
-                && map.get("byte_len").and_then(Value::as_u64).is_some()
-                && map.get("sha256").and_then(Value::as_str).is_some()
+            map.len() == 4
+                && map.get("redacted") == Some(&Value::Bool(true))
+                && is_token(&text(map, "token"))
+                && map.get("byte_len").is_some_and(Value::is_u64)
+                && is_hex(&text(map, "sha256"), 64)
         }
         _ => false,
     }

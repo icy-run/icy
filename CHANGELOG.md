@@ -22,11 +22,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
 ### Fixed
+- The paired service is now told when a yes runs out unused, or when an action is closed because its file changed.
 - `icy hook` no longer turns every allowed built-in tool call into an ask. These tools have no schema to pin.
 - A call to a tool server is no longer sent if icy can't record it first.
 - README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security
+- Held actions: the owner now sees everything that `redact_fields` doesn't hide. Before, an agent could make its own text look hidden.
+- An argument in `redact_fields` is now hidden even if the agent made it look like it was already hidden.
+- Held actions: a freeze cancels every unused yes it covers. Before, one could still be used after the freeze ended.
 - `icy up` always has an admin password. If you don't set one, icy creates it in `~/.icy/admin.token`. Before, any program on the computer could lift a freeze, accept changed tools or release a held action.
 - Hashes of hidden values that leave the device are now keyed, in log rows, telemetry and approval requests, so a short hidden value can't be guessed from them. In log rows, the hash no longer matches the plain SHA-256 in the local log. Match rows by `call_id`.
 - Hiding an argument that holds a path or web address now also hides the resolved path or address in the approval request.

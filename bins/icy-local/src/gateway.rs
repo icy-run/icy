@@ -544,6 +544,13 @@ impl RelayHandler for GatewayRelayHandler {
                             &worker,
                         );
                     }
+                    let store = self.store.clone();
+                    let reports = self.held_reports.clone();
+                    let device_id = self.device_keypair.device_id().to_owned();
+                    let scopes = with_workers(&self.agent_parents, &scope);
+                    tokio::spawn(async move {
+                        cancel_passes(&store, reports.as_ref(), &device_id, &scopes).await;
+                    });
                     let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
                     let revoked_leases = self.leases.revoke_for_freeze(&scope);
                     let dropped_vault_sessions = self.vault_sessions.drop_for_freeze(
@@ -635,8 +642,30 @@ impl RelayHandler for GatewayRelayHandler {
             return;
         };
         let store = self.store.clone();
+        let freeze_latch = Arc::clone(&self.freeze_latch);
+        let agent_parents = Arc::clone(&self.agent_parents);
+        let device_id = self.device_keypair.device_id().to_owned();
         tokio::spawn(async move {
             let stage_id = decision.stage_id;
+            let held = store.get_staged_action(stage_id).await.ok().flatten();
+            let freeze = || {
+                held.as_ref().and_then(|held| {
+                    frozen(
+                        &freeze_latch,
+                        &agent_parents,
+                        &device_id,
+                        &held.canonical_call.agent_id,
+                        &held.canonical_call.session_id,
+                    )
+                })
+            };
+            // The owner may have answered before the freeze, so a yes doesn't outlive it. icy asks
+            // again.
+            if decision.approved && freeze().is_some() {
+                tracing::warn!(%stage_id, "refused a yes to a held action during a freeze");
+                let _ = reports.send(stage_id);
+                return;
+            }
             match held::apply_decision(&cloud_vk, &store, &decision, Utc::now()).await {
                 Ok(()) => tracing::info!(
                     %stage_id,
@@ -647,6 +676,11 @@ impl RelayHandler for GatewayRelayHandler {
                 Err(err) => {
                     tracing::warn!(%stage_id, error = %err, "refused an answer to a held action");
                 }
+            }
+            // A freeze that started meanwhile may have missed this yes.
+            if let Some(freeze) = freeze() {
+                let scopes = with_workers(&agent_parents, &freeze.scope);
+                cancel_passes(&store, Some(&reports), &device_id, &scopes).await;
             }
             let _ = reports.send(stage_id);
         });
@@ -1568,6 +1602,14 @@ impl Gateway {
                     &scope,
                 );
             }
+            let scopes = with_workers(&self.agent_parents, &scope);
+            cancel_passes(
+                &self.store,
+                self.held_reports.as_ref(),
+                &self.device_id,
+                &scopes,
+            )
+            .await;
         }
         let _ = self.sse_tx.send(GatewaySseEvent {
             event: "freeze".to_owned(),
@@ -1764,9 +1806,13 @@ impl Gateway {
 
     /// Freeze state for an agent, including a freeze on any agent it answers to.
     fn freeze_check(&self, agent_id: &str, session_id: &str) -> Option<FreezeMatch> {
-        std::iter::once(agent_id)
-            .chain(self.ancestors(agent_id))
-            .find_map(|id| self.freeze_latch.check(&self.device_id, id, session_id))
+        frozen(
+            &self.freeze_latch,
+            &self.agent_parents,
+            &self.device_id,
+            agent_id,
+            session_id,
+        )
     }
 
     /// Evaluates `req` for its own agent and again for every agent it answers to. The strictest
@@ -2385,6 +2431,16 @@ impl Gateway {
                 if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     reasons.push("freeze_latch_active".to_owned());
                     denial_reason = Some(freeze_match.reason());
+                    if checked.is_ok() {
+                        let scopes = with_workers(&self.agent_parents, &freeze_match.scope);
+                        cancel_passes(
+                            &self.store,
+                            self.held_reports.as_ref(),
+                            &self.device_id,
+                            &scopes,
+                        )
+                        .await;
+                    }
                 } else if !matches!(
                     self.approvals.is_session_paused(&call.session_id),
                     Ok(false)
@@ -2400,6 +2456,10 @@ impl Gateway {
                             reasons.push(format!("held_action_approved:{stage_id}"));
                         }
                         Err(refusal) => {
+                            // `check_pass` closed it, so tell the owner.
+                            if refusal.code == held::ERROR_CODE_PASS_STALE {
+                                self.report_held(stage_id);
+                            }
                             reasons.push(format!("held_action_refused:{stage_id}"));
                             step6_error_code = Some(refusal.code.to_owned());
                             denial_reason = Some(refusal.reason);
@@ -3204,6 +3264,13 @@ impl Gateway {
             .filter(|(record, _)| record.request.agent_id == agent_id))
     }
 
+    /// Tells the paired service that a held action changed.
+    fn report_held(&self, stage_id: Uuid) {
+        if let Some(reports) = &self.held_reports {
+            let _ = reports.send(stage_id);
+        }
+    }
+
     /// Re-verifies a pending Morning Outbox [`StagedAction`]'s [`icy_types::StatePrecondition`]
     /// immediately before `ReleaseStaged` ("Ship" / "Ship All").
     ///
@@ -3236,6 +3303,7 @@ impl Gateway {
                         Utc::now(),
                     )
                     .await;
+                self.report_held(stage_id);
                 let _ = self.sse_tx.send(GatewaySseEvent {
                     event: "action_rejected_stale_state".to_owned(),
                     data: json!({
@@ -3256,6 +3324,7 @@ impl Gateway {
             .update_staged_action_status(stage_id, StagedActionStatus::Released, Utc::now())
             .await?;
         action.status = StagedActionStatus::Released;
+        self.report_held(stage_id);
         let _ = self.sse_tx.send(GatewaySseEvent {
             event: "action_released".to_owned(),
             data: json!({
@@ -4581,6 +4650,39 @@ fn ancestors_in<'a>(parents: &'a BTreeMap<String, String>, agent_id: &str) -> Ve
     chain
 }
 
+/// Freeze state for an agent, including a freeze on any agent it answers to.
+fn frozen(
+    latch: &FreezeLatch,
+    parents: &BTreeMap<String, String>,
+    device_id: &str,
+    agent_id: &str,
+    session_id: &str,
+) -> Option<FreezeMatch> {
+    std::iter::once(agent_id)
+        .chain(ancestors_in(parents, agent_id))
+        .find_map(|id| latch.check(device_id, id, session_id))
+}
+
+/// Cancels the unused yeses that a freeze covers. A freeze never fails because of this: while it
+/// lasts nothing goes out, and [`Gateway::handle_tool_call`] cancels a yes that is tried.
+async fn cancel_passes(
+    store: &SqliteStore,
+    reports: Option<&mpsc::UnboundedSender<Uuid>>,
+    device_id: &str,
+    scopes: &[FreezeScope],
+) {
+    match held::cancel_for_freeze(store, device_id, scopes).await {
+        Ok(cancelled) => {
+            for stage_id in cancelled {
+                if let Some(reports) = reports {
+                    let _ = reports.send(stage_id);
+                }
+            }
+        }
+        Err(err) => tracing::error!(error = %err, "failed to cancel approved held actions"),
+    }
+}
+
 /// `scope`, followed by every worker of the agent it names.
 fn with_workers(parents: &BTreeMap<String, String>, scope: &FreezeScope) -> Vec<FreezeScope> {
     let mut scopes = vec![scope.clone()];
@@ -4793,7 +4895,10 @@ mod tests {
                                 "description": "Execute command",
                                 "inputSchema": {
                                     "type": "object",
-                                    "properties": { "cmd": { "type": "string" } }
+                                    "properties": {
+                                        "cmd": { "type": "string" },
+                                        "target": { "type": "string" }
+                                    }
                                 }
                             }
                         ]
@@ -5219,26 +5324,13 @@ url = "http://{mcp_addr}/mcp"
         let result = next_held().await.1.expect("result");
         assert_eq!(result.status, HeldActionStatus::Approved);
 
-        // Another command doesn't fit the yes, and a freeze stops the right one. Neither uses it.
+        // Another command doesn't fit the yes, and leaves it unused.
         let other = call("5678", Some(stage_id)).await;
         assert!(!other.allowed);
         assert_eq!(
             other.error_code.as_deref(),
             Some(held::ERROR_CODE_PASS_MISMATCH)
         );
-        let freeze = |active| {
-            gw.freeze_latch()
-                .apply_local(
-                    FreezeScope::Global,
-                    active,
-                    FreezeSource::LocalCli,
-                    Utc::now(),
-                )
-                .expect("freeze");
-        };
-        freeze(true);
-        assert!(!call("1234", Some(stage_id)).await.allowed);
-        freeze(false);
         assert_eq!(status(stage_id).await, Some(HeldActionStatus::Approved));
 
         // Two repeats at the same time: one goes out.
@@ -5259,6 +5351,84 @@ url = "http://{mcp_addr}/mcp"
             again.error_code.as_deref(),
             Some(held::ERROR_CODE_PASS_USED)
         );
+
+        // The owner is told when a yes runs out unused.
+        let short = call("date", None).await.stage_id.expect("held");
+        let held = next_held().await.0.expect("question");
+        let mut soon = answer(&held, true);
+        soon.expires_at = Utc::now() + chrono::Duration::seconds(1);
+        push.send(CloudToDevice::HeldActionDecision(
+            sign_held_action_decision(&cloud_sk, soon),
+        ))
+        .await
+        .expect("push");
+        for expected in [HeldActionStatus::Approved, HeldActionStatus::Expired] {
+            let result = next_held().await.1.expect("result");
+            assert_eq!((result.stage_id, result.status), (short, expected));
+        }
+
+        // And when an action is closed because its file changed.
+        let file = tempfile::NamedTempFile::new().expect("file");
+        let edit = async |stage_id| {
+            let args = json!({ "cmd": "edit", "target": file.path() });
+            let mut input = make_tool_input("sess-held", "agent-1", "mock__exec", args);
+            input.stage_id = stage_id;
+            gw.handle_tool_call(input).await
+        };
+        let stale = edit(None).await.stage_id.expect("held");
+        let held = next_held().await.0.expect("question");
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, true)))
+            .await
+            .expect("push");
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::Approved
+        );
+        std::fs::write(file.path(), "changed").expect("write");
+        let late = edit(Some(stale)).await;
+        assert_eq!(
+            late.error_code.as_deref(),
+            Some(held::ERROR_CODE_PASS_STALE)
+        );
+        let result = next_held().await.1.expect("result");
+        assert_eq!(
+            (result.stage_id, result.status),
+            (stale, HeldActionStatus::NotSent)
+        );
+
+        // A freeze ends an unused yes for good, and the owner is told.
+        let third = call("ls", None).await.stage_id.expect("held");
+        let held = next_held().await.0.expect("third question");
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, true)))
+            .await
+            .expect("push");
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::Approved
+        );
+        let freeze = async |active| {
+            gw.apply_local_freeze(FreezeScope::Global, active, FreezeSource::LocalCli)
+                .await
+                .expect("freeze");
+        };
+        freeze(true).await;
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::NotSent
+        );
+        freeze(false).await;
+        assert!(!call("ls", Some(third)).await.allowed);
+
+        // A yes that arrives during a freeze isn't accepted, and the owner is asked again.
+        let fourth = call("pwd", None).await.stage_id.expect("held");
+        let held = next_held().await.0.expect("fourth question");
+        freeze(true).await;
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, true)))
+            .await
+            .expect("push");
+        assert_eq!(next_held().await.0.expect("asked again"), held);
+        freeze(false).await;
+        assert_eq!(status(fourth).await, Some(HeldActionStatus::Waiting));
 
         // A no closes the action.
         let second = call("rm", None).await.stage_id.expect("held");

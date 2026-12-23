@@ -23,6 +23,17 @@ pub struct HeldActionRecord {
     pub used_call_id: Option<Uuid>,
 }
 
+/// A yes that hasn't been used, and whose call it is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnusedPass {
+    /// The held action.
+    pub stage_id: Uuid,
+    /// The agent that made the call.
+    pub agent_id: String,
+    /// The session it was made in.
+    pub session_id: String,
+}
+
 impl SqliteStore {
     /// Stores what the owner is asked about a held action. Its `staged_actions` row must exist.
     pub async fn insert_held_action(
@@ -154,6 +165,47 @@ impl SqliteStore {
         }
         tx.commit().await?;
         Ok(used)
+    }
+
+    /// Every yes that could still be used at `now`.
+    pub async fn unused_passes(&self, now: DateTime<Utc>) -> Result<Vec<UnusedPass>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT s.stage_id, s.agent_id, s.session_id \
+             FROM held_actions h JOIN staged_actions s ON s.stage_id = h.stage_id \
+             WHERE h.approved = 1 AND h.used_at IS NULL AND h.pass_expires_at > ?1 \
+               AND s.status = 'pending'",
+        )
+        .bind(format_rfc3339_nanos(now))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(UnusedPass {
+                    stage_id: parse_uuid(&row.try_get::<String, _>("stage_id")?)?,
+                    agent_id: row.try_get("agent_id")?,
+                    session_id: row.try_get("session_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Closes a held action whose yes hasn't been used. Returns `false` if it was used first.
+    pub async fn cancel_pass(
+        &self,
+        stage_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let closed = sqlx::query(
+            "UPDATE staged_actions SET status = 'rejected_by_user', updated_at = ?2 \
+             WHERE stage_id = ?1 AND status = 'pending' \
+               AND EXISTS (SELECT 1 FROM held_actions h \
+                           WHERE h.stage_id = ?1 AND h.approved = 1 AND h.used_at IS NULL)",
+        )
+        .bind(stage_id.to_string())
+        .bind(format_rfc3339_nanos(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(closed.rows_affected() == 1)
     }
 
     /// Held actions created after `since`, oldest first.

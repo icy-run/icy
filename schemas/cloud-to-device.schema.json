@@ -209,6 +209,23 @@
         "payload"
       ],
       "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "held_action_decision"
+        },
+        "payload": {
+          "$ref": "#/$defs/HeldActionDecision"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
     }
   ],
   "$defs": {
@@ -425,6 +442,58 @@
         "auth_strength",
         "decided_by",
         "decided_at",
+        "cloud_sig"
+      ]
+    },
+    "HeldActionDecision": {
+      "description": "Cloud → Device: the owner's signed answer to a [`HeldAction`].",
+      "type": "object",
+      "properties": {
+        "stage_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "body_sha256": {
+          "description": "The [`HeldAction::body_sha256`] the owner saw.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "auth_strength": {
+          "$ref": "#/$defs/AuthStrength"
+        },
+        "decided_by": {
+          "type": "string"
+        },
+        "decided_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "description": "When a yes stops working. icy also ends it 15 minutes after `decided_at`.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "cloud_sig": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$",
+          "minLength": 128,
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage_id",
+        "body_sha256",
+        "approved",
+        "auth_strength",
+        "decided_by",
+        "decided_at",
+        "expires_at",
         "cloud_sig"
       ]
     }

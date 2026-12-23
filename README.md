@@ -140,7 +140,7 @@ read_tools = ["mail__list_new", "mail__read_thread"]
 
 ## Answer asks
 
-Pick where your questions go. Until you connect one of these, **every ask is denied**, and so is any ask that nobody answers in time.
+Pick where your questions go. Until you connect one of these, **every ask is denied**, and so is any ask that nobody answers in time. With a paired service that supports it, unanswered asks can [wait for a later yes](docs/held-actions.md) instead.
 
 ### Telegram, with your own bot
 

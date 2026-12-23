@@ -419,6 +419,10 @@ pub struct CloudConfig {
     /// Whether outbound cloud relay is enabled.
     #[serde(default)]
     pub enabled: bool,
+    /// Whether to send held actions to the service, so the owner can answer them later. Turn it on
+    /// only for a service that knows these messages.
+    #[serde(default)]
+    pub held_actions: bool,
 }
 
 /// `[telegram]` configuration section.

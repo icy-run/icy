@@ -94,6 +94,7 @@ async fn start(gateway: &Gateway) -> bool {
             agent_id: "agent".to_owned(),
             user_id: None,
             task_id: None,
+            stage_id: None,
         })
         .await;
     println!("call: allowed={} {:?}", outcome.allowed, outcome.reasons);

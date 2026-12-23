@@ -157,6 +157,40 @@
         "payload"
       ],
       "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "held_action"
+        },
+        "payload": {
+          "$ref": "#/$defs/HeldAction"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "held_action_result"
+        },
+        "payload": {
+          "$ref": "#/$defs/HeldActionResult"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
     }
   ],
   "$defs": {
@@ -1594,6 +1628,130 @@
         "namespaced_tool",
         "new_sha256",
         "canonical_schema_diff"
+      ]
+    },
+    "HeldAction": {
+      "description": "Device → Cloud: an action icy holds until the owner answers.",
+      "type": "object",
+      "properties": {
+        "stage_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "canonical_diff": {
+          "description": "The request as the owner sees it. Hidden values are replaced with `{\"redacted\": true}`.",
+          "$ref": "#/$defs/CanonicalDiff"
+        },
+        "masked_fields": {
+          "description": "JSONPath of each hidden value.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProvenanceEntry"
+          }
+        },
+        "taint_state": {
+          "$ref": "#/$defs/TaintState"
+        },
+        "body_sha256": {
+          "description": "Fingerprint of every other field in this message.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "expires_at": {
+          "description": "Last moment icy accepts an answer.",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage_id",
+        "agent_id",
+        "canonical_diff",
+        "masked_fields",
+        "provenance",
+        "taint_state",
+        "body_sha256",
+        "expires_at"
+      ]
+    },
+    "HeldActionResult": {
+      "description": "Device → Cloud: what happened to a held action.",
+      "type": "object",
+      "properties": {
+        "stage_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "$ref": "#/$defs/HeldActionStatus"
+        },
+        "reported_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage_id",
+        "status",
+        "reported_at"
+      ]
+    },
+    "HeldActionStatus": {
+      "description": "Where a held action stands.",
+      "oneOf": [
+        {
+          "description": "The owner hasn't answered.",
+          "type": "string",
+          "const": "waiting"
+        },
+        {
+          "description": "The owner said yes and the call hasn't been repeated yet.",
+          "type": "string",
+          "const": "approved"
+        },
+        {
+          "description": "The owner said no.",
+          "type": "string",
+          "const": "rejected"
+        },
+        {
+          "description": "The question or the yes ran out.",
+          "type": "string",
+          "const": "expired"
+        },
+        {
+          "description": "Closed without being sent.",
+          "type": "string",
+          "const": "not_sent"
+        },
+        {
+          "description": "Sent, and the tool didn't report an error.",
+          "type": "string",
+          "const": "sent"
+        },
+        {
+          "description": "Sent, and the tool reported an error.",
+          "type": "string",
+          "const": "tool_error"
+        },
+        {
+          "description": "It may have been sent. Check before trying again.",
+          "type": "string",
+          "const": "unknown"
+        }
       ]
     }
   }

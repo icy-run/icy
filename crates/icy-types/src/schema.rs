@@ -7,9 +7,9 @@ use schemars::{Schema, schema_for};
 use crate::{
     AgentIdentity, ApprovalEvent, ApprovalGrant, AskMode, AskTimeoutBehavior, AuditRow,
     AuthStrength, CanaryEvent, CanonicalCall, CloudToDevice, DecisionStatus, DeviceToCloud,
-    FastScore, FastScoreRequest, IntentIR, JudgeRequest, JudgeVerdict, PinApprovalDecision,
-    PinDiffRequest, RelayFrame, RuleOfTwoMode, SealedHandle, StagedAction, StatePrecondition,
-    TaintState, ToolSchemaDiff, Verdict,
+    FastScore, FastScoreRequest, HeldAction, HeldActionDecision, HeldActionResult, IntentIR,
+    JudgeRequest, JudgeVerdict, PinApprovalDecision, PinDiffRequest, RelayFrame, RuleOfTwoMode,
+    SealedHandle, StagedAction, StatePrecondition, TaintState, ToolSchemaDiff, Verdict,
 };
 
 /// Returns all frozen contract JSON Schemas keyed by snapshot stem (`<name>.schema.json`).
@@ -27,6 +27,9 @@ pub fn all_schemas() -> BTreeMap<&'static str, Schema> {
         ("tool-schema-diff", schema_for!(ToolSchemaDiff)),
         ("pin-diff-request", schema_for!(PinDiffRequest)),
         ("pin-approval-decision", schema_for!(PinApprovalDecision)),
+        ("held-action", schema_for!(HeldAction)),
+        ("held-action-decision", schema_for!(HeldActionDecision)),
+        ("held-action-result", schema_for!(HeldActionResult)),
         ("taint-state", schema_for!(TaintState)),
         ("canonical-call", schema_for!(CanonicalCall)),
         ("audit-row", schema_for!(AuditRow)),

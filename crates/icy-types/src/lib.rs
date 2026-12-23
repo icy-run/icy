@@ -24,9 +24,9 @@ pub use canonical::{
     CanonicalCall, CanonicalPath, CanonicalUrl, MoneyAmount, split_canonical_root,
 };
 pub use hardening::{
-    AgentIdentity, AskMode, AskTimeoutBehavior, AuthStrength, PinApprovalDecision, PinDiffRequest,
-    RuleOfTwoMode, StagedAction, StagedActionStatus, StatePrecondition, StatePreconditionKind,
-    ToolSchemaDiff,
+    AgentIdentity, AskMode, AskTimeoutBehavior, AuthStrength, HeldAction, HeldActionDecision,
+    HeldActionResult, HeldActionStatus, PinApprovalDecision, PinDiffRequest, RuleOfTwoMode,
+    StagedAction, StagedActionStatus, StatePrecondition, StatePreconditionKind, ToolSchemaDiff,
 };
 pub use intent::{IntentIR, RopeTier};
 pub use provider::{

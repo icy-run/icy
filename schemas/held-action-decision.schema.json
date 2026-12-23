@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HeldActionDecision",
+  "description": "Cloud → Device: the owner's signed answer to a [`HeldAction`].",
+  "type": "object",
+  "properties": {
+    "stage_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "body_sha256": {
+      "description": "The [`HeldAction::body_sha256`] the owner saw.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "approved": {
+      "type": "boolean"
+    },
+    "auth_strength": {
+      "$ref": "#/$defs/AuthStrength"
+    },
+    "decided_by": {
+      "type": "string"
+    },
+    "decided_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "description": "When a yes stops working. icy also ends it 15 minutes after `decided_at`.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "cloud_sig": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$",
+      "minLength": 128,
+      "maxLength": 128
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "stage_id",
+    "body_sha256",
+    "approved",
+    "auth_strength",
+    "decided_by",
+    "decided_at",
+    "expires_at",
+    "cloud_sig"
+  ],
+  "$defs": {
+    "AuthStrength": {
+      "description": "Verified authentication channel strength attached by `icy-cloud` to every\nsigned `ApprovalDecision`, `ApprovalGrant`, and `PinApprovalDecision`.\n\nDefaults fail-closed to [`AuthStrength::Sms`] (lowest assurance; cannot mint leases or approve\nremote MCP pin updates).",
+      "type": "string",
+      "enum": [
+        "sms",
+        "discord",
+        "totp",
+        "passkey"
+      ]
+    }
+  }
+}

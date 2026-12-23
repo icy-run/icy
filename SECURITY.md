@@ -18,7 +18,7 @@ Use **GitHub Private Vulnerability Reporting** directly on this repository:
 2. Click **Report a vulnerability** (powered by `.github/VULNERABILITY_REPORT.yml`).
 3. Or open the private advisory form directly at https://github.com/icydotrun/icy/security/advisories/new.
 
-For sensitive coordination or encrypted follow-up, you can also email the maintainers directly at **security@icy.run**.
+For sensitive coordination or encrypted follow-up, you can also email the maintainers directly at **dev@icy.run**.
 
 ### What to Include
 * Affected component (`icy-canon`, `icy-pdp`, `icy-vault`, `icy-config`, `icy-approve`, `icy-local`, etc.) and exact version or commit SHA.

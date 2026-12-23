@@ -24,7 +24,7 @@ use icy_config::{
     CompiledPolicyBundle, ToolMetadata,
 };
 use icy_pdp::PdpDecision;
-use icy_types::{CanonicalCall, IntentIR, RopeTier, Verdict};
+use icy_types::{CanonicalCall, IntentIR, RopeTier, Verdict, split_canonical_root};
 use serde::{Deserialize, Serialize};
 
 use crate::IntentError;
@@ -559,7 +559,7 @@ impl CompiledSessionPolicy {
         // 2. Fail closed on unverified or malformed canonical paths and URLs.
         for path in &call.resolved_paths {
             if !path.verified_beneath_root
-                || !path.canonical.starts_with('/')
+                || split_canonical_root(&path.canonical).is_none()
                 || path.canonical.contains('\0')
                 || path.canonical.contains('\\')
                 || path

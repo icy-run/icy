@@ -20,7 +20,9 @@ pub mod verdict;
 
 pub use approval::{ApprovalEvent, ApprovalGrant, CanonicalDiff, GrantScope, ProvenanceEntry};
 pub use audit::{AuditRow, DecisionStatus};
-pub use canonical::{CanonicalCall, CanonicalPath, CanonicalUrl, MoneyAmount};
+pub use canonical::{
+    CanonicalCall, CanonicalPath, CanonicalUrl, MoneyAmount, split_canonical_root,
+};
 pub use hardening::{
     AgentIdentity, AskMode, AskTimeoutBehavior, AuthStrength, PinApprovalDecision, PinDiffRequest,
     RuleOfTwoMode, StagedAction, StagedActionStatus, StatePrecondition, StatePreconditionKind,

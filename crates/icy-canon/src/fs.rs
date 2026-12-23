@@ -1,5 +1,6 @@
 //! Ring-0 filesystem confinement using kernel `openat2` (Linux) and component-wise
 //! `statat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)` traversal (non-Linux & cross-verified).
+//! Windows uses handle-relative `NtCreateFile` traversal (see `win_fs`).
 //!
 //! Security invariants:
 //! - Never uses lexical `Path::starts_with` for path containment.
@@ -8,16 +9,26 @@
 //! - Supports both existing targets and not-yet-created leaf files beneath an existing,
 //!   symlink-free parent directory inside an allowed root.
 
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use icy_types::CanonicalPath;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, statat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{ResolveFlags, openat2};
+#[cfg(unix)]
 use rustix::io::Errno;
 
 use crate::CanonError;
+
+/// Owned kernel reference to an open file or directory on this platform.
+#[cfg(unix)]
+pub type PinnedHandle = OwnedFd;
+/// Owned kernel reference to an open file or directory on this platform.
+#[cfg(windows)]
+pub type PinnedHandle = std::os::windows::io::OwnedHandle;
 
 /// A pinned allowed filesystem root directory kept open via an `OwnedFd` to defeat root swaps.
 #[derive(Debug)]
@@ -33,7 +44,11 @@ pub struct AllowedRoot {
     /// Path segments of `configured` (if absolute and distinct from `canonical`).
     configured_segments: Option<Vec<String>>,
     /// Open directory file descriptor pinned to the root directory inode.
+    #[cfg(unix)]
     dirfd: OwnedFd,
+    /// Open directory handle pinned to the root directory.
+    #[cfg(windows)]
+    dir: std::fs::File,
     /// Device and inode pair of the root directory captured at initialization.
     dev_ino: (u64, u64),
 }
@@ -51,6 +66,30 @@ impl AllowedRoot {
             });
         }
 
+        Self::open_platform(configured)
+    }
+
+    #[cfg(windows)]
+    fn open_platform(configured: PathBuf) -> Result<Self, CanonError> {
+        let (canonical, canonical_str, dir, dev_ino) = crate::win_fs::open_root(&configured)?;
+        let canonical_segments = split_absolute_segments(&canonical_str)?;
+        let configured_segments = configured
+            .to_str()
+            .and_then(|s| split_absolute_segments(s).ok())
+            .filter(|segs| *segs != canonical_segments);
+        Ok(Self {
+            configured,
+            canonical,
+            canonical_str,
+            canonical_segments,
+            configured_segments,
+            dir,
+            dev_ino,
+        })
+    }
+
+    #[cfg(unix)]
+    fn open_platform(configured: PathBuf) -> Result<Self, CanonError> {
         let canonical = std::fs::canonicalize(&configured)?;
         let canonical_str = canonical
             .to_str()
@@ -122,8 +161,15 @@ impl AllowedRoot {
 
     /// Returns a borrowed view of the pinned root directory descriptor for crate-internal
     /// FD-backed operations (`fs_exec`).
+    #[cfg(unix)]
     pub(crate) fn dirfd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.dirfd.as_fd()
+    }
+
+    /// Returns the pinned root directory handle for crate-internal handle-relative operations.
+    #[cfg(windows)]
+    pub(crate) fn pinned(&self) -> &std::fs::File {
+        &self.dir
     }
 
     /// Checks whether an absolute path's segment slice falls under this root's segment prefix
@@ -154,9 +200,9 @@ impl AllowedRoot {
 pub struct ResolvedPathHandle {
     pub path: CanonicalPath,
     /// Open file descriptor for an existing target (pinned via `openat2`/`openat`).
-    pub target_fd: Option<OwnedFd>,
+    pub target_fd: Option<PinnedHandle>,
     /// Open directory descriptor for the verified parent when creating a not-yet-existing leaf.
-    pub parent_fd: Option<OwnedFd>,
+    pub parent_fd: Option<PinnedHandle>,
     /// Validated leaf filename (no `/`, `\0`, `.`, `..`) when `target_fd` is `None`.
     pub pending_leaf: Option<String>,
 }
@@ -228,12 +274,21 @@ impl FsConfinement {
     }
 
     /// Portable component-wise confinement returning the verified kernel handle.
+    ///
+    /// On Windows this is the only resolver: a handle-relative `NtCreateFile` walk.
     pub fn open_confined_component_walk(
         &self,
         raw_path: &str,
     ) -> Result<ResolvedPathHandle, CanonError> {
         let parsed = parse_and_prevalidate_input(raw_path)?;
-        self.dispatch_resolution(raw_path, &parsed, resolve_under_root_component_walk)
+        #[cfg(unix)]
+        {
+            self.dispatch_resolution(raw_path, &parsed, resolve_under_root_component_walk)
+        }
+        #[cfg(windows)]
+        {
+            self.dispatch_resolution(raw_path, &parsed, crate::win_fs::resolve_under_root)
+        }
     }
 
     pub(crate) fn dispatch_resolution<T, F>(
@@ -326,6 +381,8 @@ pub fn validate_leaf_name(leaf: &str, raw_path: &str) -> Result<(), CanonError> 
             reason: "leaf filename '.' is forbidden".to_owned(),
         });
     }
+    #[cfg(windows)]
+    crate::win_fs::validate_windows_name(leaf, raw_path)?;
     Ok(())
 }
 
@@ -368,8 +425,9 @@ pub(crate) fn parse_and_prevalidate_input(raw_path: &str) -> Result<ParsedInputP
         return Ok(ParsedInputPath::Relative(Vec::new()));
     }
 
-    let is_absolute = raw_path.starts_with('/');
-    let raw_parts: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    let (drive, rest) = split_drive(raw_path)?;
+    let is_absolute = drive.is_some() || rest.starts_with('/');
+    let raw_parts: Vec<&str> = rest.split(SEPARATORS).filter(|s| !s.is_empty()).collect();
 
     // Reject any trailing "." segment (e.g. "/workspace/dir/." or "dir/.").
     if raw_parts.last().copied() == Some(".") {
@@ -379,7 +437,8 @@ pub(crate) fn parse_and_prevalidate_input(raw_path: &str) -> Result<ParsedInputP
         });
     }
 
-    let mut normalized_parts = Vec::with_capacity(raw_parts.len());
+    let mut normalized_parts = Vec::with_capacity(raw_parts.len() + 1);
+    normalized_parts.extend(drive);
     for part in raw_parts {
         if part == "." {
             // Allow leading/intermediate "./" normalization only when followed by valid segments.
@@ -396,6 +455,63 @@ pub(crate) fn parse_and_prevalidate_input(raw_path: &str) -> Result<ParsedInputP
     }
 }
 
+/// Characters that separate path components on this platform.
+#[cfg(unix)]
+const SEPARATORS: &[char] = &['/'];
+#[cfg(windows)]
+const SEPARATORS: &[char] = &['/', '\\'];
+
+/// Splits an uppercase `C:` drive component off an absolute Windows path.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn split_drive(raw_path: &str) -> Result<(Option<String>, &str), CanonError> {
+    Ok((None, raw_path))
+}
+
+/// Splits an uppercase `C:` drive component off an absolute Windows path.
+///
+/// Refuses drive-relative (`C:x`), rooted without a drive (`\x`), network (`\\server\share`) and
+/// device (`\\?\`, `\\.\`) paths, which depend on process state or leave the local file system.
+#[cfg(windows)]
+fn split_drive(raw_path: &str) -> Result<(Option<String>, &str), CanonError> {
+    let bytes = raw_path.as_bytes();
+    if raw_path.starts_with(SEPARATORS) {
+        return Err(CanonError::InvalidPath {
+            path: raw_path.to_owned(),
+            reason: "absolute paths must start with a drive letter".to_owned(),
+        });
+    }
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Ok((None, raw_path));
+    }
+    let rest = &raw_path[2..];
+    if !rest.starts_with(SEPARATORS) {
+        return Err(CanonError::InvalidPath {
+            path: raw_path.to_owned(),
+            reason: "drive-relative paths are not allowed".to_owned(),
+        });
+    }
+    Ok((Some(raw_path[..2].to_ascii_uppercase()), rest))
+}
+
+#[cfg(windows)]
+fn split_absolute_segments(path: &str) -> Result<Vec<String>, CanonError> {
+    match split_drive(path)? {
+        (Some(drive), rest) => Ok(std::iter::once(drive)
+            .chain(
+                rest.split(SEPARATORS)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            )
+            .collect()),
+        (None, _) => Err(CanonError::InvalidPath {
+            path: path.to_owned(),
+            reason: "expected absolute path".to_owned(),
+        }),
+    }
+}
+
+#[cfg(unix)]
 fn split_absolute_segments(path: &str) -> Result<Vec<String>, CanonError> {
     if !path.starts_with('/') {
         return Err(CanonError::InvalidPath {
@@ -411,9 +527,26 @@ fn split_absolute_segments(path: &str) -> Result<Vec<String>, CanonError> {
 }
 
 fn segment_prefix_matches(candidate: &[String], prefix: &[String]) -> bool {
-    candidate.len() >= prefix.len() && candidate[..prefix.len()] == prefix[..]
+    candidate.len() >= prefix.len()
+        && candidate
+            .iter()
+            .zip(prefix)
+            .all(|(a, b)| segments_equal(a, b))
 }
 
+#[cfg(unix)]
+fn segments_equal(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// Windows file names are case-insensitive. This only selects a candidate root; the handle walk
+/// decides whether the path is really beneath it.
+#[cfg(windows)]
+fn segments_equal(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+#[cfg(unix)]
 pub(crate) fn build_canonical_string(root: &AllowedRoot, rel_segments: &[String]) -> String {
     if rel_segments.is_empty() {
         return root.canonical_str.clone();
@@ -441,6 +574,7 @@ fn is_fatal_security_error(err: &CanonError) -> bool {
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn map_open_errno(errno: Errno, raw_path: &str) -> CanonError {
     match errno {
         Errno::LOOP => CanonError::SymlinkNotAllowed {
@@ -453,6 +587,7 @@ pub(crate) fn map_open_errno(errno: Errno, raw_path: &str) -> CanonError {
     }
 }
 
+#[cfg(unix)]
 /// Verifies the root directory descriptor has not been tampered with.
 pub(crate) fn verify_root_fd(root: &AllowedRoot, raw_path: &str) -> Result<(), CanonError> {
     let st = fstat(&root.dirfd).map_err(std::io::Error::from)?;
@@ -651,6 +786,7 @@ fn resolve_under_root_linux(
     }
 }
 
+#[cfg(unix)]
 /// Portable component-wise `statat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)` walk.
 ///
 /// Steps one path component at a time starting from `root.dirfd`, rejecting any symlink,

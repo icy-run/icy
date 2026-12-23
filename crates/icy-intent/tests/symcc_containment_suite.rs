@@ -26,6 +26,20 @@ use iso_currency::Currency;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
+/// Absolute path of a made-up workspace on this system.
+#[cfg(not(windows))]
+macro_rules! workspace {
+    () => {
+        "/workspace"
+    };
+}
+#[cfg(windows)]
+macro_rules! workspace {
+    () => {
+        "C:/workspace"
+    };
+}
+
 fn make_owner() -> VerifiedOwnerIdentity {
     VerifiedOwnerIdentity::from_verified_auth(
         "owner-daniel",
@@ -707,7 +721,8 @@ async fn symcc_rejects_escalation_out_of_t3_readonly_parent() {
 
 #[tokio::test]
 async fn symcc_proves_session_contained_in_icy_toml_bundle_and_rejects_widening() {
-    let toml_cfg = r#"
+    let toml_cfg = concat!(
+        r#"
 version = 1
 
 [gateway]
@@ -716,7 +731,9 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "npx"
-allowed_roots = ["/workspace"]
+allowed_roots = [""#,
+        workspace!(),
+        r#""]
 
 [[rules]]
 agent = "*"
@@ -727,7 +744,8 @@ verdict = "allow"
 agent = "*"
 tools = ["files__delete_file", "shell__exec"]
 verdict = "deny"
-"#;
+"#
+    );
     let bundle = compile_and_verify(toml_cfg, None)
         .await
         .expect("icy.toml bundle compiles");
@@ -1677,7 +1695,8 @@ async fn symcc_blocks_vacuous_confirmation_bypass_in_delegation_and_bundle() {
     // 2. Config-bundle vacuous ∅ ⊆ ∅ attack:
     //    `icy.toml` denies `files__delete_file` and `shell__exec`. A session putting
     //    `files__delete_file` in `requires_confirmation` MUST STILL be rejected by SymCC!
-    let toml_cfg = r#"
+    let toml_cfg = concat!(
+        r#"
 version = 1
 
 [gateway]
@@ -1686,7 +1705,9 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "npx"
-allowed_roots = ["/workspace"]
+allowed_roots = [""#,
+        workspace!(),
+        r#""]
 
 [[rules]]
 agent = "*"
@@ -1697,7 +1718,8 @@ verdict = "allow"
 agent = "*"
 tools = ["files__delete_file", "shell__exec"]
 verdict = "deny"
-"#;
+"#
+    );
     let bundle = compile_and_verify(toml_cfg, None)
         .await
         .expect("bundle compiles");

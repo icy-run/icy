@@ -22,6 +22,7 @@ use axum::serve::IncomingStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
+#[cfg(unix)]
 use crate::error::{LocalError, LocalResult};
 
 /// Default filename under `$XDG_RUNTIME_DIR` for the local Unix domain socket.

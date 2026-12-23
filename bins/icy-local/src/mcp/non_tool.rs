@@ -324,11 +324,11 @@ impl ResourceFetcher for ConfinedFileResourceFetcher {
             // `FsConfinement::open_confined` uses `O_PATH` on Linux (cannot `read()` directly).
             // Open a readable handle to the canonical path and verify identical `(dev, ino)`
             // against the kernel-pinned `O_PATH` descriptor (fail-closed on TOCTOU swap).
-            let file = std::fs::File::open(&handle.path.canonical)?;
-            let file_meta = file.metadata()?;
             #[cfg(unix)]
-            {
+            let file = {
                 use std::os::unix::fs::MetadataExt as _;
+                let file = std::fs::File::open(&handle.path.canonical)?;
+                let file_meta = file.metadata()?;
                 if file_meta.dev() != pinned_meta.dev()
                     || file_meta.ino() != pinned_meta.ino()
                     || !file_meta.is_file()
@@ -337,8 +337,11 @@ impl ResourceFetcher for ConfinedFileResourceFetcher {
                         "TOCTOU mismatch reading confined resource: {canonical_path}"
                     )));
                 }
-            }
-            let _ = pinned_file;
+                file
+            };
+            // The Windows handle is readable, so there is nothing to reopen.
+            #[cfg(not(unix))]
+            let file = pinned_file;
 
             let mut buf = Vec::new();
             file.take(MAX_LOCAL_RESOURCE_BYTES + 1)
@@ -1352,7 +1355,7 @@ default_verdict = "deny"
 [upstreams.files]
 transport = "stdio"
 command = "echo"
-allowed_roots = ["{}"]
+allowed_roots = ['{}']
 
 [[rules]]
 agent = "reader-agent"
@@ -1549,7 +1552,7 @@ default_verdict = "deny"
 [upstreams.files]
 transport = "stdio"
 command = "echo"
-allowed_roots = ["{}"]
+allowed_roots = ['{}']
 
 [[rules]]
 agent = "reader-agent"

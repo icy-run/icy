@@ -113,10 +113,12 @@ impl OwnerScopeVerifier {
         }
         let workspace_root_canonical = canonical_root
             .to_str()
+            .and_then(portable_root_string)
             .ok_or_else(|| {
-                CanonError::InvalidConfig("workspace_root is not valid UTF-8".to_owned())
-            })?
-            .to_owned();
+                CanonError::InvalidConfig(
+                    "workspace_root is not a local path in valid UTF-8".to_owned(),
+                )
+            })?;
         let workspace_root_segments = split_segments(&workspace_root_canonical);
 
         let mut own_emails = BTreeSet::new();
@@ -284,5 +286,18 @@ fn split_segments(path_str: &str) -> Vec<String> {
 pub fn canonical_workspace_root(path: &Path) -> Option<String> {
     std::fs::canonicalize(path)
         .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
+        .and_then(|p| portable_root_string(p.to_str()?))
+}
+
+/// Spells a canonicalized path the way [`crate::fs::AllowedRoot::canonical_str`] does.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn portable_root_string(path: &str) -> Option<String> {
+    Some(path.to_owned())
+}
+
+/// Spells a canonicalized path the way [`crate::fs::AllowedRoot::canonical_str`] does.
+#[cfg(windows)]
+fn portable_root_string(path: &str) -> Option<String> {
+    crate::win_fs::portable_path(path).ok()
 }

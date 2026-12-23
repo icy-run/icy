@@ -35,7 +35,7 @@ Always-on agents send email, edit files and move money while you're away. icy si
 
 ## Quickstart
 
-icy runs on Linux and macOS. It doesn't build on Windows yet.
+icy runs on Linux, macOS and Windows. Windows support is new: its sandbox, file and key tests pass there, but the full gateway tests only run on Linux and macOS so far. On Windows, put `cvc5.exe` on your PATH, and set a Node server's `command` to `node.exe` with the server's script in `args`, because icy refuses `.cmd` launchers such as `npx.cmd`.
 
 **1. Install.** You need [Rust](https://rustup.rs) 1.89 or newer and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules at startup.
 

@@ -19,6 +19,8 @@ pub mod money;
 pub mod scope;
 pub mod shell_ast;
 pub mod url_guard;
+#[cfg(windows)]
+mod win_fs;
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};

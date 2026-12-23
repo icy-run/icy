@@ -2005,7 +2005,7 @@ default_verdict = "deny"
 [upstreams.files]
 transport = "stdio"
 command = "echo"
-allowed_roots = ["{}"]
+allowed_roots = ['{}']
 
 [[rules]]
 agent = "reader-agent"

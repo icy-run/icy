@@ -581,6 +581,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     #[test]
     fn dry_run_install_generates_valid_linux_systemd_unit_without_writing() {
         let tmp = TempDir::new().expect("tempdir");

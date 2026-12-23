@@ -7,7 +7,9 @@
 //! - Loading a keyfile whose POSIX mode allows group or world access fails closed.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -292,10 +294,31 @@ pub fn decode_hex_32(hex_str: &str) -> LocalResult<[u8; 32]> {
 /// Returns the default directory for local `icy` keys and state (`$HOME/.icy` or `./.icy`).
 #[must_use]
 pub fn default_icy_home_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join(".icy")
-    } else {
-        PathBuf::from(".icy")
+    user_home_dir().map_or_else(|| PathBuf::from(".icy"), |home| home.join(".icy"))
+}
+
+/// Returns the user's home directory: `$HOME`, or on Windows `%USERPROFILE%` if that is not set.
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
+    home.map(PathBuf::from)
+}
+
+/// Creates a new file that only the current user can read and write.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    return icy_sandbox::win_handle::create_private_file(path);
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
 }
 
@@ -348,14 +371,7 @@ fn write_secret_file_0600(path: &Path, contents: &[u8]) -> LocalResult<()> {
         .unwrap_or_else(|| Path::new("."));
     let tmp_path = parent.join(format!(".icy_secret.{}.tmp", Uuid::now_v7()));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-
-    let mut file = opts.open(&tmp_path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut file = create_private_file(&tmp_path)?;
 
     if let Err(err) = (|| -> std::io::Result<()> {
         file.write_all(contents)?;
@@ -412,6 +428,14 @@ fn read_secret_file_0600(path: &Path) -> LocalResult<String> {
         }
     }
 
+    #[cfg(windows)]
+    if !icy_sandbox::win_handle::is_restricted_to_owner(&file)? {
+        return Err(LocalError::Key(format!(
+            "refusing to load private key {}: other users can open it",
+            path.display()
+        )));
+    }
+
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
     Ok(contents)
@@ -456,6 +480,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let kp = DeviceKeyPair::generate("dev-unit-1");
         let key_path = kp.save_to_dir(dir.path()).expect("save keypair");
+        assert!(key_path.is_file());
 
         #[cfg(unix)]
         {
@@ -520,8 +545,8 @@ mod tests {
         let target_file = sym_dir.path().join("target.pem");
         fs::write(&target_file, "placeholder").expect("write target");
         fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).expect("chmod target");
-        let sym_key_path = sym_dir.path().join(DEVICE_KEY_FILENAME);
-        symlink(&target_file, &sym_key_path).expect("create symlink");
+        let symkey_path = sym_dir.path().join(DEVICE_KEY_FILENAME);
+        symlink(&target_file, &symkey_path).expect("create symlink");
 
         let save_err = kp
             .save_to_dir(sym_dir.path())

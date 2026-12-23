@@ -7,6 +7,24 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Splits an absolute path in canonical form into its drive and the rest, which starts with `/`.
+///
+/// The drive is empty except on Windows, where canonical paths look like `C:/work/notes.txt`.
+/// Returns `None` if `path` is not absolute.
+#[must_use]
+pub fn split_canonical_root(path: &str) -> Option<(&str, &str)> {
+    if path.starts_with('/') {
+        return Some(("", path));
+    }
+    let bytes = path.as_bytes();
+    (cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/')
+        .then(|| path.split_at(2))
+}
+
 /// Canonicalized filesystem path bound to an allowed root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

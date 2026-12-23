@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "OS-level child process confinement (Linux Landlock + seccomp-bpf + mount-ns fallback, macOS Seatbelt)"
+description = "OS-level child process confinement (Linux Landlock + seccomp-bpf + mount-ns fallback, macOS Seatbelt, Windows AppContainer)"
 
 # Note: intentionally does NOT inherit workspace `unsafe_code = "deny"` because OS
 # pre_exec confinement requires narrowly scoped `unsafe` around `CommandExt::pre_exec`,
@@ -24,6 +24,10 @@ landlock.workspace = true
 libc.workspace = true
 seccompiler.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows-sys.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
@@ -31,3 +35,7 @@ tempfile.workspace = true
 # `#[allow(unsafe_code)]` around OS pre_exec / prctl / namespace / Landlock syscalls.
 [lints]
 
+
+[[test]]
+name = "windows_appcontainer"
+harness = false

@@ -114,6 +114,21 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 trybuild = "1.0.128"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
 zstd = "0.14.5"
 

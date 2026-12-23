@@ -9,25 +9,33 @@
 //!   back to unprivileged user+mount namespace filesystem isolation + seccomp-bpf.
 //! - **macOS**: Dynamic Seatbelt (SBPL) deny-by-default profile generator
 //!   ([`generate_seatbelt_profile`]) and `/usr/bin/sandbox-exec` invocation wrapper.
+//! - **Windows**: a separate `AppContainer` for each profile, started by a launcher built into
+//!   the `icy` binary.
 
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod profile;
 pub mod seatbelt;
+#[cfg(windows)]
+pub mod win_handle;
+#[cfg(windows)]
+mod windows;
 
 pub use crate::error::SandboxError;
 #[cfg(target_os = "linux")]
 pub use crate::linux::{LandlockKernelSupport, probe_landlock_support};
 pub use crate::profile::SandboxProfile;
 pub use crate::seatbelt::generate_seatbelt_profile;
+#[cfg(windows)]
+pub use crate::windows::init_launcher;
 
 /// Configures OS-level confinement on `cmd` (`tokio::process::Command`) according to `profile`
 /// before `execve`.
 ///
 /// # Ordering Note
 /// Call `apply_pre_exec` **before** configuring `.stdin(...)`, `.stdout(...)`, `.stderr(...)`, or
-/// `.kill_on_drop(...)` so macOS Seatbelt command wrapping preserves all subsequent stdio settings.
+/// `.kill_on_drop(...)` so macOS and Windows command wrapping preserves all subsequent stdio settings.
 ///
 /// # Errors
 /// Returns [`SandboxError`] if `profile` fails strict validation or if the platform confinement
@@ -48,7 +56,12 @@ pub fn apply_pre_exec(
         seatbelt::wrap_tokio_command(cmd, profile)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::wrap_std_command(cmd.as_std_mut(), profile)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = cmd;
         Err(SandboxError::UnsupportedPlatform(std::env::consts::OS))
@@ -60,7 +73,7 @@ pub fn apply_pre_exec(
 ///
 /// # Ordering Note
 /// Call `apply_std_pre_exec` **before** configuring `.stdin(...)`, `.stdout(...)`, or `.stderr(...)`
-/// so macOS Seatbelt command wrapping preserves all subsequent stdio settings.
+/// so macOS and Windows command wrapping preserves all subsequent stdio settings.
 ///
 /// # Errors
 /// Returns [`SandboxError`] if `profile` fails strict validation or if the platform confinement
@@ -81,7 +94,12 @@ pub fn apply_std_pre_exec(
         seatbelt::wrap_std_command(cmd, profile)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::wrap_std_command(cmd, profile)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = cmd;
         Err(SandboxError::UnsupportedPlatform(std::env::consts::OS))

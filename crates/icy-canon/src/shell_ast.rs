@@ -2224,12 +2224,12 @@ fn is_sensitive_env_var(name: &str) -> bool {
 /// Returns `true` if `path` refers to a known credential, key, secret, or sensitive system file.
 #[must_use]
 pub fn is_sensitive_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
+    let lower = lowercase_path(path);
     if lower.is_empty() {
         return false;
     }
 
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let basename = path_basename(&lower);
     if basename == ".env"
         || basename.starts_with(".env.")
         || basename.ends_with(".env")
@@ -2281,6 +2281,12 @@ pub fn is_sensitive_path(path: &str) -> bool {
         "/etc/master.passwd",
         "/proc/self/environ",
         "/proc/self/mem",
+        "/windows/system32/config/",
+        "/appdata/roaming/microsoft/credentials/",
+        "/appdata/local/microsoft/credentials/",
+        "/appdata/roaming/microsoft/protect/",
+        "/appdata/roaming/gcloud/",
+        "/appdata/roaming/github cli/",
     ];
     if sensitive_substrings.iter().any(|pat| lower.contains(pat)) {
         return true;
@@ -2294,9 +2300,37 @@ pub fn is_sensitive_path(path: &str) -> bool {
     false
 }
 
-fn is_persistence_path(path: &str) -> bool {
+/// Lowercases `path`. On Windows also uses `/` as the only separator and drops a data stream name
+/// and trailing dots and spaces, none of which change the file that is opened.
+fn lowercase_path(path: &str) -> String {
     let lower = path.trim().to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if !cfg!(windows) {
+        return lower;
+    }
+    let lower = lower.replace('\\', "/");
+    let drive = if lower.as_bytes().get(1) == Some(&b':') {
+        2
+    } else {
+        0
+    };
+    let name = lower.rfind('/').map_or(drive, |i| i + 1);
+    let end = lower[name..].find(':').map_or(lower.len(), |i| name + i);
+    lower[..end].trim_end_matches(['.', ' ']).to_owned()
+}
+
+/// Last component of a path from [`lowercase_path`], without a drive such as in `c:notes.txt`.
+fn path_basename(lower: &str) -> &str {
+    let name = lower.rsplit('/').next().unwrap_or(lower);
+    if cfg!(windows) && name.as_bytes().get(1) == Some(&b':') {
+        &name[2..]
+    } else {
+        name
+    }
+}
+
+fn is_persistence_path(path: &str) -> bool {
+    let lower = lowercase_path(path);
+    let basename = path_basename(&lower);
     matches!(
         basename,
         ".bashrc"

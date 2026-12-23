@@ -1,0 +1,2 @@
+# Same bytes on every system: schema tests compare files exactly, and scripts need LF.
+* text=auto eol=lf

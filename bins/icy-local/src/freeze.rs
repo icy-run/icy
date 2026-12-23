@@ -9,14 +9,14 @@
 //! - Cloud-pushed `CloudToDevice::FreezeCommand` frames AFTER strict Ed25519 signature verification.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use chrono::{DateTime, Utc};
 use icy_types::FreezeScope;
@@ -502,13 +502,11 @@ fn persist_freeze_state(path: &Path, snapshot: &PersistedFreezeState) -> LocalRe
     let tmp_path = parent.join(format!(".freeze_state.{}.tmp", uuid::Uuid::now_v7()));
     let json = serde_json::to_string_pretty(snapshot)?;
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp_path)?;
+    let mut file = crate::keys::create_private_file(&tmp_path)?;
     file.write_all(json.as_bytes())?;
     file.sync_all()?;
+    // Windows does not rename a file that is still open here.
+    drop(file);
 
     #[cfg(unix)]
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;

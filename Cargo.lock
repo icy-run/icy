@@ -1875,6 +1875,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2111,6 +2112,7 @@ dependencies = [
  "hex",
  "icy-ml-fixtures",
  "icy-ml-types",
+ "icy-sandbox",
  "icy-types",
  "proptest",
  "rand 0.10.5",
@@ -2182,10 +2184,12 @@ dependencies = [
  "landlock",
  "libc",
  "seccompiler",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

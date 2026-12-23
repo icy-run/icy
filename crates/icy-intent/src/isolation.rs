@@ -576,8 +576,7 @@ impl PlatformNamedSource {
                 }
             }
             NamedSourceKind::PathRoot => {
-                if !identifier.starts_with('/')
-                    || identifier == "/"
+                if icy_types::split_canonical_root(&identifier).is_none_or(|(_, rest)| rest == "/")
                     || identifier.contains('\\')
                     || identifier.contains("//")
                     || identifier.split('/').any(|seg| seg == "." || seg == "..")

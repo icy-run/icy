@@ -8,6 +8,7 @@
 //!   session `allowed_roots` for stdio MCP servers and native shell children.
 
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +21,19 @@ use icy_canon::{
     analyze_shell_command, build_confinement_from_roots, build_shell_sandbox_profile,
     build_stdio_mcp_sandbox_profile,
 };
+
+/// Creates a symlink to a file or a directory. A dangling link is created as a file link.
+#[cfg(windows)]
+fn symlink(
+    target: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    if target.as_ref().is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
 
 // ============================================================================
 // 1. Shell AST Gating (brush-parser)

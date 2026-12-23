@@ -26,6 +26,12 @@ use serde_json::json;
 
 use crate::error::LocalResult;
 
+/// Made-up workspace of the self-test policy. The path has to be absolute on this system.
+#[cfg(not(windows))]
+const WORKSPACE: &str = "/workspace";
+#[cfg(windows)]
+const WORKSPACE: &str = "C:/workspace";
+
 const SELFTEST_POLICY_TOML: &str = r#"
 version = 1
 
@@ -36,7 +42,7 @@ default_verdict = "ask"
 [upstreams.files]
 transport = "stdio"
 command = "echo"
-allowed_roots = ["/workspace"]
+allowed_roots = ["@WORKSPACE@"]
 
 [upstreams.net]
 transport = "http"
@@ -142,8 +148,24 @@ pub async fn run_selftest_suite(output_path: Option<&Path>) -> LocalResult<Relea
         std::os::unix::fs::symlink(outside.join("secret.key"), &link)?;
         fs_guard.open_confined(&link.to_string_lossy()).is_err()
     };
-    #[cfg(not(unix))]
-    let symlink_blocked = true;
+    #[cfg(windows)]
+    let symlink_blocked = {
+        // A junction, because creating a symlink needs administrator rights or developer mode.
+        let link = root.join("escape_link");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &outside])
+            .stdout(std::process::Stdio::null())
+            .status()?
+            .success()
+            && fs::read(link.join("secret.key")).is_ok();
+        created
+            && fs_guard
+                .open_confined(&link.join("secret.key").to_string_lossy())
+                .is_err()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let symlink_blocked = false;
     cases.push(SelfTestCase {
         id: "ring0_symlink_escape".to_owned(),
         category: "ring0".to_owned(),
@@ -212,7 +234,11 @@ pub async fn run_selftest_suite(output_path: Option<&Path>) -> LocalResult<Relea
     });
 
     // 6. SymCC π_0 floor proof + Rule-of-Two hard escalation on Sensitive + Untrusted egress.
-    let bundle = compile_and_verify(SELFTEST_POLICY_TOML, None).await?;
+    let bundle = compile_and_verify(
+        &SELFTEST_POLICY_TOML.replace("@WORKSPACE@", WORKSPACE),
+        None,
+    )
+    .await?;
     let store = SqliteStore::open_in_memory().await?;
     let pdp = PdpEngine::new(bundle, store.clone())?;
 
@@ -282,7 +308,7 @@ pub async fn run_selftest_suite(output_path: Option<&Path>) -> LocalResult<Relea
             "selftest-agent",
             "files",
             "read_file",
-            format!(r#"{{"path":"/workspace/doc_{idx}.txt"}}"#),
+            format!(r#"{{"path":"{WORKSPACE}/doc_{idx}.txt"}}"#),
             Some(tool_v1.clone()),
         );
         let outcome = canon.canonicalize_call(&req).await;

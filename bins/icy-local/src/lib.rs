@@ -75,8 +75,9 @@ pub use crate::freeze::{
 };
 pub use crate::gateway::{
     CheckRequest, CheckResponse, ERROR_CODE_ACTION_STAGED, ERROR_CODE_CANARY_TRIPPED,
-    ERROR_CODE_SEALED_HANDLE_SINK_DENIED, ERROR_CODE_UPSTREAM_NOT_ALLOWED, Gateway, GatewayHealth,
-    GatewayOptions, GatewayRuntimeHandle, GatewaySseEvent, ToolCallInput, ToolCallOutcome,
+    ERROR_CODE_RECORD_FAILED, ERROR_CODE_SEALED_HANDLE_SINK_DENIED,
+    ERROR_CODE_UPSTREAM_NOT_ALLOWED, ERROR_CODE_WATCH_ONLY, Gateway, GatewayHealth, GatewayOptions,
+    GatewayRuntimeHandle, GatewaySseEvent, ToolCallInput, ToolCallOutcome, WatchOnlyRecord,
 };
 pub use crate::hook::{
     DEFAULT_HOOK_GATEWAY_URL, DEFAULT_HOOK_TIMEOUT, HOOK_EXIT_ALLOW, HOOK_EXIT_BLOCKED,

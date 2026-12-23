@@ -2281,3 +2281,43 @@ fn agent_parents_must_exist_and_never_loop() {
         assert!(err.contains("loop"), "{err}");
     }
 }
+
+#[test]
+fn read_tools_name_exact_tools_that_do_not_change_things() {
+    let hash = "0".repeat(64);
+    let check = |tool: &str| {
+        let toml = format!(
+            r#"
+version = 1
+
+[upstreams.mail]
+transport = "http"
+url = "https://mail.example.com/mcp"
+mutating_tools = ["send"]
+
+[agents.watcher]
+token_sha256 = "{hash}"
+watch_only = true
+read_tools = ["{tool}"]
+"#
+        );
+        let config: icy_config::IcyConfig = toml::from_str(&toml).expect("parse");
+        config.validate().map_err(|e| e.to_string())
+    };
+
+    for tool in ["mail__list_new", "hook__read", "mcp__resources_read"] {
+        assert_eq!(check(tool), Ok(()), "{tool}");
+    }
+    for (tool, why) in [
+        ("*", "one exact tool"),
+        ("mail__*", "one exact tool"),
+        ("list_new", "one exact tool"),
+        ("", "one exact tool"),
+        ("shell__exec", "is a shell"),
+        ("mail__run_command", "is a shell"),
+        ("mail__send", "mutating_tools"),
+    ] {
+        let err = check(tool).expect_err(tool);
+        assert!(err.contains(why), "{tool}: {err}");
+    }
+}

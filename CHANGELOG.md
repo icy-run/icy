@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Watch-only agents (`watch_only` and `read_tools` under `[agents.<id>]`): icy checks and records each call but only sends the tools you list.
 - `icy hook` now sends an ask to the owner and waits for the answer, so built-in shell and file tools can be approved from a phone.
 - `icy log local` shows each call's result (succeeded, failed or unknown) and, with `--json`, the SHA-256 of the rules that applied.
 - `parent` under `[agents.<id>]`: a worker can never do more than the agent that started it, and freezing the parent stops the worker.

@@ -266,6 +266,14 @@ pub struct AgentAuthConfig {
     /// wins. Freezing the parent also stops this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Watch-only mode: icy runs its checks on each call and records it, but only sends the tools
+    /// in `read_tools`. Agents under this one (`parent`) are held to the same limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_only: bool,
+    /// Exact tools (`<upstream>__<tool>`) that may still run while `watch_only` is on. List only
+    /// tools that change nothing: icy can't tell whether a tool server is honest about that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_tools: Vec<String>,
 }
 
 impl AgentAuthConfig {
@@ -1090,7 +1098,35 @@ impl IcyConfig {
                     }
                 }
             }
+            for tool in &auth.read_tools {
+                self.validate_read_tool(agent_id, tool)?;
+            }
             self.validate_agent_parents(agent_id)?;
+        }
+        Ok(())
+    }
+
+    /// A `read_tools` entry names one tool, and not one that can change things: no wildcards, no
+    /// shell, and nothing the same file lists under `mutating_tools`.
+    fn validate_read_tool(&self, agent_id: &str, entry: &str) -> Result<(), ConfigError> {
+        let invalid = |why: &str| {
+            Err(ConfigError::Validation(format!(
+                "agents.{agent_id}.read_tools entry '{entry}' {why}"
+            )))
+        };
+        let Ok(ToolPattern::Exact { upstream, .. }) = validate_tool_pattern(entry) else {
+            return invalid("must be one exact tool name, '<upstream>__<tool>'");
+        };
+        if is_shell_tool(&entry.to_ascii_lowercase()) {
+            return invalid("is a shell, which can change anything");
+        }
+        let tool = &entry[upstream.len() + 2..];
+        if self.upstreams.get(upstream).is_some_and(|u| {
+            u.mutating_tools
+                .iter()
+                .any(|t| t == "*" || t == tool || t == entry)
+        }) {
+            return invalid("is also listed in that upstream's mutating_tools");
         }
         Ok(())
     }
@@ -1445,14 +1481,7 @@ fn validate_sealed_sink_tool(tool: &str) -> Result<(), ConfigError> {
     }
 
     let tool_lc = tool.to_ascii_lowercase();
-    if FORBIDDEN_SHELL_EXACT_TOOLS.contains(&tool_lc.as_str())
-        || FORBIDDEN_SHELL_TOOL_PREFIXES
-            .iter()
-            .any(|prefix| tool_lc.starts_with(prefix))
-        || FORBIDDEN_SHELL_TOOL_SUFFIXES
-            .iter()
-            .any(|suffix| tool_lc.ends_with(suffix))
-    {
+    if is_shell_tool(&tool_lc) {
         return Err(ConfigError::Validation(format!(
             "sealed_handles.allowed_sinks tool '{tool}' is forbidden: shell/command execution sinks may never rehydrate sealed handles"
         )));
@@ -1536,6 +1565,17 @@ pub(crate) fn validate_agent_pattern(agent: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether a lowercase tool name is a shell or runs commands.
+fn is_shell_tool(tool_lc: &str) -> bool {
+    FORBIDDEN_SHELL_EXACT_TOOLS.contains(&tool_lc)
+        || FORBIDDEN_SHELL_TOOL_PREFIXES
+            .iter()
+            .any(|prefix| tool_lc.starts_with(prefix))
+        || FORBIDDEN_SHELL_TOOL_SUFFIXES
+            .iter()
+            .any(|suffix| tool_lc.ends_with(suffix))
 }
 
 /// Parsed form of a validated tool pattern from `icy.toml`.

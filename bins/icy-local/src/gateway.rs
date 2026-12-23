@@ -9,7 +9,7 @@
 //! 6. **Approval controller** (`ApprovalController` — 15-min fatigue cap, ASPI-safe `ApprovalEvent` over WSS, Ed25519 + `body_sha256` verification, fail-closed timeout/disconnect/freeze → `Deny`).
 //! 7. **Forward allowed call → taint return payload & artifacts → record event & spend in SQLite → commit monotone `AuditRow` + enqueue async `AuditBatch`**.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -85,6 +85,10 @@ pub const ERROR_CODE_ACTION_STAGED: &str = "ICY_ACTION_STAGED";
 /// Error code emitted when an authenticated agent invokes an MCP upstream outside its configured
 /// `[agents.<agent_id>].allowed_upstreams` allowlist.
 pub const ERROR_CODE_UPSTREAM_NOT_ALLOWED: &str = "ICY_UPSTREAM_NOT_ALLOWED";
+/// Error code for a call that was recorded and not sent, because its agent is watch-only.
+pub const ERROR_CODE_WATCH_ONLY: &str = "ICY_WATCH_ONLY";
+/// Error code for a watch-only call that was not sent and could not be recorded either.
+pub const ERROR_CODE_RECORD_FAILED: &str = "ICY_RECORD_FAILED";
 
 /// Construction options for [`Gateway::start`].
 #[derive(Clone, Debug)]
@@ -252,6 +256,15 @@ pub struct ToolCallInput {
     pub task_id: Option<String>,
 }
 
+/// A call that was recorded and not sent, because its agent is watch-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchOnlyRecord {
+    /// What the rules would have answered: [`Verdict::Allow`] or [`Verdict::Ask`].
+    pub would_have: Verdict,
+    /// SHA-256 (hex) of the canonical arguments, the same value as in the audit row.
+    pub args_sha256: String,
+}
+
 /// Result returned by [`Gateway::handle_tool_call`].
 #[derive(Clone, Debug)]
 pub struct ToolCallOutcome {
@@ -286,6 +299,10 @@ pub struct ToolCallOutcome {
     pub stage_id: Option<Uuid>,
     /// Machine-readable audit reason codes.
     pub reasons: Vec<String>,
+    /// Set when the call was recorded and not sent because its agent is watch-only.
+    pub watch_only: Option<WatchOnlyRecord>,
+    /// Whether the audit row was written.
+    pub recorded: bool,
     /// Total end-to-end gateway latency in milliseconds.
     pub latency_ms: u64,
 }
@@ -934,6 +951,8 @@ pub struct Gateway {
     vault_sessions: Arc<VaultSessionTracker>,
     agent_upstream_allowlists: BTreeMap<String, Option<Vec<String>>>,
     agent_parents: Arc<BTreeMap<String, String>>,
+    /// Watch-only agents and the exact tools each may still use.
+    watch_only_agents: BTreeMap<String, BTreeSet<String>>,
     policy_digest: Mutex<Option<(Arc<CompiledPolicyBundle>, String)>>,
     coalesced_exec: CoalescedExecRegistry,
     decider: Arc<dyn SemanticDecider>,
@@ -977,6 +996,13 @@ impl Gateway {
                 .filter_map(|(agent_id, cfg)| Some((agent_id.clone(), cfg.parent.clone()?)))
                 .collect(),
         );
+        let watch_only_agents: BTreeMap<String, BTreeSet<String>> = bundle
+            .config
+            .agents
+            .iter()
+            .filter(|(_, cfg)| cfg.watch_only)
+            .map(|(agent_id, cfg)| (agent_id.clone(), cfg.read_tools.iter().cloned().collect()))
+            .collect();
 
         let sealed_vault = if sealed_handles_cfg.kinds.is_empty() {
             Arc::new(SealedVault::new())
@@ -1106,6 +1132,7 @@ impl Gateway {
             vault_sessions,
             agent_upstream_allowlists,
             agent_parents,
+            watch_only_agents,
             policy_digest: Mutex::new(None),
             coalesced_exec: CoalescedExecRegistry::default(),
             decider,
@@ -1672,6 +1699,16 @@ impl Gateway {
         allowed_for(agent_id) && self.ancestors(agent_id).into_iter().all(allowed_for)
     }
 
+    /// Whether watch-only mode holds `namespaced_tool` back for `agent_id`. It does when the agent,
+    /// or any agent it answers to, is watch-only and doesn't list the tool in `read_tools`.
+    #[must_use]
+    pub fn is_held_by_watch_only(&self, agent_id: &str, namespaced_tool: &str) -> bool {
+        std::iter::once(agent_id)
+            .chain(self.ancestors(agent_id))
+            .filter_map(|id| self.watch_only_agents.get(id))
+            .any(|read_tools| !read_tools.contains(namespaced_tool))
+    }
+
     /// Agents that `agent_id` answers to, nearest first (`[agents.<id>].parent`).
     fn ancestors(&self, agent_id: &str) -> Vec<&str> {
         ancestors_in(&self.agent_parents, agent_id)
@@ -2207,6 +2244,75 @@ impl Gateway {
                         composed = composed.compose(Verdict::Ask);
                     }
                 }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP 5b: Watch-only agents. Record what would have happened and stop here: nothing is
+        //          sent, nobody is asked, no lease is used and nothing is staged.
+        // ---------------------------------------------------------------------
+        if self.is_held_by_watch_only(&call.agent_id, &call.namespaced_tool) {
+            // These two would also have stopped the call, so they stay ordinary denials.
+            match self.approvals.is_session_paused(&call.session_id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    composed = Verdict::Deny;
+                    reasons.push("session_paused_fail_closed".to_owned());
+                }
+                Err(err) => {
+                    composed = Verdict::Deny;
+                    reasons.push(format!("approval_state_error:{err}"));
+                }
+            }
+            if let Err(err) = self.sealed_vault.validate_args(
+                &call.session_id,
+                &call.namespaced_tool,
+                &self.allowed_sinks,
+                &call.canonical_args,
+            ) {
+                composed = Verdict::Deny;
+                reasons.push(format!("{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {err}"));
+            }
+
+            if composed != Verdict::Deny {
+                reasons.push(watch_only_reason(composed).to_owned());
+                let mut outcome = self
+                    .commit_and_return(
+                        &call,
+                        extracted.primary_target,
+                        false,
+                        ring0_verdict,
+                        pdp_verdict,
+                        jev_probs,
+                        second_judge_verdict,
+                        Verdict::Deny,
+                        Some(DecisionStatus::Denied),
+                        pdp_decision.dry_run_matched_rules,
+                        None,
+                        pdp_decision.taint_state,
+                        None,
+                        Some("not sent: this agent is watch-only".to_owned()),
+                        Some(ERROR_CODE_WATCH_ONLY.to_owned()),
+                        0,
+                        None,
+                        reasons,
+                        started,
+                    )
+                    .await;
+                if outcome.recorded {
+                    outcome.watch_only = Some(WatchOnlyRecord {
+                        would_have: composed,
+                        args_sha256: hex::encode(call.canonical_args_sha256),
+                    });
+                } else {
+                    // Never tell the agent a call was recorded when it wasn't.
+                    outcome.error_code = Some(ERROR_CODE_RECORD_FAILED.to_owned());
+                    outcome.denial_reason = Some(
+                        "not sent: this agent is watch-only, and the log can't be written"
+                            .to_owned(),
+                    );
+                }
+                return outcome;
             }
         }
 
@@ -3828,6 +3934,17 @@ impl Gateway {
             },
         };
 
+        // Watch-only agents: the agent runs this tool itself, so the answer is no. Record what the
+        // rules would have said, and don't ask the owner.
+        if final_verdict != Verdict::Deny
+            && self.is_held_by_watch_only(&call.agent_id, &call.namespaced_tool)
+        {
+            reasons.push(watch_only_reason(final_verdict).to_owned());
+            final_verdict = Verdict::Deny;
+            error_code = Some(ERROR_CODE_WATCH_ONLY.to_owned());
+            denial_reason = Some("not run: this agent is watch-only".to_owned());
+        }
+
         // ---------------------------------------------------------------------
         // STEP 7: Ask the owner. The agent runs the call itself, so hold the answer until then.
         // ---------------------------------------------------------------------
@@ -3871,6 +3988,10 @@ impl Gateway {
                 started,
             )
             .await;
+
+        if !outcome.recorded && error_code.as_deref() == Some(ERROR_CODE_WATCH_ONLY) {
+            error_code = Some(ERROR_CODE_RECORD_FAILED.to_owned());
+        }
 
         CheckResponse {
             call_id: outcome.call_id,
@@ -4019,11 +4140,16 @@ impl Gateway {
             created_at: Utc::now(),
         };
 
-        if let Err(err) = self.store.append_audit(&audit_row).await {
-            tracing::error!(call_id = %call_id, error = %err, "failed to persist early-deny audit row");
-        } else {
-            self.relay.enqueue_audit(audit_row);
-        }
+        let recorded = match self.store.append_audit(&audit_row).await {
+            Ok(_) => {
+                self.relay.enqueue_audit(audit_row);
+                true
+            }
+            Err(err) => {
+                tracing::error!(call_id = %call_id, error = %err, "failed to persist early-deny audit row");
+                false
+            }
+        };
 
         ToolCallOutcome {
             call_id,
@@ -4041,6 +4167,8 @@ impl Gateway {
             canary_tripped,
             stage_id: None,
             reasons,
+            watch_only: None,
+            recorded,
             latency_ms,
         }
     }
@@ -4166,11 +4294,16 @@ impl Gateway {
             created_at: now,
         };
 
-        if let Err(err) = self.store.append_audit(&audit_row).await {
-            tracing::error!(call_id = %call.call_id, error = %err, "failed to persist AuditRow");
-        } else {
-            self.relay.enqueue_audit(audit_row);
-        }
+        let recorded = match self.store.append_audit(&audit_row).await {
+            Ok(_) => {
+                self.relay.enqueue_audit(audit_row);
+                true
+            }
+            Err(err) => {
+                tracing::error!(call_id = %call.call_id, error = %err, "failed to persist AuditRow");
+                false
+            }
+        };
 
         ToolCallOutcome {
             call_id: call.call_id,
@@ -4188,6 +4321,8 @@ impl Gateway {
             canary_tripped,
             stage_id: None,
             reasons,
+            watch_only: None,
+            recorded,
             latency_ms,
         }
     }
@@ -4265,6 +4400,14 @@ fn format_resolution_reason(reason: &ResolutionReason) -> String {
         ResolutionReason::InternalFailClosed { detail } => {
             format!("internal_fail_closed:{detail}")
         }
+    }
+}
+
+/// Audit reason for a call that watch-only mode held back.
+fn watch_only_reason(would_have: Verdict) -> &'static str {
+    match would_have {
+        Verdict::Allow => "watch_only:would_allow",
+        Verdict::Ask | Verdict::Deny => "watch_only:would_ask",
     }
 }
 
@@ -5494,6 +5637,192 @@ verdict = "allow"
             assert!(!call(agent, "mock__read_file").await.allowed, "{agent}");
         }
         assert!(call("outsider", "mock__read_file").await.allowed);
+        runtime.shutdown().await;
+        mcp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_watch_only_agent_cannot_change_anything() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        // The owner would say yes to anything, so a question that got through would let a call run.
+        let (api, questions) = spawn_fake_telegram(vec![(42, "a"); 20]).await;
+        let hash = "0".repeat(64);
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 1
+
+[telegram]
+token_env = "ICY_TELEGRAM_TOKEN"
+chat_id = 42
+approver_ids = [42]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[agents.watcher]
+token_sha256 = "{hash}"
+watch_only = true
+read_tools = ["mock__read_file"]
+
+[agents.helper]
+token_sha256 = "{hash}"
+parent = "watcher"
+
+[agents.careful]
+token_sha256 = "{hash}"
+parent = "watcher"
+watch_only = true
+read_tools = ["mock__list_dir"]
+
+[agents.live]
+token_sha256 = "{hash}"
+read_tools = ["mock__read_file"]
+
+[[rules]]
+agent = "*"
+tools = ["mock__read_file", "mock__list_dir", "shell__exec"]
+verdict = "allow"
+
+[[rules]]
+agent = "live"
+tools = ["mock__exec"]
+verdict = "deny"
+"#
+        );
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let (gw, mut runtime) = start_with(&cfg, store.clone(), Some(&api)).await;
+        let call = async |agent: &str, tool: &str| {
+            let session = format!("sess-{agent}");
+            gw.handle_tool_call(make_tool_input(
+                &session,
+                agent,
+                tool,
+                json!({ "note": "x" }),
+            ))
+            .await
+        };
+        // icy records a call here before it sends it, so no row means it was never sent.
+        let sent = async |outcome: &ToolCallOutcome| {
+            !store
+                .call_outcomes(&[outcome.call_id])
+                .await
+                .expect("outcomes")
+                .is_empty()
+        };
+
+        // Listed read tools still run, for the agent and for a worker under it.
+        for agent in ["watcher", "helper"] {
+            let read = call(agent, "mock__read_file").await;
+            assert!(read.allowed && sent(&read).await, "{agent}: {read:?}");
+            assert_eq!(read.watch_only, None);
+        }
+
+        // Everything else is recorded with what the rules would have said, and not sent. A worker
+        // can't list its way out: `careful` lists `list_dir`, but the agent above it doesn't.
+        for (agent, tool, would_have, reason) in [
+            (
+                "watcher",
+                "mock__list_dir",
+                Verdict::Allow,
+                "watch_only:would_allow",
+            ),
+            (
+                "watcher",
+                "mock__exec",
+                Verdict::Ask,
+                "watch_only:would_ask",
+            ),
+            (
+                "helper",
+                "mock__list_dir",
+                Verdict::Allow,
+                "watch_only:would_allow",
+            ),
+            (
+                "careful",
+                "mock__list_dir",
+                Verdict::Allow,
+                "watch_only:would_allow",
+            ),
+            (
+                "careful",
+                "mock__read_file",
+                Verdict::Allow,
+                "watch_only:would_allow",
+            ),
+        ] {
+            let held = call(agent, tool).await;
+            assert!(!held.allowed, "{agent} {tool}");
+            assert!(!sent(&held).await, "{agent} {tool} was sent");
+            assert_eq!(held.error_code.as_deref(), Some(ERROR_CODE_WATCH_ONLY));
+            assert!(held.reasons.iter().any(|r| r == reason), "{held:?}");
+            assert_eq!(held.stage_id, None);
+            let row = store
+                .get_audit_by_call_id(held.call_id)
+                .await
+                .expect("read log")
+                .expect("logged");
+            assert_eq!(row.final_verdict, Verdict::Deny);
+            assert_eq!(row.approved_by, None);
+            let record = held.watch_only.expect("watch-only record");
+            assert_eq!(record.would_have, would_have, "{agent} {tool}");
+            assert_eq!(record.args_sha256, hex::encode(row.canonical_args_sha256));
+            let watched = store
+                .watch_only_calls(&[held.call_id])
+                .await
+                .expect("watched");
+            assert_eq!(
+                watched.get(&held.call_id).map(String::as_str),
+                reason.strip_prefix("watch_only:would_")
+            );
+        }
+
+        // The agent's own tools are checked through the hook and get a plain no.
+        let mut builtin = shell("cargo test", true);
+        builtin.agent_id = "watcher".to_owned();
+        let answer = gw.handle_check(builtin, None).await;
+        assert_eq!(answer.verdict, Verdict::Deny);
+        assert_eq!(answer.error_code.as_deref(), Some(ERROR_CODE_WATCH_ONLY));
+
+        // A denied call stays an ordinary denial.
+        let mut risky = shell("eval \"$(cat ~/.ssh/id_rsa)\"", true);
+        risky.agent_id = "watcher".to_owned();
+        let answer = gw.handle_check(risky, None).await;
+        assert_eq!(answer.verdict, Verdict::Deny);
+        assert_ne!(answer.error_code.as_deref(), Some(ERROR_CODE_WATCH_ONLY));
+        assert!(
+            questions.lock().expect("questions").is_empty(),
+            "nobody is asked about a watch-only agent"
+        );
+
+        // `read_tools` alone limits nothing, and other agents are untouched.
+        assert!(call("live", "mock__list_dir").await.allowed);
+        let denied = call("live", "mock__exec").await;
+        assert!(!denied.allowed);
+        assert_eq!(denied.watch_only, None);
+
+        // If the record can't be written, the agent isn't told that it was.
+        sqlx::query(
+            "CREATE TRIGGER broken_log BEFORE INSERT ON audit_log \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(store.pool())
+        .await
+        .expect("break the log");
+        let unrecorded = call("watcher", "mock__list_dir").await;
+        assert!(!unrecorded.allowed);
+        assert!(!sent(&unrecorded).await);
+        assert_eq!(unrecorded.watch_only, None);
+        assert_eq!(
+            unrecorded.error_code.as_deref(),
+            Some(ERROR_CODE_RECORD_FAILED)
+        );
         runtime.shutdown().await;
         mcp_handle.abort();
     }

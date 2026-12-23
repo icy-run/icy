@@ -91,6 +91,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Which of `call_ids` were recorded and not sent because their agent is watch-only, with what
+    /// the rules would have answered (`"allow"` or `"ask"`).
+    pub async fn watch_only_calls(
+        &self,
+        call_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, StoreError> {
+        let mut found = HashMap::new();
+        for call_id in call_ids {
+            let would: Option<String> = sqlx::query_scalar(
+                "SELECT substr(r.value, length('watch_only:would_') + 1) \
+                 FROM events e, json_each(e.metadata_json, '$.reasons') r \
+                 WHERE e.call_id = ?1 \
+                   AND r.value IN ('watch_only:would_allow', 'watch_only:would_ask') \
+                 LIMIT 1",
+            )
+            .bind(call_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(would) = would {
+                found.insert(*call_id, would);
+            }
+        }
+        Ok(found)
+    }
+
     /// Outcomes for `call_ids`. Calls icy never forwarded are absent. A call that started and
     /// has no result yet is [`CallOutcome::Unknown`].
     pub async fn call_outcomes(

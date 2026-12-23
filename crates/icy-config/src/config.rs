@@ -261,6 +261,11 @@ pub struct AgentAuthConfig {
     /// When `Some`, calls targeting any upstream outside this list fail closed.
     #[serde(default)]
     pub allowed_upstreams: Option<Vec<String>>,
+    /// Agent that starts this one, such as the lead of a swarm. This agent can then never do more
+    /// than its parent: each call is checked against both sets of rules and the stricter answer
+    /// wins. Freezing the parent also stops this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 impl AgentAuthConfig {
@@ -1085,6 +1090,28 @@ impl IcyConfig {
                     }
                 }
             }
+            self.validate_agent_parents(agent_id)?;
+        }
+        Ok(())
+    }
+
+    /// Every `parent` must be a configured agent, and following parents must reach an end.
+    fn validate_agent_parents(&self, agent_id: &str) -> Result<(), ConfigError> {
+        let mut seen = vec![agent_id];
+        let mut current = agent_id;
+        while let Some(parent) = self.agents.get(current).and_then(|a| a.parent.as_deref()) {
+            if !self.agents.contains_key(parent) {
+                return Err(ConfigError::Validation(format!(
+                    "agents.{current}.parent '{parent}' is not a configured agent"
+                )));
+            }
+            if seen.contains(&parent) {
+                return Err(ConfigError::Validation(format!(
+                    "agents.{agent_id}.parent forms a loop through '{parent}'"
+                )));
+            }
+            seen.push(parent);
+            current = parent;
         }
         Ok(())
     }

@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `icy hook` now sends an ask to the owner and waits for the answer, so built-in shell and file tools can be approved from a phone.
+- `icy log local` shows each call's result (succeeded, failed or unknown) and, with `--json`, the SHA-256 of the rules that applied.
+- `parent` under `[agents.<id>]`: a worker can never do more than the agent that started it, and freezing the parent stops the worker.
+- `icy freeze --hard` ends local tool servers and everything they started.
 - Approvals through your own inbox on Cloudflare (`deploy/cloudflare`), set up with a **Deploy to Cloudflare** button.
 - Approvals through your own Discord bot (`[discord]` in `icy.toml`), over Discord's gateway, with no hosted service or public address needed.
 - Approvals through your own Slack app (`[slack]` in `icy.toml`), over Slack's Socket Mode, with no hosted service or public address needed.
@@ -16,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
 ### Fixed
+- `icy hook` no longer turns every allowed built-in tool call into an ask. These tools have no schema to pin.
+- A call to a tool server is no longer sent if icy can't record it first.
 - README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security

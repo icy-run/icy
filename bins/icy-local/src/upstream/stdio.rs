@@ -120,15 +120,20 @@ pub(crate) fn build_stdio_sandbox_profile(
 }
 
 struct StdioSession {
-    #[allow(dead_code)] // Held for `kill_on_drop(true)` child process lifetime.
-    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 pub(crate) struct StdioUpstreamClient {
     upstream: String,
-    session: Mutex<StdioSession>,
+    command: String,
+    args: Vec<String>,
+    allowed_roots: Vec<PathBuf>,
+    /// Kept apart from `session`, because a stuck call holds `session` until it times out.
+    /// `None` after a hard freeze.
+    child: Mutex<Option<Child>>,
+    /// `None` after a hard freeze.
+    session: Mutex<Option<StdioSession>>,
     next_id: AtomicI64,
     timeout: Duration,
 }
@@ -150,6 +155,28 @@ impl StdioUpstreamClient {
         allowed_roots: &[PathBuf],
         timeout: Duration,
     ) -> LocalResult<Self> {
+        let (child, session) = Self::launch(upstream, command, args, allowed_roots)?;
+        let client = Self {
+            upstream: upstream.to_owned(),
+            command: command.to_owned(),
+            args: args.to_vec(),
+            allowed_roots: allowed_roots.to_vec(),
+            child: Mutex::new(Some(child)),
+            session: Mutex::new(Some(session)),
+            next_id: AtomicI64::new(1),
+            timeout,
+        };
+        client.initialize().await?;
+        Ok(client)
+    }
+
+    /// Starts the sandboxed server process.
+    fn launch(
+        upstream: &str,
+        command: &str,
+        args: &[String],
+        allowed_roots: &[PathBuf],
+    ) -> LocalResult<(Child, StdioSession)> {
         let profile = build_stdio_sandbox_profile(command, args, allowed_roots);
 
         let mut cmd = Command::new(command);
@@ -168,6 +195,9 @@ impl StdioUpstreamClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Its own process group, so a hard freeze also ends anything the server started.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| LocalError::Upstream {
             upstream: upstream.to_owned(),
@@ -183,18 +213,69 @@ impl StdioUpstreamClient {
             message: "failed to capture child stdout".to_owned(),
         })?;
 
-        let client = Self {
-            upstream: upstream.to_owned(),
-            session: Mutex::new(StdioSession {
-                child,
+        Ok((
+            child,
+            StdioSession {
                 stdin,
                 stdout: BufReader::new(stdout),
-            }),
-            next_id: AtomicI64::new(1),
-            timeout,
-        };
-        client.initialize().await?;
-        Ok(client)
+            },
+        ))
+    }
+
+    /// Ends the server and anything it started, and waits until it is gone. Returns `false` if it
+    /// was already stopped. A call that was in progress fails with an unknown result.
+    pub(crate) async fn stop(&self) -> LocalResult<bool> {
+        {
+            let mut slot = self.child.lock().await;
+            let Some(child) = slot.as_mut() else {
+                return Ok(false);
+            };
+            #[cfg(unix)]
+            if let Some(group) = child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                match rustix::process::kill_process_group(group, rustix::process::Signal::KILL) {
+                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                    Err(err) => return Err(LocalError::Io(err.into())),
+                }
+            }
+            #[cfg(not(unix))]
+            child.start_kill()?;
+            child.wait().await?;
+            *slot = None;
+        }
+        // Any stuck call has now seen its pipe close and released this lock.
+        *self.session.lock().await = None;
+        Ok(true)
+    }
+
+    /// Starts the server again after [`Self::stop`]. Does nothing if it is running.
+    pub(crate) async fn restart(&self) -> LocalResult<bool> {
+        {
+            let mut slot = self.child.lock().await;
+            if slot.is_some() {
+                return Ok(false);
+            }
+            let (child, session) = Self::launch(
+                &self.upstream,
+                &self.command,
+                &self.args,
+                &self.allowed_roots,
+            )?;
+            *slot = Some(child);
+            *self.session.lock().await = Some(session);
+        }
+        self.initialize().await?;
+        Ok(true)
+    }
+
+    fn stopped(&self) -> LocalError {
+        LocalError::UpstreamRejected {
+            upstream: self.upstream.clone(),
+            message: "stopped by a hard freeze; unfreeze to start it again".to_owned(),
+        }
     }
 
     async fn initialize(&self) -> LocalResult<()> {
@@ -221,7 +302,8 @@ impl StdioUpstreamClient {
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
 
-        let mut session = self.session.lock().await;
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().ok_or_else(|| self.stopped())?;
         tokio::time::timeout(self.timeout, async {
             session.stdin.write_all(line.as_bytes()).await?;
             session.stdin.flush().await
@@ -248,7 +330,8 @@ impl StdioUpstreamClient {
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
 
-        let mut session = self.session.lock().await;
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().ok_or_else(|| self.stopped())?;
         let response_val: Value =
             tokio::time::timeout(self.timeout, async {
                 session

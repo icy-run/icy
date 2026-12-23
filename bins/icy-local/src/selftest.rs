@@ -111,6 +111,7 @@ fn build_canon_req(
         git_branch: None,
         email_recipients: Vec::new(),
         received_at: None,
+        agent_builtin: false,
     }
 }
 

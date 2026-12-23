@@ -219,6 +219,10 @@ struct ServerState {
 pub struct AdminFreezeRequest {
     /// Scope to freeze or thaw (`Global`, `Device`, `Agent`, or `Session`).
     pub scope: FreezeScope,
+    /// On `/admin/freeze`, also end local tool servers and what they started. Needs `Global`
+    /// scope, because agents share those servers.
+    #[serde(default)]
+    pub hard: bool,
 }
 
 /// Response payload returned by `GET /admin/freeze`, `POST /admin/freeze`, and `POST /admin/unfreeze`.
@@ -228,6 +232,9 @@ pub struct AdminFreezeResponse {
     pub applied: Option<FreezeNotification>,
     /// All currently active freezes after the operation.
     pub active_freezes: Vec<FreezeEntry>,
+    /// Local tool servers ended by a hard freeze.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_servers: Vec<String>,
 }
 
 /// Builds the Axum [`Router`] exposing `/mcp` (POST + SSE GET), `/v1/check`, `/healthz`,
@@ -773,6 +780,7 @@ async fn handle_resources_read_fallback(
                 session_id: session_id.to_owned(),
                 agent_id: agent_id.to_owned(),
                 task_id,
+                wait_for_approval: false,
                 namespaced_tool: MCP_RESOURCES_READ_NAMESPACED.to_owned(),
                 args,
             },
@@ -917,6 +925,7 @@ async fn handle_admin_freeze_get(
     let resp = AdminFreezeResponse {
         applied: None,
         active_freezes: state.gateway.freeze_latch().active_entries(),
+        stopped_servers: Vec::new(),
     };
     (StatusCode::OK, Json(resp)).into_response()
 }
@@ -930,15 +939,26 @@ async fn handle_admin_freeze_post(
     if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
         return resp;
     }
-    match state
-        .gateway
-        .apply_local_freeze(req.scope, true, FreezeSource::LocalAdminApi)
-        .await
-    {
-        Ok(applied) => {
+    let result = if !req.hard {
+        state
+            .gateway
+            .apply_local_freeze(req.scope, true, FreezeSource::LocalAdminApi)
+            .await
+            .map(|applied| (applied, Vec::new()))
+    } else if req.scope == FreezeScope::Global {
+        state.gateway.hard_freeze(FreezeSource::LocalAdminApi).await
+    } else {
+        Err(LocalError::Gateway(
+            "a hard freeze must be global, because agents share the tool servers it ends"
+                .to_owned(),
+        ))
+    };
+    match result {
+        Ok((applied, stopped_servers)) => {
             let resp = AdminFreezeResponse {
                 applied: Some(applied),
                 active_freezes: state.gateway.freeze_latch().active_entries(),
+                stopped_servers,
             };
             (StatusCode::OK, Json(resp)).into_response()
         }
@@ -961,13 +981,14 @@ async fn handle_admin_unfreeze_post(
     }
     match state
         .gateway
-        .apply_local_freeze(req.scope, false, FreezeSource::LocalAdminApi)
+        .thaw(req.scope, FreezeSource::LocalAdminApi)
         .await
     {
         Ok(applied) => {
             let resp = AdminFreezeResponse {
                 applied: Some(applied),
                 active_freezes: state.gateway.freeze_latch().active_entries(),
+                stopped_servers: Vec::new(),
             };
             (StatusCode::OK, Json(resp)).into_response()
         }

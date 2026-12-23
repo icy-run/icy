@@ -526,6 +526,7 @@ mod tests {
                 allowed_uid: Some(1000),
                 trusted_harness: false,
                 allowed_upstreams: None,
+                parent: None,
             },
         );
         map.insert(
@@ -535,6 +536,7 @@ mod tests {
                 allowed_uid: Some(2000),
                 trusted_harness: false,
                 allowed_upstreams: None,
+                parent: None,
             },
         );
         map

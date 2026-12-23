@@ -2253,3 +2253,31 @@ fn discord_needs_a_variable_name_a_channel_id_and_approvers() {
     assert!(parse("ICY_DISCORD_TOKEN", "1", r#"["someone"]"#).is_err());
     assert!(parse_config("version = 1\n[discord]\ntoken = \"x\"\n").is_err());
 }
+
+#[test]
+fn agent_parents_must_exist_and_never_loop() {
+    let hash = "0".repeat(64);
+    let config = |agents: &[(&str, Option<&str>)]| {
+        let mut toml = String::from("version = 1\n");
+        for (id, parent) in agents {
+            toml.push_str(&format!("[agents.{id}]\ntoken_sha256 = \"{hash}\"\n"));
+            if let Some(parent) = parent {
+                toml.push_str(&format!("parent = \"{parent}\"\n"));
+            }
+        }
+        let config: icy_config::IcyConfig = toml::from_str(&toml).expect("parse");
+        config.validate().map_err(|e| e.to_string())
+    };
+
+    assert_eq!(config(&[("lead", None), ("worker", Some("lead"))]), Ok(()));
+    let missing = config(&[("worker", Some("ghost"))]).expect_err("unknown parent");
+    assert!(missing.contains("not a configured agent"), "{missing}");
+    for looped in [
+        vec![("a", Some("a"))],
+        vec![("a", Some("b")), ("b", Some("a"))],
+        vec![("x", Some("a")), ("a", Some("b")), ("b", Some("a"))],
+    ] {
+        let err = config(&looped).expect_err("loop");
+        assert!(err.contains("loop"), "{err}");
+    }
+}

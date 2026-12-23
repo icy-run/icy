@@ -34,7 +34,7 @@ use crate::keys::{
     DeviceKeyPair, build_pairing_url, default_icy_home_dir, parse_verifying_key_hex,
 };
 use crate::mcp_admin::McpAdminServer;
-use crate::server::{AdminFreezeRequest, ServerConfig, bind_and_serve};
+use crate::server::{AdminFreezeRequest, AdminFreezeResponse, ServerConfig, bind_and_serve};
 use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
     run_service_uninstall,
@@ -186,6 +186,9 @@ pub enum Command {
         /// Target identifier required for `device`, `agent`, or `session` scopes.
         #[arg(long)]
         target: Option<String>,
+        /// Also end the local tool servers and everything they started. Freezes every agent.
+        #[arg(long)]
+        hard: bool,
         /// Running gateway base URL (must be loopback).
         #[arg(long, default_value = "http://127.0.0.1:8737")]
         gateway_url: String,
@@ -564,6 +567,7 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
         Command::Freeze {
             scope,
             target,
+            hard,
             gateway_url,
             state_file,
             admin_token,
@@ -572,6 +576,7 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             run_freeze_command(
                 freeze_scope,
                 true,
+                hard,
                 &gateway_url,
                 state_file.as_deref(),
                 admin_token.as_deref(),
@@ -588,6 +593,7 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             let freeze_scope = build_freeze_scope(scope, target)?;
             run_freeze_command(
                 freeze_scope,
+                false,
                 false,
                 &gateway_url,
                 state_file.as_deref(),
@@ -1015,6 +1021,7 @@ fn build_loopback_admin_endpoint(gateway_url: &str, admin_path: &str) -> LocalRe
 pub async fn run_freeze_command(
     scope: FreezeScope,
     active: bool,
+    hard: bool,
     gateway_url: &str,
     state_file: Option<&Path>,
     admin_token: Option<&str>,
@@ -1031,11 +1038,18 @@ pub async fn run_freeze_command(
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
+        // Ending or starting tool servers takes longer than flipping the freeze.
+        .timeout(Duration::from_secs(if active && !hard { 5 } else { 60 }))
         .build()?;
 
+    if hard && scope != FreezeScope::Global {
+        return Err(LocalError::Cli(
+            "--hard freezes every agent, so it can't be combined with --scope".to_owned(),
+        ));
+    }
     let mut req = client.post(&endpoint).json(&AdminFreezeRequest {
         scope: scope.clone(),
+        hard,
     });
     if let Some(tok) = admin_token {
         req = req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
@@ -1049,7 +1063,24 @@ pub async fn run_freeze_command(
                 let latch = FreezeLatch::with_state_file(path)?;
                 latch.apply_local(scope.clone(), active, FreezeSource::LocalCli, Utc::now())?;
             }
-            Ok(format!("{verb} {scope:?} via gateway {endpoint}"))
+            let stopped = resp
+                .json::<AdminFreezeResponse>()
+                .await
+                .map(|r| r.stopped_servers)
+                .unwrap_or_default();
+            let mut out = format!("{verb} {scope:?} via gateway {endpoint}");
+            if hard {
+                let _ = write!(
+                    out,
+                    "\n{}",
+                    if stopped.is_empty() {
+                        "No local tool servers were running.".to_owned()
+                    } else {
+                        format!("Ended tool servers: {}", stopped.join(", "))
+                    }
+                );
+            }
+            Ok(out)
         }
         Ok(resp) => {
             let status = resp.status();
@@ -1078,12 +1109,20 @@ pub async fn run_freeze_command(
 pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> LocalResult<String> {
     let store = SqliteStore::open(db_path).await?;
     let rows = store.list_audit_recent(limit).await?;
+    let call_ids: Vec<_> = rows.iter().map(|row| row.call_id).collect();
+    let outcomes = store.call_outcomes(&call_ids).await?;
     store.close().await;
 
     if as_json {
-        return Ok(serde_json::to_string_pretty(&rows)?);
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut entry = serde_json::to_value(row)?;
+            entry["result"] = serde_json::to_value(outcomes.get(&row.call_id))?;
+            entries.push(entry);
+        }
+        return Ok(serde_json::to_string_pretty(&entries)?);
     }
-    Ok(format_audit_table(&rows))
+    Ok(format_audit_table(&rows, &outcomes))
 }
 
 /// Explicitly refreshes pinned upstream MCP tool schema SHA-256 digests (`icy pin refresh`).
@@ -1193,17 +1232,20 @@ fn require_target(scope_name: &str, target: Option<String>) -> LocalResult<Strin
     Ok(value)
 }
 
-fn format_audit_table(rows: &[AuditRow]) -> String {
+fn format_audit_table(
+    rows: &[AuditRow],
+    outcomes: &std::collections::HashMap<uuid::Uuid, icy_store_sqlite::CallOutcomeRecord>,
+) -> String {
     if rows.is_empty() {
         return "No audit entries recorded.".to_owned();
     }
     let mut out = String::from(
-        "TIMESTAMP                 CALL_ID                               AGENT          TOOL                    VERDICT (R0/PDP/FINAL)  APPROVED_BY       LATENCY\n",
+        "TIMESTAMP                 CALL_ID                               AGENT          TOOL                    VERDICT (R0/PDP/FINAL)  APPROVED_BY       RESULT     LATENCY\n",
     );
     for row in rows {
         let _ = writeln!(
             out,
-            "{}  {}  {:<13}  {:<22}  {}/{}/{:<12}  {:<16}  {}ms",
+            "{}  {}  {:<13}  {:<22}  {}/{}/{:<12}  {:<16}  {:<9}  {}ms",
             row.created_at.format("%Y-%m-%dT%H:%M:%SZ"),
             row.call_id,
             row.agent_id,
@@ -1212,6 +1254,10 @@ fn format_audit_table(rows: &[AuditRow]) -> String {
             short_verdict(row.pdp_verdict),
             short_verdict(row.final_verdict),
             row.approved_by.as_deref().unwrap_or("-"),
+            // "-" means icy never sent the call: it was blocked, or the agent runs it itself.
+            outcomes
+                .get(&row.call_id)
+                .map_or("-", |o| o.outcome.as_str()),
             row.latency_ms,
         );
     }

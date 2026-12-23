@@ -68,6 +68,15 @@ pub enum LocalError {
         /// Failure detail.
         message: String,
     },
+    /// The tool server definitely did not carry out the call: it answered with an error, or the
+    /// call was never sent.
+    #[error("upstream '{upstream}' error: {message}")]
+    UpstreamRejected {
+        /// Configured upstream name.
+        upstream: String,
+        /// Failure detail.
+        message: String,
+    },
     /// Outbound WSS relay protocol or state error.
     #[error("relay error: {0}")]
     Relay(String),

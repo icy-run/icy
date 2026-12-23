@@ -630,6 +630,37 @@ impl UpstreamManager {
         Ok(report)
     }
 
+    /// Ends every local (stdio) tool server and what it started. Remote (HTTP) servers run
+    /// elsewhere, so icy can only stop sending them calls. Returns the names it stopped.
+    pub async fn stop_local_servers(&self) -> LocalResult<Vec<String>> {
+        let mut stopped = Vec::new();
+        let mut first_error = None;
+        for (name, endpoint) in &self.endpoints {
+            if let UpstreamClient::Stdio(client) = &endpoint.client {
+                match client.stop().await {
+                    Ok(true) => stopped.push(name.clone()),
+                    Ok(false) => {}
+                    // Keep going: one server that won't stop must not save the rest.
+                    Err(err) => first_error = first_error.or(Some(err)),
+                }
+            }
+        }
+        first_error.map_or(Ok(stopped), Err)
+    }
+
+    /// Starts every local tool server that [`Self::stop_local_servers`] ended.
+    pub async fn restart_local_servers(&self) -> LocalResult<usize> {
+        let mut restarted = 0;
+        for endpoint in self.endpoints.values() {
+            if let UpstreamClient::Stdio(client) = &endpoint.client
+                && client.restart().await?
+            {
+                restarted += 1;
+            }
+        }
+        Ok(restarted)
+    }
+
     /// Forwards an already-authorized `tools/call` invocation to `upstream`.
     pub async fn call_tool(
         &self,
@@ -637,13 +668,13 @@ impl UpstreamManager {
         tool: &str,
         arguments: Value,
     ) -> LocalResult<Value> {
-        let endpoint = self
-            .endpoints
-            .get(upstream)
-            .ok_or_else(|| LocalError::Upstream {
-                upstream: upstream.to_owned(),
-                message: format!("unknown upstream '{upstream}'"),
-            })?;
+        let endpoint =
+            self.endpoints
+                .get(upstream)
+                .ok_or_else(|| LocalError::UpstreamRejected {
+                    upstream: upstream.to_owned(),
+                    message: format!("unknown upstream '{upstream}'"),
+                })?;
         endpoint.client.call_tool(tool, arguments).await
     }
 
@@ -731,7 +762,7 @@ pub(crate) fn extract_jsonrpc_result(
     payload: Value,
 ) -> LocalResult<Value> {
     if let Some(err) = payload.get("error") {
-        return Err(LocalError::Upstream {
+        return Err(LocalError::UpstreamRejected {
             upstream: upstream.to_owned(),
             message: format!("upstream JSON-RPC error for '{method}': {err}"),
         });

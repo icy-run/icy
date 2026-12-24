@@ -23,6 +23,19 @@ pub struct HeldActionRecord {
     pub used_call_id: Option<Uuid>,
 }
 
+/// A held action that can still go out, and whose call it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenHeldAction {
+    /// The held action.
+    pub stage_id: Uuid,
+    /// The agent that made the call.
+    pub agent_id: String,
+    /// The session it was made in.
+    pub session_id: String,
+    /// Whether the owner said yes. Otherwise it waits for an answer.
+    pub approved: bool,
+}
+
 impl SqliteStore {
     /// Stores what the owner is asked about a held action. Its `staged_actions` row must exist.
     pub async fn insert_held_action(
@@ -88,6 +101,7 @@ impl SqliteStore {
              SET approved = ?2, decided_by = ?3, auth_strength = ?4, decided_at = ?5, \
                  pass_expires_at = ?6 \
              WHERE stage_id = ?1 AND approved IS NULL AND expires_at > ?7 \
+               AND (?2 = 0 OR frozen_at IS NULL OR frozen_at < ?5) \
                AND EXISTS (SELECT 1 FROM staged_actions s \
                            WHERE s.stage_id = ?1 AND s.status = 'pending')",
         )
@@ -154,6 +168,69 @@ impl SqliteStore {
         }
         tx.commit().await?;
         Ok(used)
+    }
+
+    /// Every held action that waits for an answer, or has a yes that could be used, at `now`.
+    pub async fn open_held_actions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OpenHeldAction>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT s.stage_id, s.agent_id, s.session_id, h.approved IS 1 AS approved \
+             FROM held_actions h JOIN staged_actions s ON s.stage_id = h.stage_id \
+             WHERE h.used_at IS NULL AND COALESCE(h.pass_expires_at, h.expires_at) > ?1 \
+               AND s.status = 'pending'",
+        )
+        .bind(format_rfc3339_nanos(now))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(OpenHeldAction {
+                    stage_id: parse_uuid(&row.try_get::<String, _>("stage_id")?)?,
+                    agent_id: row.try_get("agent_id")?,
+                    session_id: row.try_get("session_id")?,
+                    approved: row.try_get("approved")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Makes a held action refuse a yes that was given before `at`, when a freeze that
+    /// covers it started or ended.
+    pub async fn mark_held_action_frozen(
+        &self,
+        stage_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE held_actions SET frozen_at = MAX(COALESCE(frozen_at, ''), ?2) \
+             WHERE stage_id = ?1 AND used_at IS NULL",
+        )
+        .bind(stage_id.to_string())
+        .bind(format_rfc3339_nanos(at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Closes a held action whose yes hasn't been used. Returns `false` if it was used first.
+    pub async fn cancel_pass(
+        &self,
+        stage_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let closed = sqlx::query(
+            "UPDATE staged_actions SET status = 'rejected_by_user', updated_at = ?2 \
+             WHERE stage_id = ?1 AND status = 'pending' \
+               AND EXISTS (SELECT 1 FROM held_actions h \
+                           WHERE h.stage_id = ?1 AND h.approved = 1 AND h.used_at IS NULL)",
+        )
+        .bind(stage_id.to_string())
+        .bind(format_rfc3339_nanos(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(closed.rows_affected() == 1)
     }
 
     /// Held actions created after `since`, oldest first.

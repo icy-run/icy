@@ -1120,7 +1120,7 @@ impl Gateway {
         let protected_paths = options
             .protected_paths
             .iter()
-            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            .map(|path| comparable_path(&resolve_links(path)))
             .collect();
         let approval_timeout_secs = bundle.config.gateway.approval_timeout_secs;
         let fatigue_cap_15m = bundle.config.gateway.fatigue_cap_15m;
@@ -4788,9 +4788,10 @@ impl Gateway {
 
     fn names_protected_path(&self, call: &CanonicalCall) -> bool {
         call.resolved_paths.iter().any(|path| {
+            let path = comparable_path(Path::new(&path.canonical));
             self.protected_paths
                 .iter()
-                .any(|protected| Path::new(&path.canonical).starts_with(protected))
+                .any(|protected| path.starts_with(protected))
         })
     }
 
@@ -5276,6 +5277,38 @@ fn with_workers(parents: &BTreeMap<String, String>, scope: &FreezeScope) -> Vec<
         );
     }
     scopes
+}
+
+/// `path` with links resolved, or as much of it as exists: the database is created after start.
+fn resolve_links(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            std::fs::canonicalize(parent)
+                .map_or_else(|_| path.to_path_buf(), |parent| parent.join(name))
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `path` in one spelling. Windows writes the same file as `\\?\C:\a` or `C:/A`.
+#[cfg(windows)]
+fn comparable_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().to_lowercase();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+}
+
+/// `path` in one spelling. Outside Windows it already is.
+#[cfg(not(windows))]
+fn comparable_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 /// Whether sending `call` twice could do something twice. Payments have their own single-use key.

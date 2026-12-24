@@ -141,7 +141,7 @@ mode = "{mode}"
 laya_url = "{provider_url}"
 laya_model = "icy-risk"
 base_url = "{provider_url}"
-api_key_file = "{}"
+api_key_file = '{}'
 
 [upstreams.booking]
 transport = "http"
@@ -294,7 +294,15 @@ fn settings_fail_closed() {
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
     };
-    let good = "mode = \"shadow\"\nlaya_url = \"http://127.0.0.1:8000\"\nlaya_model = \"icy-risk\"\nbase_url = \"https://provider.example\"\napi_key_file = \"/nonexistent/key\"";
+    // An absolute path on every platform, spelled so it needs no escaping in TOML.
+    let missing = if cfg!(windows) {
+        "C:/nonexistent/key"
+    } else {
+        "/nonexistent/key"
+    };
+    let good = "mode = \"shadow\"\nlaya_url = \"http://127.0.0.1:8000\"\nlaya_model = \"icy-risk\"\nbase_url = \"https://provider.example\"\napi_key_file = \"MISSING\""
+        .replace("MISSING", missing);
+    let good = good.as_str();
     let cfg = parse(true, good).expect("valid");
     assert!(
         decider_from_settings(&cfg.decider).is_err(),
@@ -307,7 +315,7 @@ fn settings_fail_closed() {
             "https://provider.example",
             "http://localhost:1@provider.example",
         ),
-        good.replace("/nonexistent/key", "key"),
+        good.replace(missing, "key"),
         good.replace("shadow", "allow"),
         good.replace("http://127.0.0.1:8000", "https://laya.example"),
         good.replace("http://127.0.0.1:8000", "http://127.0.0.1:1@laya.example"),

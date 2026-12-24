@@ -23,7 +23,13 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("server") => server(&args[1]),
         Some("tick") => tick(&args[1]),
-        _ => run(),
+        // On a thread with room to check rules, like `icy` itself: Windows gives `main` 1 MB.
+        _ => std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run)
+            .expect("start a thread")
+            .join()
+            .expect("checks passed"),
     }
 }
 

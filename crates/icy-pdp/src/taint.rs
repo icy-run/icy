@@ -105,7 +105,13 @@ pub(crate) async fn resolve_call_taint(
     let mut effective = prior_session_taint.clone();
     let mut provenance = Vec::new();
 
+    // Entries carry the time the taint was seen, not the time of this call. Identical retries then
+    // describe the same question, so the owner is asked once.
     if !is_clean(&prior_session_taint) {
+        let observed_at = store
+            .session_taint_updated_at(&call.session_id)
+            .await?
+            .unwrap_or(observed_at);
         if prior_session_taint.tainted_sources.is_empty() {
             provenance.push(ProvenanceEntry {
                 source_id: format!("session:{}", call.session_id),
@@ -168,6 +174,10 @@ pub(crate) async fn resolve_call_taint(
             .await?;
 
         if !is_clean(&artifact_taint) {
+            let observed_at = store
+                .artifact_taint_updated_at(&path.canonical, ArtifactKind::File)
+                .await?
+                .unwrap_or(observed_at);
             provenance.push(ProvenanceEntry {
                 source_id: path.canonical.clone(),
                 kind: ArtifactKind::File.as_str().to_owned(),
@@ -197,6 +207,10 @@ pub(crate) async fn resolve_call_taint(
             .await?;
 
         if !is_clean(&artifact_taint) {
+            let observed_at = store
+                .artifact_taint_updated_at(mem_key, ArtifactKind::Memory)
+                .await?
+                .unwrap_or(observed_at);
             provenance.push(ProvenanceEntry {
                 source_id: mem_key.clone(),
                 kind: ArtifactKind::Memory.as_str().to_owned(),

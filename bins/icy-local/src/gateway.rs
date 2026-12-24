@@ -1854,6 +1854,21 @@ impl Gateway {
         self.upstreams.list_pinned_tools()
     }
 
+    /// See [`ExtractedCallMetadata::settle_found`]. An agent's own tools have no server, and are
+    /// held to every allowed folder there is.
+    fn settle_found(
+        &self,
+        extracted: &mut ExtractedCallMetadata,
+        upstream: &str,
+        namespaced_tool: &str,
+    ) -> Vec<String> {
+        let checks_paths = self.upstreams.upstream_fs_confinement(upstream).is_some()
+            || (is_agent_builtin(namespaced_tool)
+                && self.upstreams.upstream_transport(upstream).is_none());
+        let has_spend_caps = self.pdp.bundle().config.spend_caps.is_some();
+        extracted.settle_found(checks_paths, has_spend_caps)
+    }
+
     /// Returns whether `agent_id` is permitted to invoke `upstream` under its configured
     /// `[agents.<agent_id>].allowed_upstreams` allowlist. Unconfigured agents have no restriction.
     #[must_use]
@@ -2204,7 +2219,8 @@ impl Gateway {
                 .await;
         }
 
-        let extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
+        let mut extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
+        let owner_asks = self.settle_found(&mut extracted, upstream_name, &namespaced_tool);
         let discovered = self.upstreams.get_tool(&namespaced_tool);
 
         // Enforce per-upstream allowed_roots isolation before combined Ring-0 canonicalization.
@@ -2266,6 +2282,10 @@ impl Gateway {
         if let Some(fs_err) = upstream_fs_violation {
             ring0_verdict = ring0_verdict.compose(Verdict::Deny);
             reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+        for ask in owner_asks {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:{ask}"));
         }
 
         if ring0_verdict == Verdict::Deny {
@@ -3952,7 +3972,8 @@ impl Gateway {
             };
         }
 
-        let extracted = extract_call_metadata(raw_tool_name, args_map);
+        let mut extracted = extract_call_metadata(raw_tool_name, args_map);
+        let owner_asks = self.settle_found(&mut extracted, upstream_name, &req.namespaced_tool);
         let discovered = self.upstreams.get_tool(&req.namespaced_tool);
 
         let mut upstream_fs_violation: Option<String> = None;
@@ -4014,6 +4035,10 @@ impl Gateway {
         if let Some(fs_err) = upstream_fs_violation {
             ring0_verdict = ring0_verdict.compose(Verdict::Deny);
             reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+        for ask in owner_asks {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:{ask}"));
         }
 
         if ring0_verdict == Verdict::Deny {
@@ -4945,12 +4970,55 @@ async fn execute_upstream_and_record(
     user_id: Option<&str>,
     mut taint_state: TaintState,
 ) -> CoalescedExecOutcome {
+    // A file or note takes on the session's labels before it is written. Otherwise a later session
+    // could read it back as clean.
+    if let Err(err) = label_written_artifacts(pdp, call, extracted).await {
+        tracing::error!(call_id = %call.call_id, error = %err, "call not sent: label write failed");
+        return CoalescedExecOutcome::Err(format!(
+            "call not sent, icy can't save where its content came from: {err}"
+        ));
+    }
+
     // Nothing leaves icy without a record. If the log can't be written, the call doesn't run.
     if let Err(err) = store.record_call_started(call.call_id, policy_sha256).await {
         tracing::error!(call_id = %call.call_id, error = %err, "call not sent: log write failed");
         return CoalescedExecOutcome::Err(format!(
             "call not sent, the log can't be written: {err}"
         ));
+    }
+
+    // Count a payment before it is sent, like the started row above. If the answer never comes or
+    // icy stops, the money may be gone, and the caps have to remember it.
+    if let Some(money) = &call.money {
+        let spend_record = SpendRecord {
+            idempotency_key: extracted
+                .spend_idempotency_key
+                .clone()
+                .unwrap_or_else(|| spend_call_id.to_string()),
+            call_id: spend_call_id,
+            session_id: call.session_id.clone(),
+            agent_id: call.agent_id.clone(),
+            user_id: user_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| call.agent_id.clone()),
+            payee: extracted
+                .spend_payee
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            amount: money.clone(),
+            created_at: Utc::now(),
+        };
+        if let Err(err) = store.record_spend(&spend_record).await {
+            tracing::error!(call_id = %spend_call_id, error = %err, "payment not sent: it can't be counted");
+            let detail = format!("payment not sent, icy can't count it: {err}");
+            if let Err(err) = store
+                .record_call_result(call.call_id, CallOutcome::Failed, Some(&detail))
+                .await
+            {
+                tracing::error!(call_id = %call.call_id, error = %err, "failed to record call result");
+            }
+            return CoalescedExecOutcome::Err(detail);
+        }
     }
 
     let response = upstreams
@@ -4976,30 +5044,34 @@ async fn execute_upstream_and_record(
         tracing::error!(call_id = %call.call_id, error = %err, "failed to record call result");
     }
 
+    // Label the session before the agent sees anything the server wrote, error messages included.
+    let answer = match &response {
+        Ok(result) => Some(result),
+        Err(LocalError::UpstreamRejected { .. }) => Some(&Value::Null),
+        Err(_) => None,
+    };
+    let mut label_error = None;
+    if let Some(return_taint) = answer.and_then(|answer| {
+        classify_return_payload_taint(
+            pdp.bundle().trusts_answers_from(&call.upstream),
+            pdp.bundle().returns_private_content(&call.namespaced_tool),
+            &call.namespaced_tool,
+            &call.tool,
+            &call.resolved_paths,
+            answer,
+        )
+    }) {
+        match pdp
+            .record_observation_taint(&call.session_id, &return_taint)
+            .await
+        {
+            Ok(merged) => taint_state = merged,
+            Err(err) => label_error = Some(err),
+        }
+    }
+
     match response {
         Ok(mut result) => {
-            // Taint session monotonically if upstream returned untrusted/sensitive data.
-            if let Some(return_taint) = classify_return_payload_taint(
-                &call.namespaced_tool,
-                &call.tool,
-                &call.resolved_paths,
-                &result,
-            ) {
-                match pdp
-                    .record_observation_taint(&call.session_id, &return_taint)
-                    .await
-                {
-                    Ok(merged) => taint_state = merged,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            session_id = %call.session_id,
-                            "failed to persist return-payload session taint"
-                        );
-                    }
-                }
-            }
-
             // Inbound secret sealing: replace every detected secret in text and structured
             // content blocks with opaque session-scoped `{{ICY_REF:...}}` handles BEFORE
             // returning to the agent or caching for coalesced waiters.
@@ -5012,61 +5084,54 @@ async fn execute_upstream_and_record(
                 0
             };
 
-            // Propagate session taint onto mutated files / persistent memory artifacts.
-            if pdp.bundle().is_mutating(&call.namespaced_tool) {
-                for path in &call.resolved_paths {
-                    let _ = pdp
-                        .propagate_write_taint(
-                            &call.session_id,
-                            &path.canonical,
-                            ArtifactKind::File,
-                        )
-                        .await;
-                }
-                for mem_key in &extracted.memory_keys_written {
-                    let _ = pdp
-                        .propagate_write_taint(&call.session_id, mem_key, ArtifactKind::Memory)
-                        .await;
-                }
+            // Again after the call, for a tool that writes what it fetched, such as a download.
+            if let Err(err) = label_written_artifacts(pdp, call, extracted).await {
+                label_error.get_or_insert(err);
             }
 
-            // Record cumulative spend in SQLite strictly once when the allowed call involved money.
-            if let Some(money) = &call.money {
-                let spend_record = SpendRecord {
-                    idempotency_key: extracted
-                        .spend_idempotency_key
-                        .clone()
-                        .unwrap_or_else(|| spend_call_id.to_string()),
-                    call_id: spend_call_id,
-                    session_id: call.session_id.clone(),
-                    agent_id: call.agent_id.clone(),
-                    user_id: user_id
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| call.agent_id.clone()),
-                    payee: extracted
-                        .spend_payee
-                        .clone()
-                        .unwrap_or_else(|| "unknown".to_owned()),
-                    amount: money.clone(),
-                    created_at: Utc::now(),
-                };
-                if let Err(err) = store.record_spend(&spend_record).await {
-                    tracing::warn!(
-                        call_id = %spend_call_id,
-                        error = %err,
-                        "failed to persist spend_ledger entry"
-                    );
-                }
+            if let Some(err) = label_error {
+                return answer_held_back(call, &err);
             }
-
             CoalescedExecOutcome::Ok {
                 result,
                 taint_state,
                 sealed_handles_count,
             }
         }
-        Err(err) => CoalescedExecOutcome::Err(err.to_string()),
+        Err(err) => match label_error {
+            Some(label_err) => answer_held_back(call, &label_err),
+            None => CoalescedExecOutcome::Err(err.to_string()),
+        },
     }
+}
+
+/// The call went out, but the agent can't have an answer that icy couldn't label.
+fn answer_held_back(call: &CanonicalCall, err: &PdpError) -> CoalescedExecOutcome {
+    tracing::error!(call_id = %call.call_id, error = %err, "answer held back: label write failed");
+    CoalescedExecOutcome::Err(
+        "the call was sent, but its answer was held back because icy couldn't save where it came from"
+            .to_owned(),
+    )
+}
+
+/// Gives every file and memory key `call` writes the session's current taint.
+async fn label_written_artifacts(
+    pdp: &PdpEngine,
+    call: &CanonicalCall,
+    extracted: &ExtractedCallMetadata,
+) -> Result<(), PdpError> {
+    if !pdp.bundle().is_mutating(&call.namespaced_tool) {
+        return Ok(());
+    }
+    for path in &call.resolved_paths {
+        pdp.propagate_write_taint(&call.session_id, &path.canonical, ArtifactKind::File)
+            .await?;
+    }
+    for mem_key in &extracted.memory_keys_written {
+        pdp.propagate_write_taint(&call.session_id, mem_key, ArtifactKind::Memory)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

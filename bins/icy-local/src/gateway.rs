@@ -1946,7 +1946,22 @@ impl Gateway {
             || (is_agent_builtin(namespaced_tool)
                 && self.upstreams.upstream_transport(upstream).is_none());
         let has_spend_caps = self.pdp.bundle().config.spend_caps.is_some();
-        extracted.settle_found(checks_paths, has_spend_caps)
+        let moves_money = self.pdp.bundle().moves_money(namespaced_tool);
+        extracted.settle_found(checks_paths, has_spend_caps, moves_money)
+    }
+
+    /// Completes a payment that names no payee or key. The guard forgets it again unless it is sent.
+    fn complete_payment(
+        &self,
+        extracted: &mut ExtractedCallMetadata,
+        call_id: Uuid,
+    ) -> Option<UnsentPayment> {
+        self.pdp.bundle().config.spend_caps.as_ref()?;
+        let key = extracted.complete_payment(call_id)?;
+        Some(UnsentPayment {
+            canon: Arc::clone(&self.canon),
+            key: Some(key),
+        })
     }
 
     /// The path this call may change that decides what an agent or shell does later, such as
@@ -2359,6 +2374,7 @@ impl Gateway {
 
         let mut extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
         let owner_asks = self.settle_found(&mut extracted, upstream_name, &namespaced_tool);
+        let unsent_payment = self.complete_payment(&mut extracted, call_id);
         let discovered = self.upstreams.get_tool(&namespaced_tool);
 
         // Enforce per-upstream allowed_roots isolation before combined Ring-0 canonicalization.
@@ -3395,6 +3411,9 @@ impl Gateway {
         }
 
         if allowed {
+            if let Some(payment) = unsent_payment {
+                payment.sent();
+            }
             // Strictly post-policy / pre-upstream: clone args ONLY for upstream forwarding
             // (NEVER mutate `call.canonical_args` persisted to SQLite/AuditRow or ApprovalEvent).
             let mut upstream_args = call.canonical_args.clone();
@@ -4186,6 +4205,7 @@ impl Gateway {
 
         let mut extracted = extract_call_metadata(raw_tool_name, args_map);
         let owner_asks = self.settle_found(&mut extracted, upstream_name, &req.namespaced_tool);
+        let unsent_payment = self.complete_payment(&mut extracted, call_id);
         let discovered = self.upstreams.get_tool(&req.namespaced_tool);
 
         let mut upstream_fs_violation: Option<String> = None;
@@ -4620,6 +4640,13 @@ impl Gateway {
                     denial_reason = Some(reason);
                 }
             }
+        }
+
+        // The agent runs an allowed call itself, so from here on the payment counts.
+        if final_verdict != Verdict::Deny
+            && let Some(payment) = unsent_payment
+        {
+            payment.sent();
         }
 
         let outcome = self
@@ -5204,6 +5231,27 @@ fn watch_only_reason(would_have: Verdict) -> &'static str {
 /// Built-in tools that an agent runs itself and only reports through `icy hook`.
 fn is_agent_builtin(namespaced_tool: &str) -> bool {
     namespaced_tool == "shell__exec" || namespaced_tool.starts_with("hook__")
+}
+
+/// A payment that is counted but not sent yet. When dropped, the count is taken back.
+#[derive(Debug)]
+struct UnsentPayment {
+    canon: Arc<Ring0Canonicalizer>,
+    key: Option<String>,
+}
+
+impl UnsentPayment {
+    fn sent(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for UnsentPayment {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key {
+            self.canon.release_payment(key);
+        }
+    }
 }
 
 /// Agents above `agent_id`, nearest first. Settings are checked for loops when they load; the

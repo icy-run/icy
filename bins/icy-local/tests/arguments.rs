@@ -33,7 +33,11 @@ const OUTSIDE: &str = if cfg!(windows) {
 
 /// Each tool with its arguments. All are required, because icy already asks about optional text
 /// the owner didn't declare.
-const TOOLS: [(&str, &[&str]); 8] = [
+const TOOLS: [(&str, &[&str]); 12] = [
+    ("refund_order", &["order_id"]),
+    ("list_refunds", &["order_id"]),
+    ("pay_short", &["amount", "currency"]),
+    ("pay_unclear", &["amount", "currency", "total"]),
     ("copy_source", &["source"]),
     ("copy_options", &["options"]),
     ("copy_payload", &["payload"]),
@@ -50,6 +54,7 @@ fn input_schema(args: &[&str]) -> Value {
         .map(|&arg| {
             let schema = match arg {
                 "options" => input_schema(&["path"]),
+                "amount" => json!({ "type": ["string", "number"] }),
                 _ => json!({ "type": "string" }),
             };
             (arg.to_owned(), schema)
@@ -215,6 +220,34 @@ async fn a_path_or_address_is_checked_whatever_it_is_called() {
     }
     let note = json!({ "content": "see /etc/passwd", "file": "a.md" });
     assert_eq!(icy.stopped("web__copy_note", note).await, None);
+}
+
+#[tokio::test]
+async fn a_payment_without_an_amount_is_held() {
+    let dir = TempDir::new().unwrap();
+    let icy = start(dir.path()).await;
+    let order = json!({ "order_id": "A-1" });
+    let answer = icy.stopped("web__refund_order", order.clone()).await;
+    assert!(answer.unwrap().contains("payment_without_amount"));
+    assert_eq!(icy.stopped("web__list_refunds", order).await, None);
+}
+
+#[tokio::test]
+async fn a_payment_without_payee_or_key_is_counted_each_time() {
+    let dir = TempDir::new().unwrap();
+    let icy = start(dir.path()).await;
+    let pay = json!({ "amount": 30, "currency": "usd" });
+    // Nobody approves this one, so it doesn't use up the limit of 50.
+    let mut unclear = pay.clone();
+    unclear["total"] = json!("30");
+    assert!(icy.stopped("web__pay_unclear", unclear).await.is_some());
+
+    assert_eq!(icy.stopped("web__pay_short", pay.clone()).await, None);
+    let answer = icy.stopped("web__pay_short", pay.clone()).await;
+    assert!(answer.unwrap().contains("spend_quota_violation"));
+    drop(icy);
+    let icy = start(dir.path()).await;
+    assert!(icy.stopped("web__pay_short", pay).await.is_some());
 }
 
 #[tokio::test]

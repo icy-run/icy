@@ -43,6 +43,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
 
 ### Changed
+- With `[spend_caps]` set, icy asks when a tool whose name says it moves money, such as `create_refund`, is called without an amount or with zero. Until now such a call wasn't counted. icy can't recognise a money tool with another kind of name, so give those an `ask` rule.
+- Spend caps now read an amount sent as a plain number and a currency in small letters. A payment without a payee counts as one to a new payee, and one without an `idempotency_key` counts as a new payment each time. All of these were refused before.
 - If a call that can change something never got an answer, sending the same call again within 24 hours asks you first, because the first one may have worked.
 - A payment is never sent twice under one idempotency key.
 - With agent tokens set up, a session belongs to the first agent that uses it.

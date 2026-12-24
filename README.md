@@ -228,6 +228,15 @@ url = "http://127.0.0.1:9102/mcp"
 answers = "trusted"
 ```
 
+icy can tell that a file is private from its path, like `.env`. It can't tell that an inbox or a customer list is, so list the tools that return private content:
+
+```toml
+[upstreams.mail]
+transport = "http"
+url = "http://127.0.0.1:9103/mcp"
+private_tools = ["read_email", "search_emails"]   # or ["*"] for all of them
+```
+
 A tool with a name like `fetch` or `search` stays untrusted even then.
 
 An agent can't drop what it has read by opening a new session. When you've restarted an agent and want it to start fresh, run `icy clear-labels --agent claude-code`. It needs the admin password, like `icy unfreeze`. Files the agent wrote keep their labels. An agent set up with `trusted_harness = true` starts each session fresh by itself, so only use that for a program that keeps its sessions apart.

@@ -189,6 +189,7 @@ pub fn extract_call_metadata(tool_name: &str, args: &Map<String, Value>) -> Extr
 #[must_use]
 pub fn classify_return_payload_taint(
     answers_trusted: bool,
+    listed_private: bool,
     namespaced_tool: &str,
     tool_name: &str,
     resolved_paths: &[CanonicalPath],
@@ -202,7 +203,11 @@ pub fn classify_return_payload_taint(
     } else {
         TrustLevel::Untrusted
     };
-    let mut sens = SensitivityLevel::Public;
+    let mut sens = if listed_private {
+        SensitivityLevel::Sensitive
+    } else {
+        SensitivityLevel::Public
+    };
 
     if EXTERNAL_READ_MARKERS
         .iter()
@@ -295,6 +300,7 @@ mod tests {
         };
         let taint = classify_return_payload_taint(
             true,
+            false,
             "files__read_file",
             "read_file",
             &[sensitive_path],
@@ -305,6 +311,7 @@ mod tests {
 
         let web_taint = classify_return_payload_taint(
             true,
+            false,
             "web__fetch",
             "fetch",
             &[],
@@ -314,12 +321,18 @@ mod tests {
         assert_eq!(web_taint.trust, TrustLevel::Untrusted);
 
         let issue = json!({"body": "hello"});
-        let unlisted =
-            classify_return_payload_taint(false, "desk__get_issue", "get_issue", &[], &issue)
-                .expect("an answer is untrusted unless the owner trusts the server");
+        let unlisted = classify_return_payload_taint(
+            false,
+            false,
+            "desk__get_issue",
+            "get_issue",
+            &[],
+            &issue,
+        )
+        .expect("an answer is untrusted unless the owner trusts the server");
         assert_eq!(unlisted.trust, TrustLevel::Untrusted);
         assert!(
-            classify_return_payload_taint(true, "desk__get_issue", "get_issue", &[], &issue)
+            classify_return_payload_taint(true, false, "desk__get_issue", "get_issue", &[], &issue)
                 .is_none()
         );
     }

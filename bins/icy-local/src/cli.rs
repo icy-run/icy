@@ -100,6 +100,8 @@ new_payee_requires_ask = true
 #
 # icy treats what a tool server returns as untrusted. If only your own systems write it, add:
 # answers = "trusted"
+# List the tools that return private content:
+# private_tools = ["read_email"]
 
 [[rules]]
 agent = "*"

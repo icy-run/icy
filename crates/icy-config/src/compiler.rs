@@ -299,6 +299,18 @@ impl CompiledPolicyBundle {
             .is_some_and(|u| u.answers == AnswerTrust::Trusted)
     }
 
+    /// Returns `true` if the owner listed `namespaced_tool` under its upstream's `private_tools`.
+    pub fn returns_private_content(&self, namespaced_tool: &str) -> bool {
+        let Some((upstream, tool)) = namespaced_tool.split_once("__") else {
+            return false;
+        };
+        self.config.upstreams.get(upstream).is_some_and(|u| {
+            u.private_tools
+                .iter()
+                .any(|t| t == "*" || t == tool || t == namespaced_tool)
+        })
+    }
+
     /// Returns `true` if `namespaced_tool` is classified as an external egress sink.
     pub fn is_egress(&self, namespaced_tool: &str) -> bool {
         self.tool_metadata(namespaced_tool).is_egress

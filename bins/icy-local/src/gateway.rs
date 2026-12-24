@@ -4995,6 +4995,7 @@ async fn execute_upstream_and_record(
     if let Some(return_taint) = answer.and_then(|answer| {
         classify_return_payload_taint(
             pdp.bundle().trusts_answers_from(&call.upstream),
+            pdp.bundle().returns_private_content(&call.namespaced_tool),
             &call.namespaced_tool,
             &call.tool,
             &call.resolved_paths,

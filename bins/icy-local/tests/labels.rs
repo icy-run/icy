@@ -26,7 +26,8 @@ const WORKER: &str = "worker-token-0123456789abcdef";
 const HELPER: &str = "helper-token-0123456789abcdef";
 const HARNESS: &str = "harness-token-0123456789abcdef";
 const ADMIN: &str = "admin-password-0123456789abcdef";
-const TOOLS: [&str; 5] = [
+const TOOLS: [&str; 6] = [
+    "read_inbox",
     "get_issue",
     "web_fetch",
     "send_note",
@@ -101,6 +102,7 @@ url = "http://{tools}/mcp"
 transport = "http"
 url = "http://{tools}/mcp"
 answers = "trusted"
+private_tools = ["read_inbox"]
 
 [[rules]]
 agent = "*"
@@ -219,6 +221,16 @@ async fn private_data_plus_an_issue_is_held_before_it_is_sent() {
     assert!(icy.goes_out(WORKER, "a", "notes__get_issue").await);
     assert!(icy.goes_out(WORKER, "a", "notes__send_note").await);
     assert!(icy.goes_out(WORKER, "a", "desk__get_issue").await);
+    assert!(!icy.goes_out(WORKER, "a", "notes__send_note").await);
+}
+
+#[tokio::test]
+async fn an_inbox_listed_as_private_counts_as_private() {
+    let icy = start(true).await;
+    // On `desk` nobody listed it, so only the outside half is known.
+    assert!(icy.goes_out(WORKER, "a", "desk__read_inbox").await);
+    assert!(icy.goes_out(WORKER, "a", "notes__send_note").await);
+    assert!(icy.goes_out(WORKER, "a", "notes__read_inbox").await);
     assert!(!icy.goes_out(WORKER, "a", "notes__send_note").await);
 }
 

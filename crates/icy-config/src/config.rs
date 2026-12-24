@@ -499,6 +499,10 @@ pub struct UpstreamConfig {
     /// Optional additive list of tool names on this upstream explicitly classified as mutating.
     #[serde(default)]
     pub mutating_tools: Vec<String>,
+    /// Tools on this upstream whose answers hold private content, such as an inbox. `"*"` means
+    /// all of them. Paths that look secret count as private without being listed.
+    #[serde(default)]
+    pub private_tools: Vec<String>,
     /// Whether this server's answers count as text from outside. `untrusted` unless you say
     /// otherwise: set `trusted` only if nobody else can write what it returns.
     #[serde(default)]
@@ -1084,6 +1088,7 @@ impl IcyConfig {
                 .egress_tools
                 .iter()
                 .chain(upstream.mutating_tools.iter())
+                .chain(upstream.private_tools.iter())
             {
                 if tool != "*"
                     && !TOOL_PART_RE.is_match(tool)

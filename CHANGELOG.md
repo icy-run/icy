@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Committed JSON Schema contracts (`schemas/`) and starter agent packs (`packs/`).
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
+- `private_tools` under `[upstreams.<name>]` lists the tools whose answers are private, such as an inbox. Until now icy only knew private content by its file path.
 - `answers = "trusted"` under `[upstreams.<name>]`, for a tool server whose answers only your own systems write.
 - `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
 

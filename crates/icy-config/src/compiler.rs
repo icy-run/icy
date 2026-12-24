@@ -13,8 +13,8 @@ use icy_types::Verdict;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    IcyConfig, PolicyRule, TemporalRule, TemporalScope, ToolPattern, load_extra_cedar_policies,
-    parse_config, validate_tool_pattern,
+    AnswerTrust, IcyConfig, PolicyRule, TemporalRule, TemporalScope, ToolPattern,
+    load_extra_cedar_policies, parse_config, validate_tool_pattern,
 };
 use crate::error::ConfigError;
 use crate::symcc::{SymccProofReport, verify_bounded_by_floor_with_context};
@@ -287,6 +287,16 @@ impl CompiledPolicyBundle {
     /// Classifies a namespaced MCP tool (`upstream__tool`) conservatively (fail-closed).
     pub fn tool_metadata(&self, namespaced_tool: &str) -> ToolMetadata {
         classify_tool(&self.config, namespaced_tool)
+    }
+
+    /// Returns `true` only if the owner marked `upstream`'s answers as trusted. A server that
+    /// isn't in the config is untrusted.
+    #[must_use]
+    pub fn trusts_answers_from(&self, upstream: &str) -> bool {
+        self.config
+            .upstreams
+            .get(upstream)
+            .is_some_and(|u| u.answers == AnswerTrust::Trusted)
     }
 
     /// Returns `true` if `namespaced_tool` is classified as an external egress sink.

@@ -1,12 +1,13 @@
 //! Strictly monotonic session and persistent artifact taint ledger operations.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use icy_types::TaintState;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::codec::{
-    format_rfc3339_nanos, require_non_empty, sens_to_str, str_to_sens, str_to_trust, trust_to_str,
+    format_rfc3339_nanos, parse_rfc3339_utc, require_non_empty, sens_to_str, str_to_sens,
+    str_to_trust, trust_to_str,
 };
 use crate::{SqliteStore, StoreError};
 
@@ -98,7 +99,12 @@ impl SqliteStore {
                 let sens: String = r.try_get("sens")?;
                 let sources: String = r.try_get("tainted_sources_json")?;
                 let current = decode_taint_row(&trust, &sens, &sources)?;
-                (current.join(incoming), true)
+                let merged = current.join(incoming);
+                if merged == current {
+                    // Nothing new, so `updated_at` still says when this taint was first seen.
+                    return Ok(current);
+                }
+                (merged, true)
             }
             None => (TaintState::clean().join(incoming), false),
         };
@@ -136,6 +142,87 @@ impl SqliteStore {
 
         tx.commit().await?;
         Ok(merged)
+    }
+
+    /// When `session_id`'s taint last changed, or `None` if it has none.
+    pub async fn session_taint_updated_at(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<DateTime<Utc>>, StoreError> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT updated_at FROM taint_ledger WHERE session_id = ?1")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        raw.as_deref().map(parse_rfc3339_utc).transpose()
+    }
+
+    /// When the taint of `(artifact_key, kind)` last changed, or `None` if it has none.
+    pub async fn artifact_taint_updated_at(
+        &self,
+        artifact_key: &str,
+        kind: ArtifactKind,
+    ) -> Result<Option<DateTime<Utc>>, StoreError> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT updated_at FROM artifact_taint WHERE artifact_key = ?1 AND kind = ?2",
+        )
+        .bind(artifact_key)
+        .bind(kind.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        raw.as_deref().map(parse_rfc3339_utc).transpose()
+    }
+
+    /// Notes that `agent_key` uses `session_id`, and gives that session the joined taint of every
+    /// session the agent has used. Without this, an agent could drop its taint by picking a new
+    /// session id.
+    pub async fn carry_agent_taint(
+        &self,
+        agent_key: &str,
+        session_id: &str,
+    ) -> Result<TaintState, StoreError> {
+        require_non_empty("agent_key", agent_key)?;
+        require_non_empty("session_id", session_id)?;
+
+        sqlx::query("INSERT OR IGNORE INTO agent_sessions (agent_key, session_id) VALUES (?1, ?2)")
+            .bind(agent_key)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+
+        // DISTINCT, because an agent's sessions mostly end up with the same taint.
+        let rows = sqlx::query(
+            "SELECT DISTINCT t.trust, t.sens, t.tainted_sources_json \
+             FROM agent_sessions a JOIN taint_ledger t ON t.session_id = a.session_id \
+             WHERE a.agent_key = ?1",
+        )
+        .bind(agent_key)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut carried = TaintState::clean();
+        for row in &rows {
+            let trust: String = row.try_get("trust")?;
+            let sens: String = row.try_get("sens")?;
+            let sources: String = row.try_get("tainted_sources_json")?;
+            carried = carried.join(&decode_taint_row(&trust, &sens, &sources)?);
+        }
+
+        let current = self.get_session_taint(session_id).await?;
+        if current.join(&carried) == current {
+            return Ok(current);
+        }
+        self.merge_session_taint(session_id, &carried).await
+    }
+
+    /// Forgets which sessions `agent_key` has used, so its next new session starts clean. The old
+    /// sessions keep their taint. Returns how many sessions were forgotten.
+    pub async fn forget_agent_sessions(&self, agent_key: &str) -> Result<u64, StoreError> {
+        require_non_empty("agent_key", agent_key)?;
+        let done = sqlx::query("DELETE FROM agent_sessions WHERE agent_key = ?1")
+            .bind(agent_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
     }
 
     /// Loads the persistent taint state for `(artifact_key, kind)`, returning
@@ -198,7 +285,12 @@ impl SqliteStore {
                 let sens: String = r.try_get("sens")?;
                 let sources: String = r.try_get("tainted_sources_json")?;
                 let current = decode_taint_row(&trust, &sens, &sources)?;
-                (current.join(incoming), true)
+                let merged = current.join(incoming);
+                if merged == current {
+                    // Nothing new, so `updated_at` still says when this taint was first seen.
+                    return Ok(current);
+                }
+                (merged, true)
             }
             None => (TaintState::clean().join(incoming), false),
         };

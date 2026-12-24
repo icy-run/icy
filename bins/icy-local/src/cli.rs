@@ -35,7 +35,10 @@ use crate::keys::{
     load_or_create_admin_token, parse_verifying_key_hex,
 };
 use crate::mcp_admin::McpAdminServer;
-use crate::server::{AdminFreezeRequest, AdminFreezeResponse, ServerConfig, bind_and_serve};
+use crate::server::{
+    AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
+    ServerConfig, bind_and_serve,
+};
 use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
     run_service_uninstall,
@@ -94,6 +97,9 @@ new_payee_requires_ask = true
 # [upstreams.gmail]
 # transport = "http"
 # url = "http://127.0.0.1:9101/mcp"
+#
+# icy treats what a tool server returns as untrusted. If only your own systems write it, add:
+# answers = "trusted"
 
 [[rules]]
 agent = "*"
@@ -217,6 +223,24 @@ pub enum Command {
         /// Optional local freeze state file updated when offline or alongside the running gateway.
         #[arg(long)]
         state_file: Option<PathBuf>,
+        /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Admin password. If unset, the one icy created is used.
+        #[arg(long, env = "ICY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    /// Let an agent's next new session start without its old labels.
+    ///
+    /// icy remembers what an agent has read across all its sessions. Restart the agent first, so it
+    /// no longer holds that text, then run this. Files it wrote keep their labels.
+    ClearLabels {
+        /// The agent's id in `icy.toml`. Leave it out if you haven't set up agent tokens.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Running gateway base URL (must be loopback).
+        #[arg(long, default_value = "http://127.0.0.1:8737")]
+        gateway_url: String,
         /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
         #[arg(long)]
         key_dir: Option<PathBuf>,
@@ -615,6 +639,15 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                 admin_token.as_deref(),
             )
             .await
+        }
+        Command::ClearLabels {
+            agent,
+            gateway_url,
+            key_dir,
+            admin_token,
+        } => {
+            let admin_token = saved_admin_token(admin_token, key_dir.as_deref())?;
+            run_clear_labels(agent, &gateway_url, admin_token.as_deref()).await
         }
         Command::Log { command } => match command {
             LogCommand::Local { db, limit, json } => run_log_local(&db, limit, json).await,
@@ -1057,6 +1090,40 @@ fn build_loopback_admin_endpoint(gateway_url: &str, admin_path: &str) -> LocalRe
     parsed.set_query(None);
     parsed.set_fragment(None);
     Ok(parsed.to_string())
+}
+
+/// Asks the running gateway to stop carrying an agent's old labels into its new sessions.
+pub async fn run_clear_labels(
+    agent_id: Option<String>,
+    gateway_url: &str,
+    admin_token: Option<&str>,
+) -> LocalResult<String> {
+    let endpoint = build_loopback_admin_endpoint(gateway_url, "/admin/labels/clear")?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let mut req = client.post(&endpoint).json(&AdminLabelsClearRequest {
+        agent_id: agent_id.clone(),
+    });
+    if let Some(tok) = admin_token {
+        req = req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(LocalError::Cli(format!(
+            "gateway admin endpoint {endpoint} returned {status}: {body}"
+        )));
+    }
+    let done: AdminLabelsClearResponse = resp.json().await?;
+    let who = agent_id.as_deref().unwrap_or("agents without tokens");
+    Ok(match done.sessions_forgotten {
+        0 => format!("Nothing to clear for {who}. Check the agent id if you expected something."),
+        n => format!("Cleared {who}: {n} old session(s) no longer pass on their labels."),
+    })
 }
 
 /// Sends a freeze/thaw request to the running loopback admin endpoint (if reachable) and updates

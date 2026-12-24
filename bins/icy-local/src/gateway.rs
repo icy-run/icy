@@ -4945,6 +4945,15 @@ async fn execute_upstream_and_record(
     user_id: Option<&str>,
     mut taint_state: TaintState,
 ) -> CoalescedExecOutcome {
+    // A file or note takes on the session's labels before it is written. Otherwise a later session
+    // could read it back as clean.
+    if let Err(err) = label_written_artifacts(pdp, call, extracted).await {
+        tracing::error!(call_id = %call.call_id, error = %err, "call not sent: label write failed");
+        return CoalescedExecOutcome::Err(format!(
+            "call not sent, icy can't save where its content came from: {err}"
+        ));
+    }
+
     // Nothing leaves icy without a record. If the log can't be written, the call doesn't run.
     if let Err(err) = store.record_call_started(call.call_id, policy_sha256).await {
         tracing::error!(call_id = %call.call_id, error = %err, "call not sent: log write failed");
@@ -4976,30 +4985,33 @@ async fn execute_upstream_and_record(
         tracing::error!(call_id = %call.call_id, error = %err, "failed to record call result");
     }
 
+    // Label the session before the agent sees anything the server wrote, error messages included.
+    let answer = match &response {
+        Ok(result) => Some(result),
+        Err(LocalError::UpstreamRejected { .. }) => Some(&Value::Null),
+        Err(_) => None,
+    };
+    let mut label_error = None;
+    if let Some(return_taint) = answer.and_then(|answer| {
+        classify_return_payload_taint(
+            pdp.bundle().trusts_answers_from(&call.upstream),
+            &call.namespaced_tool,
+            &call.tool,
+            &call.resolved_paths,
+            answer,
+        )
+    }) {
+        match pdp
+            .record_observation_taint(&call.session_id, &return_taint)
+            .await
+        {
+            Ok(merged) => taint_state = merged,
+            Err(err) => label_error = Some(err),
+        }
+    }
+
     match response {
         Ok(mut result) => {
-            // Taint session monotonically if upstream returned untrusted/sensitive data.
-            if let Some(return_taint) = classify_return_payload_taint(
-                &call.namespaced_tool,
-                &call.tool,
-                &call.resolved_paths,
-                &result,
-            ) {
-                match pdp
-                    .record_observation_taint(&call.session_id, &return_taint)
-                    .await
-                {
-                    Ok(merged) => taint_state = merged,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            session_id = %call.session_id,
-                            "failed to persist return-payload session taint"
-                        );
-                    }
-                }
-            }
-
             // Inbound secret sealing: replace every detected secret in text and structured
             // content blocks with opaque session-scoped `{{ICY_REF:...}}` handles BEFORE
             // returning to the agent or caching for coalesced waiters.
@@ -5012,22 +5024,9 @@ async fn execute_upstream_and_record(
                 0
             };
 
-            // Propagate session taint onto mutated files / persistent memory artifacts.
-            if pdp.bundle().is_mutating(&call.namespaced_tool) {
-                for path in &call.resolved_paths {
-                    let _ = pdp
-                        .propagate_write_taint(
-                            &call.session_id,
-                            &path.canonical,
-                            ArtifactKind::File,
-                        )
-                        .await;
-                }
-                for mem_key in &extracted.memory_keys_written {
-                    let _ = pdp
-                        .propagate_write_taint(&call.session_id, mem_key, ArtifactKind::Memory)
-                        .await;
-                }
+            // Again after the call, for a tool that writes what it fetched, such as a download.
+            if let Err(err) = label_written_artifacts(pdp, call, extracted).await {
+                label_error.get_or_insert(err);
             }
 
             // Record cumulative spend in SQLite strictly once when the allowed call involved money.
@@ -5059,14 +5058,49 @@ async fn execute_upstream_and_record(
                 }
             }
 
+            if let Some(err) = label_error {
+                return answer_held_back(call, &err);
+            }
             CoalescedExecOutcome::Ok {
                 result,
                 taint_state,
                 sealed_handles_count,
             }
         }
-        Err(err) => CoalescedExecOutcome::Err(err.to_string()),
+        Err(err) => match label_error {
+            Some(label_err) => answer_held_back(call, &label_err),
+            None => CoalescedExecOutcome::Err(err.to_string()),
+        },
     }
+}
+
+/// The call went out, but the agent can't have an answer that icy couldn't label.
+fn answer_held_back(call: &CanonicalCall, err: &PdpError) -> CoalescedExecOutcome {
+    tracing::error!(call_id = %call.call_id, error = %err, "answer held back: label write failed");
+    CoalescedExecOutcome::Err(
+        "the call was sent, but its answer was held back because icy couldn't save where it came from"
+            .to_owned(),
+    )
+}
+
+/// Gives every file and memory key `call` writes the session's current taint.
+async fn label_written_artifacts(
+    pdp: &PdpEngine,
+    call: &CanonicalCall,
+    extracted: &ExtractedCallMetadata,
+) -> Result<(), PdpError> {
+    if !pdp.bundle().is_mutating(&call.namespaced_tool) {
+        return Ok(());
+    }
+    for path in &call.resolved_paths {
+        pdp.propagate_write_taint(&call.session_id, &path.canonical, ArtifactKind::File)
+            .await?;
+    }
+    for mem_key in &extracted.memory_keys_written {
+        pdp.propagate_write_taint(&call.session_id, mem_key, ArtifactKind::Memory)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

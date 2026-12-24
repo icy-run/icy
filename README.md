@@ -213,14 +213,30 @@ Each call goes through these steps, and the strictest answer wins. An error or a
 2. **The real target.** Paths, URLs and shell commands are resolved first, so `../../.ssh/id_rsa` or a cloud metadata address written as one number doesn't slip past.
 3. **The tool itself.** A tool whose description changed since icy first saw it is caught.
 4. **Your rules.** They compile to [Cedar](https://www.cedarpolicy.com) policies, along with your spend caps.
-5. **What the session has seen.** If it has read both something sensitive and something untrusted, sending data out becomes an ask.
+5. **What the agent has read.** If it has read both something sensitive and something untrusted, sending data out or changing anything becomes an ask. This carries over when the agent starts a new session. See [Trusted tool servers](#trusted-tool-servers).
 6. **Approval**, when the answer is ask.
 7. **The log.** Each decision becomes a row in a SQLite file on your machine. Before a call is sent, icy records that it started and which rules applied. If that can't be written, the call isn't sent. Afterwards icy adds the result: succeeded, failed, or unknown if no answer came back.
+
+### Trusted tool servers
+
+icy treats what a tool server returns as untrusted, because anyone may have written it: a web page, an email, an issue. If only your own systems write what a server returns, say so:
+
+```toml
+[upstreams.notes]
+transport = "http"
+url = "http://127.0.0.1:9102/mcp"
+answers = "trusted"
+```
+
+A tool with a name like `fetch` or `search` stays untrusted even then.
+
+An agent can't drop what it has read by opening a new session. When you've restarted an agent and want it to start fresh, run `icy clear-labels --agent claude-code`. It needs the admin password, like `icy unfreeze`. Files the agent wrote keep their labels. An agent set up with `trusted_harness = true` starts each session fresh by itself, so only use that for a program that keeps its sessions apart.
 
 ## What icy doesn't do
 
 - **It only sees calls sent through it.** An agent's built-in shell and file tools go around MCP. Add [`icy hook`](./examples/claude-code-hook.md) to cover them: it follows your rules and asks you when a rule or a risky command calls for it.
 - **It isn't a sandbox for your agent.** A process running as your user can read the same files icy can. Run agents you don't trust as a separate user or in a VM.
+- **It doesn't see what agents tell each other.** If one agent passes text to another outside icy, the second one isn't marked as having read it. The same goes for what an agent reads with its own built-in tools.
 - **It doesn't stop prompt injection.** An agent can still be fooled by what it reads. icy limits what it can do next.
 - **It doesn't track model spend.** Spend caps cover payments made through tools, not tokens.
 

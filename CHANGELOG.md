@@ -22,7 +22,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Committed JSON Schema contracts (`schemas/`) and starter agent packs (`packs/`).
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
+- `answers = "trusted"` under `[upstreams.<name>]`, for a tool server whose answers only your own systems write.
+- `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
+
+### Changed
+- You may be asked more often. A tool server's answers now count as untrusted unless you set `answers = "trusted"`, and labels follow an agent into its new sessions. An approval that covers several calls ends when the agent first reads something untrusted, as before, so that happens sooner too.
+
 ### Fixed
+- Identical retries from an agent that had read something untrusted each asked you again. Now they share one question.
 - The paired service is now told when a yes runs out unused, or when an action is closed because its file changed.
 - A power cut could undo icy's last records, so a call or a used yes could go out again. Each record now reaches the disk before the call goes out.
 - `icy hook` no longer turns every allowed built-in tool call into an ask. These tools have no schema to pin.
@@ -30,6 +37,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security
+- Answers from tools such as `get_issue` now count as untrusted. Before, icy went by the tool's name and missed most of them, so an agent that had also read something sensitive could send data out without an ask.
+- An agent can no longer drop its labels by switching to a new session id.
+- If icy can't save where an answer came from, the agent doesn't get the answer. Before, it got the answer and icy only logged a warning.
+- A file or note is labelled before it is written, and isn't written if that fails.
 - Held actions: the owner now sees everything that `redact_fields` doesn't hide. Before, an agent could make its own text look hidden.
 - An argument in `redact_fields` is now hidden even if the agent made it look like it was already hidden.
 - Held actions: a freeze cancels every unused yes it covers. Before, one could still be used after the freeze ended.

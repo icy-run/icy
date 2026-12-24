@@ -21,7 +21,7 @@ pub use compiler::{
     compile_and_verify_file, compile_without_symcc,
 };
 pub use config::{
-    AgentAuthConfig, CanaryTokensConfig, CloudConfig, DEFAULT_APPROVAL_TIMEOUT_SECS,
+    AgentAuthConfig, AnswerTrust, CanaryTokensConfig, CloudConfig, DEFAULT_APPROVAL_TIMEOUT_SECS,
     DEFAULT_FATIGUE_CAP_15M, DEFAULT_LISTEN_ADDR, DEFAULT_TELEMETRY_BATCH_SIZE,
     DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS, DiscordConfig, GatewayConfig, IcyConfig,
     MAX_TEMPORAL_WINDOW_SECS, OtlpConfig, PolicyRule, SUPPORTED_CONFIG_VERSION,

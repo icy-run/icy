@@ -247,6 +247,25 @@ pub struct AdminFreezeRequest {
     pub hard: bool,
 }
 
+/// Stands for every caller when no agent tokens are set up. Not a valid agent id, so it can't clash.
+const NO_TOKEN_AGENT_KEY: &str = "(no agent tokens)";
+
+/// Request payload for `POST /admin/labels/clear`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminLabelsClearRequest {
+    /// Agent whose next new session starts clean. `None` when no agent tokens are set up.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// Response payload returned by `POST /admin/labels/clear`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminLabelsClearResponse {
+    /// How many of the agent's sessions no longer pass on their labels.
+    pub sessions_forgotten: u64,
+}
+
 /// Response payload returned by `GET /admin/freeze`, `POST /admin/freeze`, and `POST /admin/unfreeze`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminFreezeResponse {
@@ -283,6 +302,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
             get(handle_admin_freeze_get).post(handle_admin_freeze_post),
         )
         .route("/admin/unfreeze", post(handle_admin_unfreeze_post))
+        .route("/admin/labels/clear", post(handle_admin_labels_clear))
         .route("/admin/pins/refresh", post(handle_admin_pins_refresh))
         .route("/admin/pins/verify", post(handle_admin_pins_verify))
         .route(
@@ -554,6 +574,18 @@ async fn handle_mcp_post(
     };
 
     let req_id = validated.envelope.id.clone();
+
+    if let Err(err) = carry_agent_taint(&state, &authenticated, &session_id).await {
+        return jsonrpc_error_response(
+            StatusCode::OK,
+            req_id,
+            -32001,
+            "icy can't load this agent's labels, so the call is denied",
+            json!({ "verdict": "deny", "error_code": "ICY_LABELS_UNAVAILABLE", "detail": err }),
+            Some(&session_id),
+            None,
+        );
+    }
 
     match validated.envelope.method.as_str() {
         "initialize" => {
@@ -1051,6 +1083,14 @@ async fn handle_v1_check(
     };
     req.task_id = resolved_task_id;
 
+    if let Err(err) = carry_agent_taint(&state, &authenticated, &req.session_id).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("icy can't load this agent's labels: {err}") })),
+        )
+            .into_response();
+    }
+
     let user_id = extract_header(&headers, HEADER_ICY_USER_ID);
     let check_resp = state.gateway.handle_check(req, user_id).await;
     let call_id_str = check_resp.call_id.to_string();
@@ -1141,6 +1181,37 @@ async fn handle_admin_unfreeze_post(
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_admin_labels_clear(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AdminLabelsClearRequest>,
+) -> Response {
+    if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
+        return resp;
+    }
+    let agent_key = req.agent_id.as_deref().unwrap_or(NO_TOKEN_AGENT_KEY);
+    match state.gateway.store().forget_agent_sessions(agent_key).await {
+        Ok(sessions_forgotten) => {
+            tracing::warn!(
+                agent = agent_key,
+                sessions_forgotten,
+                "owner cleared an agent's labels"
+            );
+            (
+                StatusCode::OK,
+                Json(AdminLabelsClearResponse { sessions_forgotten }),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
@@ -1448,6 +1519,35 @@ fn extract_meta_task_epoch(params: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= MAX_IDENTITY_HEADER_LEN)
         .map(str::to_owned)
+}
+
+/// Gives `session_id` the labels of every session this agent has used, so a new session id is not a
+/// way to drop them. Only a `trusted_harness` caller may start a session clean.
+async fn carry_agent_taint(
+    state: &ServerState,
+    authenticated: &AuthenticatedAgent,
+    session_id: &str,
+) -> Result<(), String> {
+    if authenticated.trusted_harness {
+        return Ok(());
+    }
+    // Without agent tokens the agent names itself, so all callers count as one.
+    let agent_key = match authenticated.method {
+        AuthMethod::LegacyUnconfigured => NO_TOKEN_AGENT_KEY,
+        _ => &authenticated.agent_id,
+    };
+    match state
+        .gateway
+        .store()
+        .carry_agent_taint(agent_key, session_id)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            tracing::error!(error = %err, agent = agent_key, "call denied: labels unavailable");
+            Err(err.to_string())
+        }
+    }
 }
 
 /// Enforces `X-Icy-Task` rotation locking on `/mcp` and `/v1/check`.
@@ -2553,6 +2653,13 @@ verdict = "allow"
             resp["error"]["data"]["error_code"],
             ERROR_CODE_ELICITATION_DENIED
         );
+
+        // The sensitive session above would carry over and turn this read into an ask.
+        gateway
+            .store()
+            .forget_agent_sessions(NO_TOKEN_AGENT_KEY)
+            .await
+            .expect("start clean");
 
         // 4. resources/read allowed by canon + PDP -> strips readOnlyHint/annotations and taints
         //    both session and task_epoch_id across all content blocks!

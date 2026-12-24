@@ -183,8 +183,12 @@ pub fn extract_call_metadata(tool_name: &str, args: &Map<String, Value>) -> Extr
 
 /// Classifies taint introduced by an upstream tool call's return payload so the session taint
 /// lattice monotonically absorbs untrusted external data or sensitive local data.
+///
+/// An answer is untrusted unless the owner trusts the server (`answers_trusted`). A tool whose name
+/// says it reads from outside, or an answer that says it is untrusted, stays untrusted even then.
 #[must_use]
 pub fn classify_return_payload_taint(
+    answers_trusted: bool,
     namespaced_tool: &str,
     tool_name: &str,
     resolved_paths: &[CanonicalPath],
@@ -193,7 +197,11 @@ pub fn classify_return_payload_taint(
     let lower_tool = tool_name.to_ascii_lowercase();
     let lower_ns = namespaced_tool.to_ascii_lowercase();
 
-    let mut trust = TrustLevel::Trusted;
+    let mut trust = if answers_trusted {
+        TrustLevel::Trusted
+    } else {
+        TrustLevel::Untrusted
+    };
     let mut sens = SensitivityLevel::Public;
 
     if EXTERNAL_READ_MARKERS
@@ -286,6 +294,7 @@ mod tests {
             verified_beneath_root: true,
         };
         let taint = classify_return_payload_taint(
+            true,
             "files__read_file",
             "read_file",
             &[sensitive_path],
@@ -294,9 +303,24 @@ mod tests {
         .expect("sensitive file should taint");
         assert_eq!(taint.sens, SensitivityLevel::Sensitive);
 
-        let web_taint =
-            classify_return_payload_taint("web__fetch", "fetch", &[], &json!({"body": "hello"}))
-                .expect("web fetch should taint untrusted");
+        let web_taint = classify_return_payload_taint(
+            true,
+            "web__fetch",
+            "fetch",
+            &[],
+            &json!({"body": "hello"}),
+        )
+        .expect("web fetch should taint untrusted");
         assert_eq!(web_taint.trust, TrustLevel::Untrusted);
+
+        let issue = json!({"body": "hello"});
+        let unlisted =
+            classify_return_payload_taint(false, "desk__get_issue", "get_issue", &[], &issue)
+                .expect("an answer is untrusted unless the owner trusts the server");
+        assert_eq!(unlisted.trust, TrustLevel::Untrusted);
+        assert!(
+            classify_return_payload_taint(true, "desk__get_issue", "get_issue", &[], &issue)
+                .is_none()
+        );
     }
 }

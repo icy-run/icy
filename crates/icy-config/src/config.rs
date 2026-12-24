@@ -499,6 +499,21 @@ pub struct UpstreamConfig {
     /// Optional additive list of tool names on this upstream explicitly classified as mutating.
     #[serde(default)]
     pub mutating_tools: Vec<String>,
+    /// Whether this server's answers count as text from outside. `untrusted` unless you say
+    /// otherwise: set `trusted` only if nobody else can write what it returns.
+    #[serde(default)]
+    pub answers: AnswerTrust,
+}
+
+/// How far to trust what a tool server returns.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerTrust {
+    /// Anyone could have written the answer, such as a web page, an email or an issue.
+    #[default]
+    Untrusted,
+    /// Only the owner's own systems write the answer.
+    Trusted,
 }
 
 /// `[spend_caps]` configuration section with exact base-10 `Decimal` caps and ISO-4217 currency.

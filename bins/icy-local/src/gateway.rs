@@ -468,6 +468,36 @@ struct GatewayRelayHandler {
     held_reports: Option<mpsc::UnboundedSender<Uuid>>,
 }
 
+impl GatewayRelayHandler {
+    /// Ends a freeze. The freeze lasts until every waiting action has noted when it ended, so a yes
+    /// that was given during it and comes right after this command is refused too.
+    fn on_thaw_command(&self, scope: FreezeScope, issued_at: DateTime<Utc>) {
+        let store = self.store.clone();
+        let reports = self.held_reports.clone();
+        let freeze_latch = Arc::clone(&self.freeze_latch);
+        let agent_parents = Arc::clone(&self.agent_parents);
+        let device_id = self.device_keypair.device_id().to_owned();
+        let sse_tx = self.sse_tx.clone();
+        tokio::spawn(async move {
+            if is_frozen_scope(&freeze_latch, &scope) {
+                let scopes = with_workers(&agent_parents, &scope);
+                cancel_passes(&store, reports.as_ref(), &device_id, &scopes, issued_at).await;
+            }
+            // Refused if a newer freeze came in meanwhile.
+            match freeze_latch.apply_verified_cloud_command(scope.clone(), false, issued_at) {
+                Ok(notification) => {
+                    tracing::info!(scope = ?scope, "applied signed cloud THAW");
+                    let _ = sse_tx.send(GatewaySseEvent {
+                        event: "freeze".to_owned(),
+                        data: serde_json::to_value(&notification).unwrap_or_else(|_| json!({})),
+                    });
+                }
+                Err(err) => tracing::warn!(error = %err, "rejected cloud thaw"),
+            }
+        });
+    }
+}
+
 impl RelayHandler for GatewayRelayHandler {
     fn sign_auth_challenge(&self, device_id: &str, nonce: &[u8; 32]) -> [u8; 64] {
         sign_auth_challenge(self.device_keypair.signing_key(), device_id, nonce)
@@ -526,49 +556,49 @@ impl RelayHandler for GatewayRelayHandler {
             }
         };
 
+        if !active {
+            self.on_thaw_command(scope, issued_at);
+            return;
+        }
+
         match self
             .freeze_latch
-            .apply_verified_cloud_command(scope.clone(), active, issued_at)
+            .apply_verified_cloud_command(scope.clone(), true, issued_at)
         {
             Ok(notification) => {
-                if active {
-                    for worker in with_workers(&self.agent_parents, &scope)
-                        .into_iter()
-                        .skip(1)
-                    {
-                        let _ = self.approvals.deny_all_pending_for_freeze(&worker);
-                        let _ = self.leases.revoke_for_freeze(&worker);
-                        let _ = self.vault_sessions.drop_for_freeze(
-                            &self.sealed_vault,
-                            self.device_keypair.device_id(),
-                            &worker,
-                        );
-                    }
-                    let store = self.store.clone();
-                    let reports = self.held_reports.clone();
-                    let device_id = self.device_keypair.device_id().to_owned();
-                    let scopes = with_workers(&self.agent_parents, &scope);
-                    tokio::spawn(async move {
-                        cancel_passes(&store, reports.as_ref(), &device_id, &scopes, issued_at)
-                            .await;
-                    });
-                    let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
-                    let revoked_leases = self.leases.revoke_for_freeze(&scope);
-                    let dropped_vault_sessions = self.vault_sessions.drop_for_freeze(
+                for worker in with_workers(&self.agent_parents, &scope)
+                    .into_iter()
+                    .skip(1)
+                {
+                    let _ = self.approvals.deny_all_pending_for_freeze(&worker);
+                    let _ = self.leases.revoke_for_freeze(&worker);
+                    let _ = self.vault_sessions.drop_for_freeze(
                         &self.sealed_vault,
                         self.device_keypair.device_id(),
-                        &scope,
+                        &worker,
                     );
-                    tracing::warn!(
-                        scope = ?scope,
-                        cancelled_pending = cancelled.len(),
-                        revoked_leases,
-                        dropped_vault_sessions,
-                        "applied signed cloud FREEZE, cancelled matching pending approvals, revoked active leases, and dropped sealed vault sessions"
-                    );
-                } else {
-                    tracing::info!(scope = ?scope, "applied signed cloud THAW");
                 }
+                let store = self.store.clone();
+                let reports = self.held_reports.clone();
+                let device_id = self.device_keypair.device_id().to_owned();
+                let scopes = with_workers(&self.agent_parents, &scope);
+                tokio::spawn(async move {
+                    cancel_passes(&store, reports.as_ref(), &device_id, &scopes, issued_at).await;
+                });
+                let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
+                let revoked_leases = self.leases.revoke_for_freeze(&scope);
+                let dropped_vault_sessions = self.vault_sessions.drop_for_freeze(
+                    &self.sealed_vault,
+                    self.device_keypair.device_id(),
+                    &scope,
+                );
+                tracing::warn!(
+                    scope = ?scope,
+                    cancelled_pending = cancelled.len(),
+                    revoked_leases,
+                    dropped_vault_sessions,
+                    "applied signed cloud FREEZE, cancelled matching pending approvals, revoked active leases, and dropped sealed vault sessions"
+                );
                 let _ = self.sse_tx.send(GatewaySseEvent {
                     event: "freeze".to_owned(),
                     data: serde_json::to_value(&notification).unwrap_or_else(|_| json!({})),
@@ -1610,9 +1640,22 @@ impl Gateway {
         active: bool,
         source: FreezeSource,
     ) -> LocalResult<FreezeNotification> {
-        let notification =
-            self.freeze_latch
-                .apply_local(scope.clone(), active, source, Utc::now())?;
+        let now = Utc::now();
+        if !active && is_frozen_scope(&self.freeze_latch, &scope) {
+            // Before the freeze ends, so that no yes given during it gets through.
+            let scopes = with_workers(&self.agent_parents, &scope);
+            cancel_passes(
+                &self.store,
+                self.held_reports.as_ref(),
+                &self.device_id,
+                &scopes,
+                now,
+            )
+            .await;
+        }
+        let notification = self
+            .freeze_latch
+            .apply_local(scope.clone(), active, source, now)?;
         if active {
             for scope in with_workers(&self.agent_parents, &scope) {
                 let _ = self.approvals.deny_all_pending_for_freeze(&scope);
@@ -4686,7 +4729,16 @@ fn frozen(
         .find_map(|id| latch.check(device_id, id, session_id))
 }
 
-/// Cancels the unused yeses that a freeze covers. A freeze never fails because of this: while it
+/// Whether exactly this scope is frozen.
+fn is_frozen_scope(latch: &FreezeLatch, scope: &FreezeScope) -> bool {
+    latch
+        .active_entries()
+        .iter()
+        .any(|entry| entry.scope == *scope)
+}
+
+/// Cancels the unused yeses that a freeze covers, and makes waiting actions refuse a yes given
+/// before `at`, when it started or ended. A freeze never fails because of this: while it
 /// lasts nothing goes out, and [`Gateway::handle_tool_call`] cancels a yes that is tried.
 async fn cancel_passes(
     store: &SqliteStore,
@@ -5451,8 +5503,51 @@ url = "http://{mcp_addr}/mcp"
             .await
             .expect("push");
         assert_eq!(next_held().await.0.expect("asked again"), held);
+        let during = answer(&held, true);
         freeze(false).await;
         assert_eq!(status(fourth).await, Some(HeldActionStatus::Waiting));
+
+        // Nor is one given during the freeze that arrives after it.
+        push.send(CloudToDevice::HeldActionDecision(during))
+            .await
+            .expect("push");
+        assert_eq!(next_held().await.0.expect("asked again"), held);
+
+        // The same when the service ends the freeze and passes the yes on right behind it.
+        let command = |active| {
+            icy_approve::sign_freeze_command_frame(
+                &cloud_sk,
+                FreezeScope::Global,
+                active,
+                Utc::now(),
+            )
+        };
+        push.send(command(true)).await.expect("push");
+        let during = answer(&held, true);
+        push.send(command(false)).await.expect("push");
+        push.send(CloudToDevice::HeldActionDecision(during))
+            .await
+            .expect("push");
+        assert_eq!(next_held().await.0.expect("asked again"), held);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gw.freeze_latch().is_global_frozen() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("thawed");
+        assert_eq!(status(fourth).await, Some(HeldActionStatus::Waiting));
+
+        // A new yes counts, and ending a freeze that isn't there leaves it alone.
+        push.send(CloudToDevice::HeldActionDecision(answer(&held, true)))
+            .await
+            .expect("push");
+        assert_eq!(
+            next_held().await.1.expect("result").status,
+            HeldActionStatus::Approved
+        );
+        freeze(false).await;
+        assert_eq!(status(fourth).await, Some(HeldActionStatus::Approved));
 
         // A no closes the action.
         let second = call("rm", None).await.stage_id.expect("held");

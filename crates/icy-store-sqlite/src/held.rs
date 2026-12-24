@@ -196,7 +196,8 @@ impl SqliteStore {
             .collect()
     }
 
-    /// Makes a held action refuse a yes that was given before `at`, when a freeze covered it.
+    /// Makes a held action refuse a yes that was given before `at`, when a freeze that
+    /// covers it started or ended.
     pub async fn mark_held_action_frozen(
         &self,
         stage_id: Uuid,

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A standing approval covers less: never a payment, never a number above the one you approved, and for commands only that exact command.
 - If you set `per_user_daily_max` and use agent tokens, add `user_id` to each agent that pays. Without it, that agent's payments are refused.
 - If agents pass work to each other, give them the same `team`.
+- A local tool server no longer gets all of icy's environment variables, which could include bot tokens. If a server needs one, name it: `env_allow = ["EXAMPLE_API_KEY"]` under `[upstreams.<name>]`. Without that, the server may stop working.
 - A tool server that redirects to another address no longer works. Put the final address in `icy.toml`.
 
 ### Added
@@ -60,6 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
+- On Linux, a local tool server could look up details of the running icy process. It no longer can.
 - Tool calls from Codex, Claude Code and VS Code are no longer refused. These apps add notes for themselves to each call's `_meta`, and icy refused every call that had one. icy now drops notes under names it knows come from such an app, and still refuses any other name.
 - A second try at an action you already approved could be told it was never approved. It now says the yes was already used. It was never sent twice.
 - Approval cards spell out every character that hides or reorders text, such as zero-width spaces and tag characters, wherever you answer.

@@ -69,6 +69,8 @@ args = ["/home/you/project"]
 allowed_roots = ["/home/you/project"]
 ```
 
+The server only gets a few ordinary environment variables, such as `PATH` and `HOME`, so it can't read icy's bot tokens or your other secrets. If it needs one, such as an API key, name it under the server: `env_allow = ["EXAMPLE_API_KEY"]`.
+
 `icy init` already wrote starter rules that allow reading files and deny deleting them. Anything without a rule is an ask.
 
 **4. Start icy and connect your agent.**

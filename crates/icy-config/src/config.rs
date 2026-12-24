@@ -521,6 +521,10 @@ pub struct UpstreamConfig {
     /// Command arguments (only permitted for `stdio`).
     #[serde(default)]
     pub args: Vec<String>,
+    /// Names of environment variables that icy hands on to this server (only for `stdio`). Without
+    /// this it gets a few ordinary ones, such as `PATH` and `HOME`, and none that may hold a secret.
+    #[serde(default)]
+    pub env_allow: Vec<String>,
     /// Remote MCP endpoint URL (required for `http`, forbidden for `stdio`).
     #[serde(default)]
     pub url: Option<String>,
@@ -1158,9 +1162,36 @@ impl IcyConfig {
         Ok(())
     }
 
+    /// Whether icy itself keeps a secret in the environment variable `var`.
+    fn is_own_secret_env(&self, var: &str) -> bool {
+        let mut own: Vec<&str> = Vec::new();
+        own.extend(self.telegram.iter().map(|c| c.token_env.as_str()));
+        own.extend(self.discord.iter().map(|c| c.token_env.as_str()));
+        if let Some(slack) = &self.slack {
+            own.extend([slack.bot_token_env.as_str(), slack.app_token_env.as_str()]);
+        }
+        // Windows ignores case in these names.
+        var.to_ascii_uppercase().starts_with("ICY_")
+            || own.iter().any(|name| name.eq_ignore_ascii_case(var))
+    }
+
     fn validate_upstreams(&self) -> Result<(), ConfigError> {
         for (name, upstream) in &self.upstreams {
             validate_upstream_name(name)?;
+
+            for var in &upstream.env_allow {
+                if !ENV_VAR_NAME_RE.is_match(var) {
+                    // The entry isn't echoed: it may be a secret, pasted by mistake.
+                    return Err(ConfigError::Validation(format!(
+                        "upstreams.{name}.env_allow takes names of environment variables, never their values"
+                    )));
+                }
+                if self.is_own_secret_env(var) {
+                    return Err(ConfigError::Validation(format!(
+                        "upstreams.{name}.env_allow can't include '{var}', because it is for icy itself"
+                    )));
+                }
+            }
 
             match upstream.transport {
                 UpstreamTransport::Stdio => {
@@ -1200,9 +1231,12 @@ impl IcyConfig {
                             "upstreams.{name}.url '{url}' must be a valid http:// or https:// URL"
                         )));
                     }
-                    if upstream.command.is_some() || !upstream.args.is_empty() {
+                    if upstream.command.is_some()
+                        || !upstream.args.is_empty()
+                        || !upstream.env_allow.is_empty()
+                    {
                         return Err(ConfigError::Validation(format!(
-                            "upstreams.{name}: transport = 'http' cannot specify 'command' or 'args'"
+                            "upstreams.{name}: transport = 'http' cannot specify 'command', 'args' or 'env_allow'"
                         )));
                     }
                 }

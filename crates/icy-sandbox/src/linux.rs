@@ -42,6 +42,7 @@ const SOCK_TYPE_MASK: u64 = 0x0f;
 /// Standard read-only Linux runtime paths required so standard binaries (`sh`, `python3`, `node`,
 /// Rust executables) can load shared libraries and execute, while keeping `$HOME`, `$HOME/.ssh`,
 /// `/etc/shadow`, and non-allowlisted directories strictly inaccessible.
+/// `/proc/self` can't be listed: icy opens these paths itself, so that would be icy's own entry.
 const LINUX_RUNTIME_RO_PATHS: &[&str] = &[
     "/usr",
     "/lib",
@@ -54,7 +55,6 @@ const LINUX_RUNTIME_RO_PATHS: &[&str] = &[
     "/etc/localtime",
     "/etc/nsswitch.conf",
     "/etc/alternatives",
-    "/proc/self",
     "/dev/zero",
     "/dev/urandom",
     "/dev/random",
@@ -684,6 +684,10 @@ fn apply_mount_ns_plan_in_child(plan: &MountNsPlan) -> std::io::Result<()> {
     // SAFETY: Invoked exclusively in the single-threaded child process after `fork()` and before
     // `execve()`. All pointers reference pre-allocated `CString`s or static NUL-terminated bytes.
     unsafe {
+        // icy hides its own `/proc` entries, and a forked child starts out hidden too. It then
+        // couldn't write its user mappings below. `execve` resets this anyway.
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+
         if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
             let err = std::io::Error::last_os_error();
             let raw = err.raw_os_error().unwrap_or(0);

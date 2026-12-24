@@ -67,7 +67,8 @@ use crate::pin_update::{
 use crate::policy_sync::apply_policy_sync_frame_with_id;
 use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
 use crate::requests::{
-    self, ERROR_CODE_DUPLICATE_REQUEST, ERROR_CODE_REQUEST_ID_REUSED, OpenCalls, RequestRecord,
+    self, ERROR_CODE_DUPLICATE_REQUEST, ERROR_CODE_REQUEST_ID_REUSED, OpenCall, OpenCalls,
+    RequestRecord,
 };
 use crate::slack::{SlackChannel, SlackTaskHandle};
 use crate::telegram::{TelegramChannel, TelegramTaskHandle};
@@ -1823,7 +1824,10 @@ impl Gateway {
     pub async fn handle_tool_call(self: &Arc<Self>, mut input: ToolCallInput) -> ToolCallOutcome {
         let call_id = Uuid::now_v7();
         if input.stage_id.is_some() {
+            // The first call's id leads to this one, so it is looked up in the same way.
             input.request_id = None;
+            let open = self.open_calls.open(call_id);
+            return self.run_to_the_end(call_id, input, open).await;
         }
         let (Some(request_id), Some(tool_call)) =
             (&input.request_id, &input.validated_frame.tool_call)
@@ -1856,36 +1860,7 @@ impl Gateway {
         }
         .await;
         let (code, reason, earlier) = match claim {
-            Ok(None) => {
-                let gateway = Arc::clone(self);
-                let session_id = input.session_id.clone();
-                let agent_id = input.agent_id.clone();
-                let task_id = input.task_id.clone();
-                let tool = tool_call.name.clone();
-                let run = tokio::spawn(async move {
-                    let _open = open;
-                    gateway.run_tool_call(call_id, input).await
-                });
-                return match run.await {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        self.finish_early_deny(
-                            call_id,
-                            &session_id,
-                            &agent_id,
-                            task_id.as_deref(),
-                            &tool,
-                            args_sha256.unwrap_or([0; 32]),
-                            format!("the call may have been sent, but its task stopped: {err}"),
-                            vec!["call_task_stopped".to_owned()],
-                            None,
-                            None,
-                            started,
-                        )
-                        .await
-                    }
-                };
-            }
+            Ok(None) => return self.run_to_the_end(call_id, input, open).await,
             Ok(Some((true, record))) => (
                 ERROR_CODE_DUPLICATE_REQUEST,
                 "not sent again: this request id was already used for this call".to_owned(),
@@ -1919,6 +1894,50 @@ impl Gateway {
             .await;
         outcome.earlier = earlier;
         outcome
+    }
+
+    /// Runs a call that keeps going if the caller goes away, and is open until it is done.
+    async fn run_to_the_end(
+        self: &Arc<Self>,
+        call_id: Uuid,
+        input: ToolCallInput,
+        open: OpenCall,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let gateway = Arc::clone(self);
+        let session_id = input.session_id.clone();
+        let agent_id = input.agent_id.clone();
+        let task_id = input.task_id.clone();
+        let (tool, args_sha256) = match &input.validated_frame.tool_call {
+            Some(call) => (
+                call.name.clone(),
+                canonical_json_sha256(&Value::Object(call.arguments.clone())).unwrap_or([0; 32]),
+            ),
+            None => ("unknown".to_owned(), [0; 32]),
+        };
+        let run = tokio::spawn(async move {
+            let _open = open;
+            gateway.run_tool_call(call_id, input).await
+        });
+        match run.await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.finish_early_deny(
+                    call_id,
+                    &session_id,
+                    &agent_id,
+                    task_id.as_deref(),
+                    &tool,
+                    args_sha256,
+                    format!("the call may have been sent, but its task stopped: {err}"),
+                    vec!["call_task_stopped".to_owned()],
+                    None,
+                    None,
+                    started,
+                )
+                .await
+            }
+        }
     }
 
     /// What happened to the call that `agent_id` gave this id. `None` if it never used the id.

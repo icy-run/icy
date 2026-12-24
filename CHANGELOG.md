@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Automated CI checks (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny`, `gitleaks`, CodeQL, `cargo-fuzz`, and OpenSSF Scorecard).
 
 ### Fixed
+- A power cut could undo icy's last records, so a call or a used yes could go out again. Each record now reaches the disk before the call goes out.
 - `icy hook` no longer turns every allowed built-in tool call into an ask. These tools have no schema to pin.
 - A call to a tool server is no longer sent if icy can't record it first.
 - README install, setup, and command sections now match the shipped `icy` binary.

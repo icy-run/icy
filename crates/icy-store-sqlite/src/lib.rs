@@ -62,7 +62,7 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens (or creates) a file-backed SQLite database in WAL mode with
-    /// `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`,
+    /// `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA foreign_keys = ON`,
     /// then runs all embedded migrations.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -76,7 +76,9 @@ impl SqliteStore {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            // Each write reaches the disk before the call it is about goes out. With `Normal`, a
+            // power cut could undo it, and the call could be sent again.
+            .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
 

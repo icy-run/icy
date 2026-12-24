@@ -117,6 +117,11 @@ pub(crate) async fn record(
     found.status = Some(if let Some(stage_id) = found.stage_id {
         if let Some((held, status)) = held::status(store, stage_id, Utc::now()).await? {
             found.call_id = held.used_call_id.unwrap_or(call_id);
+            // The approved repeat is still going out.
+            if status == HeldActionStatus::Unknown && open.contains(found.call_id) {
+                found.status = None;
+                return Ok(found);
+            }
             status
         } else {
             match store.get_staged_action(stage_id).await?.map(|a| a.status) {

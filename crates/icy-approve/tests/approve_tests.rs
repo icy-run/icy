@@ -1212,6 +1212,54 @@ fn aspi_card_neutralizes_unicode_bidi_and_line_separators_without_altering_body_
 }
 
 #[test]
+fn approval_card_shows_characters_that_hide_text() {
+    let hidden = [
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{115F}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200D}',
+        '\u{2060}',
+        '\u{3164}',
+        '\u{FE00}',
+        '\u{FEFF}',
+        '\u{FFA0}',
+        '\u{E0041}',
+        '\u{E0100}',
+    ];
+    let note: String = hidden.iter().flat_map(|ch| ['a', *ch]).collect();
+    let mut call = sample_call(Uuid::now_v7(), "sess-hidden", "agent-1");
+    call.resolved_paths[0].canonical = format!("/workspace/{note}");
+    call.canonical_args = json!({ "note": note });
+    let event = build_approval_event(
+        &call,
+        sample_provenance(),
+        TaintState::clean(),
+        60,
+        fixed_time(),
+    )
+    .expect("build event");
+
+    let card = render_aspi_safe_card(&event);
+    for rendered in [&card.canonical_args_json, &card.plain_text, &card.markdown] {
+        for ch in hidden {
+            assert!(!rendered.contains(ch), "U+{:04X} is hidden", ch as u32);
+        }
+    }
+    assert!(card.plain_text.contains("\\u{e0041}"));
+    // Still JSON, and still the same text, also above U+FFFF.
+    let shown: Value = serde_json::from_str(&card.canonical_args_json).expect("valid JSON");
+    assert_eq!(shown, json!({ "note": note }));
+    // Ordinary text and emoji stay as they are.
+    assert!(
+        !"naïve 日本語 ❤\u{FE0F}"
+            .chars()
+            .any(icy_approve::hides_text)
+    );
+}
+
+#[test]
 fn direct_verify_approval_decision_rejects_verdict_ask_preserving_tamper_precedence() {
     let cloud_sk = SigningKey::generate(&mut rand::rng());
     let cloud_vk = cloud_sk.verifying_key();

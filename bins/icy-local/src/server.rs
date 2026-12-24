@@ -1646,6 +1646,72 @@ fn watch_only_result(call_id: uuid::Uuid, record: &WatchOnlyRecord) -> Value {
     })
 }
 
+/// What an agent is told about a refused call: that it was refused, and by which kind of check.
+/// The rest (paths, limits, totals, rule names, what tripped a canary) would help someone steering
+/// the agent find a way around, so it stays in the log under the call's ID.
+fn refusal_for_agent(outcome: &ToolCallOutcome) -> (String, Value) {
+    let mut reasons: Vec<&str> = Vec::new();
+    for reason in &outcome.reasons {
+        let code = reason_code(reason);
+        if !code.starts_with("decider_")
+            && !code.starts_with("dry_run_")
+            && !code.starts_with("canary_")
+            && !reasons.contains(&code)
+        {
+            reasons.push(code);
+        }
+    }
+    let message = match &outcome.denial_reason {
+        None => "tool call denied by icy-local policy".to_owned(),
+        // Taken from the list above, or about a canary: keep only the kind of check.
+        Some(reason) if outcome.canary_tripped.is_some() || outcome.reasons.contains(reason) => {
+            format!(
+                "refused by icy: {}. The owner can see why with `icy log local`, under call {}.",
+                reason_code(reason),
+                outcome.call_id
+            )
+        }
+        // Without the error behind it, which can hold paths.
+        Some(reason) => match reason.split_once("(fail-closed): ") {
+            Some((what, _)) => format!("{what}(fail-closed)"),
+            None => reason.clone(),
+        },
+    };
+    let mut data = json!({
+        "call_id": outcome.call_id,
+        "verdict": verdict_header_str(outcome.final_verdict),
+        "ring0_verdict": verdict_header_str(outcome.ring0_verdict),
+        "pdp_verdict": verdict_header_str(outcome.pdp_verdict),
+        "final_verdict": verdict_header_str(outcome.final_verdict),
+        "decision_status": outcome.decision_status.as_str(),
+        "reasons": reasons,
+    });
+    if let Some(code) = &outcome.error_code {
+        data["error_code"] = json!(code);
+    }
+    if let Some(stage_id) = outcome.stage_id {
+        data["staged"] = json!(true);
+        data["stage_id"] = json!(stage_id);
+    }
+    if let Some(earlier) = &outcome.earlier {
+        data["earlier"] = earlier.to_json();
+    }
+    (message, data)
+}
+
+/// The fixed part of a reason such as `ring0:sensitive_path_access:<detail>`.
+fn reason_code(reason: &str) -> &str {
+    let skip = if reason.starts_with("ring0:") {
+        "ring0:".len()
+    } else {
+        0
+    };
+    let end = reason[skip..]
+        .find(|c: char| c == ':' || c.is_whitespace())
+        .map_or(reason.len(), |at| skip + at);
+    &reason[..end]
+}
+
 fn tool_call_outcome_json(req_id: Option<JsonRpcId>, outcome: &ToolCallOutcome) -> Value {
     if let Some(record) = &outcome.watch_only {
         json!({
@@ -1662,32 +1728,7 @@ fn tool_call_outcome_json(req_id: Option<JsonRpcId>, outcome: &ToolCallOutcome) 
             "result": result,
         })
     } else {
-        let message = outcome
-            .denial_reason
-            .clone()
-            .unwrap_or_else(|| "tool call denied by icy-local policy".to_owned());
-        let mut data = json!({
-            "call_id": outcome.call_id,
-            "verdict": verdict_header_str(outcome.final_verdict),
-            "ring0_verdict": verdict_header_str(outcome.ring0_verdict),
-            "pdp_verdict": verdict_header_str(outcome.pdp_verdict),
-            "final_verdict": verdict_header_str(outcome.final_verdict),
-            "decision_status": outcome.decision_status.as_str(),
-            "reasons": outcome.reasons,
-        });
-        if let Some(code) = &outcome.error_code {
-            data["error_code"] = json!(code);
-        }
-        if let Some(canary) = &outcome.canary_tripped {
-            data["canary_tripped"] = json!(canary);
-        }
-        if let Some(stage_id) = outcome.stage_id {
-            data["staged"] = json!(true);
-            data["stage_id"] = json!(stage_id);
-        }
-        if let Some(earlier) = &outcome.earlier {
-            data["earlier"] = earlier.to_json();
-        }
+        let (message, data) = refusal_for_agent(outcome);
         json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1725,31 +1766,7 @@ fn tool_call_json_response(
             Some(&call_id_str),
         )
     } else {
-        let message = outcome
-            .denial_reason
-            .unwrap_or_else(|| "tool call denied by icy-local policy".to_owned());
-        let mut data = json!({
-            "call_id": outcome.call_id,
-            "verdict": verdict_header_str(outcome.final_verdict),
-            "ring0_verdict": verdict_header_str(outcome.ring0_verdict),
-            "pdp_verdict": verdict_header_str(outcome.pdp_verdict),
-            "final_verdict": verdict_header_str(outcome.final_verdict),
-            "decision_status": outcome.decision_status.as_str(),
-            "reasons": outcome.reasons,
-        });
-        if let Some(code) = &outcome.error_code {
-            data["error_code"] = json!(code);
-        }
-        if let Some(canary) = &outcome.canary_tripped {
-            data["canary_tripped"] = json!(canary);
-        }
-        if let Some(stage_id) = outcome.stage_id {
-            data["staged"] = json!(true);
-            data["stage_id"] = json!(stage_id);
-        }
-        if let Some(earlier) = &outcome.earlier {
-            data["earlier"] = earlier.to_json();
-        }
+        let (message, data) = refusal_for_agent(&outcome);
         jsonrpc_error_response(
             StatusCode::OK,
             req_id,

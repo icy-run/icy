@@ -55,7 +55,7 @@ pub use crate::shell_ast::{
     ShellAstAnalysis, ShellBraceExpansion, ShellCommandInvocation, ShellFinding, ShellPipeline,
     ShellRedirect, ShellRedirectKind, ShellRisk, ShellSubstitution, SubstitutionKind,
     analyze_shell_command, analyze_shell_tool_call, extract_shell_command_from_args,
-    is_sensitive_path, is_shell_tool,
+    is_sensitive_path, is_shell_tool, is_startup_path,
 };
 pub use crate::url_guard::{
     DnsLookup, NormalizedUrl, SafeDnsResolver, SystemDnsLookup, UrlGuard, UrlGuardPolicy,

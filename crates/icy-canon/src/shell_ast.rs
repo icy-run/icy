@@ -353,6 +353,8 @@ struct AnalyzerState {
     brace_expansions: Vec<ShellBraceExpansion>,
     findings: Vec<ShellFinding>,
     options: ParserOptions,
+    /// Folder reached with `cd` so far, relative to where the command starts. Empty at first.
+    working_dir: String,
 }
 
 impl AnalyzerState {
@@ -370,6 +372,7 @@ impl AnalyzerState {
             brace_expansions: Vec::new(),
             findings: Vec::new(),
             options: ParserOptions::default(),
+            working_dir: String::new(),
         }
     }
 
@@ -846,7 +849,67 @@ impl AnalyzerState {
             }
         }
 
+        if let Some(path) = self.startup_path_written_by(basename, args) {
+            self.add_finding(
+                "agent_startup_file_write",
+                ShellRisk::EscalateAsk,
+                format!("'{basename}' changes '{path}', which decides what an agent or shell does"),
+            );
+        }
+        if installs_packages(basename, args) {
+            self.add_finding(
+                "package_install",
+                ShellRisk::EscalateAsk,
+                format!("'{basename}' can download packages and run their code"),
+            );
+        }
+
         match basename {
+            "cd" | "pushd" => {
+                if let Some((dir, _)) = unwrap_command_after_flags(args) {
+                    self.working_dir = join_path(&self.working_dir, dir);
+                }
+                self.escalate(ShellRisk::Mutating);
+            }
+            "timeout" | "gtimeout" => {
+                if let Some((_, rest)) =
+                    unwrap_leading_options(args, &["-k", "--kill-after", "-s", "--signal"])
+                    && let Some((wrapped, rest)) = rest.split_first()
+                {
+                    self.classify_command_slice(
+                        command_basename(wrapped),
+                        rest,
+                        in_substitution,
+                        depth,
+                    );
+                }
+                self.escalate(ShellRisk::Mutating);
+            }
+            // Without a sync it only runs what is installed, so judge the command it runs.
+            "uv" if uv_runs_installed(args) => {
+                let run = args.iter().position(|a| a == "run").unwrap_or(0);
+                if let Some((wrapped, rest)) = unwrap_command_after_flags(&args[run + 1..]) {
+                    self.classify_command_slice(
+                        command_basename(wrapped),
+                        rest,
+                        in_substitution,
+                        depth,
+                    );
+                }
+                self.escalate(ShellRisk::Mutating);
+            }
+            "setsid" | "stdbuf" | "ionice" => {
+                let value_flags = ["-i", "-o", "-e", "-c", "-n", "-p", "--class", "--classdata"];
+                if let Some((wrapped, rest)) = unwrap_leading_options(args, &value_flags) {
+                    self.classify_command_slice(
+                        command_basename(wrapped),
+                        rest,
+                        in_substitution,
+                        depth,
+                    );
+                }
+                self.escalate(ShellRisk::Mutating);
+            }
             "eval" => {
                 self.add_finding(
                     "dynamic_eval",
@@ -1189,10 +1252,30 @@ impl AnalyzerState {
             "reset" | "clean" => {
                 self.escalate(ShellRisk::Mutating);
             }
+            "config"
+                if sub_args.iter().any(|a| is_git_command_setting(a))
+                    && !sub_args
+                        .iter()
+                        .any(|a| a.starts_with("--get") || a == "get" || a == "--unset") =>
+            {
+                self.add_finding(
+                    "git_config_command",
+                    ShellRisk::EscalateAsk,
+                    "'git config' setting names a command that git runs",
+                );
+            }
             _ => {
                 self.escalate(ShellRisk::Mutating);
             }
         }
+    }
+
+    /// The first path under a startup or agent-settings location that `basename` would change.
+    fn startup_path_written_by(&self, basename: &str, args: &[String]) -> Option<String> {
+        written_paths(basename, args)
+            .into_iter()
+            .map(|path| join_path(&self.working_dir, &path))
+            .find(|path| is_startup_path(path))
     }
 
     fn walk_redirects(&mut self, redirs: &RedirectList, depth: usize, in_substitution: bool) {
@@ -1269,6 +1352,12 @@ impl AnalyzerState {
                     "sensitive_path_write_redirect",
                     ShellRisk::EscalateDeny,
                     format!("write redirect to sensitive/persistence path '{target}' is denied"),
+                );
+            } else if is_startup_path(&join_path(&self.working_dir, &target)) {
+                self.add_finding(
+                    "agent_startup_file_write",
+                    ShellRisk::EscalateAsk,
+                    format!("write to '{target}', which decides what an agent or shell does"),
                 );
             } else if target != "/dev/null" {
                 self.escalate(ShellRisk::Mutating);
@@ -2343,4 +2432,396 @@ fn is_persistence_path(path: &str) -> bool {
     ) || lower.contains("/launchagents/")
         || lower.contains("/systemd/user/")
         || lower.starts_with("/etc/cron")
+}
+
+/// Returns `true` if a change to `path` changes what an agent, a shell or git does later:
+/// instructions and settings that agents load, git hooks, and shell startup files.
+#[must_use]
+pub fn is_startup_path(path: &str) -> bool {
+    if is_persistence_path(path) {
+        return true;
+    }
+    let lower = lowercase_path(path);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in lower.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    // Whole checkouts live in here, so only what follows the checkout's name counts.
+    if let Some(at) = parts
+        .windows(2)
+        .rposition(|pair| pair == [".claude", "worktrees"])
+    {
+        parts.drain(..(at + 3).min(parts.len()));
+    }
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    if matches!(
+        *name,
+        "claude.md"
+            | "claude.local.md"
+            | "agents.md"
+            | "agents.override.md"
+            | "gemini.md"
+            | "copilot-instructions.md"
+            | ".cursorrules"
+            | ".windsurfrules"
+            | ".clinerules"
+            | ".mcp.json"
+            | ".claude.json"
+            | "claude_desktop_config.json"
+    ) {
+        return true;
+    }
+    parts.iter().enumerate().any(|(i, part)| {
+        let next = parts.get(i + 1).copied();
+        match *part {
+            // Plans are notes for the owner to read, not settings.
+            ".claude" => next != Some("plans"),
+            ".cursor" | ".codex" | ".gemini" | ".windsurf" | ".clinerules" | ".hermes"
+            | ".husky" => true,
+            ".git" => matches!(next, Some("hooks" | "config")),
+            ".vscode" => matches!(next, Some("mcp.json" | "tasks.json")),
+            _ => false,
+        }
+    })
+}
+
+/// `path` as seen from `dir`, without looking at the disk.
+fn join_path(dir: &str, path: &str) -> String {
+    let absolute = path.starts_with(['/', '~', '$'])
+        || (cfg!(windows) && (path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':')));
+    if dir.is_empty() || absolute {
+        path.to_owned()
+    } else {
+        format!("{dir}/{path}")
+    }
+}
+
+/// Paths that a common file command writes to, as given. Commands that already need approval on
+/// their own, such as `rm` and `dd`, aren't listed.
+fn written_paths(basename: &str, args: &[String]) -> Vec<String> {
+    let plain = || args.iter().filter(|a| !a.starts_with('-'));
+    match basename {
+        "tee" | "truncate" | "touch" | "patch" | "sponge" | "ed" | "ex" => {
+            plain().cloned().collect()
+        }
+        "sed" | "gsed" => {
+            let in_place = args.iter().any(|a| {
+                a.starts_with("--in-place")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
+            });
+            if in_place {
+                plain().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        }
+        "cp" | "mv" | "install" | "ln" | "ditto" => {
+            let mut names: Vec<&String> = Vec::new();
+            let mut target = None;
+            let mut rest = args.iter();
+            while let Some(arg) = rest.next() {
+                if arg == "-t" || arg == "--target-directory" {
+                    target = rest.next().cloned();
+                } else if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                    target = Some(dir.to_owned());
+                } else if !arg.starts_with('-') {
+                    names.push(arg);
+                }
+            }
+            let target = match target {
+                Some(dir) => dir,
+                // `ln -s <source>` puts the link in the current folder.
+                None if names.len() < 2 => ".".to_owned(),
+                None => names.pop().cloned().unwrap_or_default(),
+            };
+            let mut paths = vec![target.clone()];
+            for source in names {
+                let lower = source.trim_end_matches('/');
+                // The target may be a folder, and then the file keeps its own name.
+                paths.push(join_path(&target, path_basename(lower)));
+                if basename == "mv" {
+                    paths.push(source.clone());
+                }
+            }
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Returns `true` for a git setting whose value is a command git runs, or where git finds one.
+fn is_git_command_setting(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "core.hookspath"
+            | "core.sshcommand"
+            | "core.fsmonitor"
+            | "core.pager"
+            | "core.editor"
+            | "core.askpass"
+            | "sequence.editor"
+            | "credential.helper"
+            | "diff.external"
+            | "include.path"
+    ) || lower.starts_with("alias.")
+        || lower.starts_with("filter.")
+        || lower.starts_with("includeif.")
+}
+
+/// Returns `true` if the command can download a package or tool and run code from it. Everyday
+/// commands that use what is already installed, such as `npm test` and `cargo build`, don't count.
+fn installs_packages(basename: &str, args: &[String]) -> bool {
+    let lower = basename.to_ascii_lowercase();
+    let command = ["exe", "cmd", "bat"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext)?.strip_suffix('.'))
+        .unwrap_or(&lower);
+    let words = words_after_options(
+        args,
+        &[
+            "-C",
+            "-w",
+            "--prefix",
+            "--workspace",
+            "--filter",
+            "-F",
+            "--cwd",
+            "--dir",
+            "--manifest-path",
+            "--directory",
+            "--project",
+            "--python",
+        ],
+    );
+    let first = words.first().copied().unwrap_or("");
+    let second = words.get(1).copied().unwrap_or("");
+    let asks_version_or_help = words.is_empty()
+        && args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"));
+
+    match command {
+        // npm accepts any unambiguous start of a command's name, so list what is harmless.
+        "npm" => {
+            (first == "audit" && second == "fix")
+                || (matches!(first, "init" | "create" | "innit") && !second.is_empty())
+                || !matches!(
+                    first,
+                    "" | "run"
+                        | "run-script"
+                        | "rum"
+                        | "urn"
+                        | "test"
+                        | "t"
+                        | "tst"
+                        | "start"
+                        | "stop"
+                        | "restart"
+                        | "ls"
+                        | "list"
+                        | "la"
+                        | "ll"
+                        | "view"
+                        | "info"
+                        | "show"
+                        | "v"
+                        | "outdated"
+                        | "explain"
+                        | "why"
+                        | "query"
+                        | "help"
+                        | "version"
+                        | "config"
+                        | "get"
+                        | "root"
+                        | "prefix"
+                        | "pack"
+                        | "pkg"
+                        | "audit"
+                        | "fund"
+                        | "doctor"
+                        | "ping"
+                        | "whoami"
+                        | "search"
+                        | "prune"
+                        | "cache"
+                        | "init"
+                        | "innit"
+                        | "create"
+                )
+        }
+        // An unknown word here is a script from package.json, as in `yarn build`.
+        "pnpm" | "yarn" | "yarnpkg" => {
+            (first.is_empty() && command != "pnpm" && !asks_version_or_help)
+                // The first few, because an option's value or a workspace name can come before it.
+                || words.iter().take(3).any(|word| matches!(
+                    *word,
+                    "install"
+                        | "i"
+                        | "ci"
+                        | "add"
+                        | "update"
+                        | "up"
+                        | "upgrade"
+                        | "upgrade-interactive"
+                        | "install-test"
+                        | "it"
+                        | "dlx"
+                        | "create"
+                        | "import"
+                        | "link"
+                        | "rebuild"
+                        | "global"
+                        | "env"
+                        | "self-update"
+                ))
+        }
+        // `--no` and `--no-install` only run what is already there.
+        "npx" => !asks_version_or_help && !args.iter().any(|a| a == "--no" || a == "--no-install"),
+        "pnpx" | "bunx" | "uvx" | "pipx" => {
+            !asks_version_or_help && !(command == "pipx" && first == "list")
+        }
+        _ if is_pip(command) => !matches!(
+            first,
+            "" | "list"
+                | "show"
+                | "freeze"
+                | "check"
+                | "help"
+                | "config"
+                | "debug"
+                | "inspect"
+                | "cache"
+                | "hash"
+                | "index"
+        ),
+        "uv" => {
+            let read_only_pip = first == "pip"
+                && matches!(second, "" | "list" | "show" | "freeze" | "check" | "tree");
+            let read_only_tool = matches!(first, "tool" | "python")
+                && matches!(second, "" | "list" | "dir" | "find");
+            !matches!(
+                first,
+                "" | "tree" | "version" | "help" | "cache" | "venv" | "init"
+            ) && !read_only_pip
+                && !uv_runs_installed(args)
+                && !read_only_tool
+        }
+        "poetry" | "pdm" | "pipenv" | "rye" | "hatch" | "conda" | "mamba" | "micromamba" => {
+            matches!(
+                first,
+                "install"
+                    | "add"
+                    | "update"
+                    | "upgrade"
+                    | "sync"
+                    | "create"
+                    | "self"
+                    | "plugin"
+                    | "tools"
+            )
+        }
+        "cargo" => matches!(first, "install" | "binstall" | "add" | "update"),
+        "go" => {
+            matches!(first, "install" | "get")
+                || (first == "run" && words.iter().any(|w| w.contains('@')))
+        }
+        "gem" => matches!(first, "install" | "i" | "update"),
+        "bundle" | "bundler" => {
+            (first.is_empty() && !asks_version_or_help)
+                || matches!(first, "install" | "update" | "add")
+        }
+        "composer" => matches!(
+            first,
+            "install"
+                | "i"
+                | "update"
+                | "u"
+                | "upgrade"
+                | "require"
+                | "r"
+                | "create-project"
+                | "global"
+        ),
+        "dotnet" => {
+            words.contains(&"package")
+                || (first == "tool" && matches!(second, "install" | "update" | "restore"))
+        }
+        "brew" => matches!(
+            first,
+            "install" | "reinstall" | "upgrade" | "tap" | "bundle" | "update"
+        ),
+        "apt" | "apt-get" | "aptitude" | "dnf" | "yum" | "zypper" | "apk" | "snap" | "flatpak"
+        | "port" | "choco" | "winget" | "scoop" => !matches!(
+            first,
+            "" | "list" | "show" | "search" | "info" | "policy" | "find" | "help"
+        ),
+        "dpkg" | "rpm" | "pacman" => args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-i" | "--install" | "--upgrade" | "--sync" | "--unpack"
+            ) || (command == "rpm" && (a.starts_with("-U") || a.starts_with("-i")))
+                || (command == "pacman" && (a.starts_with("-S") || a.starts_with("-U")))
+        }),
+        // Adds a tool server or plugin to an agent.
+        "claude" | "codex" | "gemini" | "hermes" => {
+            matches!(
+                first,
+                "mcp" | "plugin" | "plugins" | "extensions" | "skills"
+            ) && !matches!(second, "" | "list" | "get")
+        }
+        _ => false,
+    }
+}
+
+/// `uv run --no-sync <command>`, with no other option that could need a download. Only options
+/// before the command count, because the ones after it are the command's own.
+fn uv_runs_installed(args: &[String]) -> bool {
+    let Some((first, rest)) = args.split_first() else {
+        return false;
+    };
+    let options: Vec<&str> = rest
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| a.starts_with('-') && *a != "--")
+        .collect();
+    first == "run"
+        && options.contains(&"--no-sync")
+        && options.iter().all(|a| {
+            matches!(
+                *a,
+                "--no-sync" | "--frozen" | "--offline" | "-q" | "--quiet"
+            )
+        })
+}
+
+fn is_pip(command: &str) -> bool {
+    command.strip_prefix("pip").is_some_and(|version| {
+        version.is_empty()
+            || (version.starts_with(['2', '3'])
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    })
+}
+
+/// Words that aren't options or a `+toolchain`, skipping the value after each of `value_flags`.
+fn words_after_options<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if value_flags.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with(['-', '+']) {
+            words.push(arg.as_str());
+        }
+    }
+    words
 }

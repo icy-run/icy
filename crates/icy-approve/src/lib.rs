@@ -59,8 +59,8 @@ pub use crate::render::{
     RenderedApprovalCard, RenderedMoney, RenderedPathTarget, RenderedProvenance,
     RenderedTaintSummary, RenderedUrlTarget, SHORT_FINGERPRINT_HEX_LEN, build_approval_event,
     build_canonical_diff, canonical_json_bytes, canonical_json_sha256, canonicalize_json_value,
-    compute_approval_body_sha256, held_action_body_sha256, hex_encode_32, render_aspi_safe_card,
-    short_fingerprint, verify_approval_event_integrity,
+    compute_approval_body_sha256, held_action_body_sha256, hex_encode_32, hides_text,
+    render_aspi_safe_card, short_fingerprint, verify_approval_event_integrity,
 };
 pub use crate::stale_state::{
     StatePreconditionVerifier, ThreadCountOracle, canonical_thread_count_hash,

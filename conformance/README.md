@@ -1,5 +1,10 @@
 # Conformance cases
 
+> **Not run today.** These 127 cases describe icy v0.1, the crate in the root `src/` folder, which
+> is no longer part of the workspace. No `cargo test` run or CI job covers them, and the current
+> code in `crates/` and `bins/` differs from them in places. The tests of the current code are in
+> each crate's `tests/` folder.
+
 Language-neutral test cases for the parts of icy whose behaviour must not drift: which rule applies
 to a tool call, what is redacted from previews, and how tool names are split. They are plain JSON so
 that any implementation, in any language, can run them.
@@ -13,7 +18,7 @@ that any implementation, in any language, can run them.
 | `outbound.json` | Whether a tool counts as outbound: config, `openWorldHint`, the owner's answer |
 | `when.json` | Conditional rules on argument values: every test type, negation, missing and unreadable values |
 
-`cargo test` runs every case against this crate (`tests/conformance.rs`).
+`tests/conformance.rs` ran every case against the v0.1 crate.
 
 ## Rules for the cases
 

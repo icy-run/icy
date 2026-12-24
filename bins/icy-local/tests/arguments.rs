@@ -20,6 +20,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+/// A full path outside every allowed folder.
+const OUTSIDE: &str = if cfg!(windows) {
+    r"C:\Windows\win.ini"
+} else {
+    "/etc/passwd"
+};
+
 const TOOLS: [&str; 2] = ["copy", "pay"];
 
 struct Icy {
@@ -149,7 +156,7 @@ fn payment(payee: &str, key: &str) -> Value {
 async fn a_path_or_address_is_checked_whatever_it_is_called() {
     let dir = TempDir::new().unwrap();
     let icy = start(dir.path()).await;
-    let inside = dir.path().join("work/a.md");
+    let inside = dir.path().join("work").join("a.md");
     std::fs::write(&inside, "x").unwrap();
 
     for hide in [
@@ -157,14 +164,14 @@ async fn a_path_or_address_is_checked_whatever_it_is_called() {
         |v: &str| json!({ "options": { "path": v } }),
         |v: &str| json!({ "payload": json!({ "x": [v] }).to_string() }),
     ] {
-        let answer = icy.stopped("files__copy", hide("/etc/passwd")).await;
+        let answer = icy.stopped("files__copy", hide(OUTSIDE)).await;
         assert!(answer.unwrap().contains("outside allowed roots"));
         let answer = icy
             .stopped("files__copy", hide("http://169.254.169.254/"))
             .await;
         assert!(answer.unwrap().contains("url_egress_rejected"));
         // Without `allowed_roots` it is a question, and nobody is here to answer it.
-        let answer = icy.stopped("web__copy", hide("/etc/passwd")).await;
+        let answer = icy.stopped("web__copy", hide(OUTSIDE)).await;
         assert!(answer.unwrap().contains("path_without_allowed_roots"));
 
         let allowed = hide(inside.to_str().unwrap());

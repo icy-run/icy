@@ -78,7 +78,7 @@ fn server(file: &str) {
     }
 }
 
-async fn start(gateway: &Gateway) -> bool {
+async fn start(gateway: &std::sync::Arc<Gateway>) -> bool {
     let raw_frame = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -95,6 +95,7 @@ async fn start(gateway: &Gateway) -> bool {
             user_id: None,
             task_id: None,
             stage_id: None,
+            request_id: None,
         })
         .await;
     println!("call: allowed={} {:?}", outcome.allowed, outcome.reasons);

@@ -35,8 +35,8 @@ use icy_intent::{
 };
 use icy_pdp::{PdpDecision, PdpEngine, PdpError, PdpRequest};
 use icy_store_sqlite::{
-    ArtifactKind, CallOutcome, CanaryTokenRecord, DryRunHit, EventRecord, HeldActionRecord,
-    SpendRecord, SqliteStore,
+    ArtifactKind, CallOutcome, CallRequest, CanaryTokenRecord, DryRunHit, EventRecord,
+    HeldActionRecord, SpendRecord, SqliteStore,
 };
 use icy_types::{
     ApprovalEvent, AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice,
@@ -66,6 +66,9 @@ use crate::pin_update::{
 };
 use crate::policy_sync::apply_policy_sync_frame_with_id;
 use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
+use crate::requests::{
+    self, ERROR_CODE_DUPLICATE_REQUEST, ERROR_CODE_REQUEST_ID_REUSED, OpenCalls, RequestRecord,
+};
 use crate::slack::{SlackChannel, SlackTaskHandle};
 use crate::telegram::{TelegramChannel, TelegramTaskHandle};
 use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
@@ -261,6 +264,9 @@ pub struct ToolCallInput {
     /// The held action this call repeats (`X-Icy-Stage-Id`). The call then goes out only on the
     /// owner's yes to that action.
     pub stage_id: Option<Uuid>,
+    /// The agent's own id for this call (`X-Icy-Request-Id`). Not used when `stage_id` is set,
+    /// because that already names the call.
+    pub request_id: Option<String>,
 }
 
 /// A call that was recorded and not sent, because its agent is watch-only.
@@ -304,6 +310,8 @@ pub struct ToolCallOutcome {
     pub canary_tripped: Option<CanaryEvent>,
     /// Morning Outbox `stage_id` when a timed-out `ASK` was demoted to `staged_actions`.
     pub stage_id: Option<Uuid>,
+    /// The call that already used this request id. Nothing was sent this time.
+    pub earlier: Option<RequestRecord>,
     /// Machine-readable audit reason codes.
     pub reasons: Vec<String>,
     /// Set when the call was recorded and not sent because its agent is watch-only.
@@ -993,6 +1001,7 @@ pub struct Gateway {
     relay: RelayHandle,
     /// Set when `[cloud] held_actions` is on.
     held_reports: Option<mpsc::UnboundedSender<Uuid>>,
+    open_calls: OpenCalls,
     telegram: Option<Arc<TelegramChannel>>,
     slack: Option<Arc<SlackChannel>>,
     discord: Option<Arc<DiscordChannel>>,
@@ -1185,6 +1194,7 @@ impl Gateway {
             decider,
             relay,
             held_reports,
+            open_calls: OpenCalls::default(),
             telegram,
             slack,
             discord,
@@ -1807,9 +1817,126 @@ impl Gateway {
     }
 
     /// Executes the complete fail-closed hot-path pipeline for a validated MCP `tools/call`.
-    pub async fn handle_tool_call(&self, input: ToolCallInput) -> ToolCallOutcome {
-        let started = Instant::now();
+    ///
+    /// A call with a request id runs at most once for that id. It keeps going if the caller goes
+    /// away, so its result can be looked up.
+    pub async fn handle_tool_call(self: &Arc<Self>, mut input: ToolCallInput) -> ToolCallOutcome {
         let call_id = Uuid::now_v7();
+        if input.stage_id.is_some() {
+            input.request_id = None;
+        }
+        let (Some(request_id), Some(tool_call)) =
+            (&input.request_id, &input.validated_frame.tool_call)
+        else {
+            return self.run_tool_call(call_id, input).await;
+        };
+
+        let started = Instant::now();
+        let args_sha256 = canonical_json_sha256(&Value::Object(tool_call.arguments.clone()));
+        let open = self.open_calls.open(call_id);
+        let claim = async {
+            let request = CallRequest {
+                call_id,
+                request_sha256: hex::encode(canonical_json_sha256(&json!([
+                    tool_call.name,
+                    tool_call.arguments
+                ]))?),
+            };
+            let Some(earlier) = self
+                .store
+                .claim_call_request(&input.agent_id, request_id, &request)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let same = earlier.request_sha256 == request.request_sha256;
+            let record =
+                requests::record(&self.store, &self.open_calls, request_id, &earlier).await?;
+            Ok::<_, LocalError>(Some((same, record)))
+        }
+        .await;
+        let (code, reason, earlier) = match claim {
+            Ok(None) => {
+                let gateway = Arc::clone(self);
+                let session_id = input.session_id.clone();
+                let agent_id = input.agent_id.clone();
+                let task_id = input.task_id.clone();
+                let tool = tool_call.name.clone();
+                let run = tokio::spawn(async move {
+                    let _open = open;
+                    gateway.run_tool_call(call_id, input).await
+                });
+                return match run.await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.finish_early_deny(
+                            call_id,
+                            &session_id,
+                            &agent_id,
+                            task_id.as_deref(),
+                            &tool,
+                            args_sha256.unwrap_or([0; 32]),
+                            format!("the call may have been sent, but its task stopped: {err}"),
+                            vec!["call_task_stopped".to_owned()],
+                            None,
+                            None,
+                            started,
+                        )
+                        .await
+                    }
+                };
+            }
+            Ok(Some((true, record))) => (
+                ERROR_CODE_DUPLICATE_REQUEST,
+                "not sent again: this request id was already used for this call".to_owned(),
+                Some(record),
+            ),
+            Ok(Some((false, record))) => (
+                ERROR_CODE_REQUEST_ID_REUSED,
+                "not sent: this request id was already used for a different call".to_owned(),
+                Some(record),
+            ),
+            Err(err) => (
+                ERROR_CODE_RECORD_FAILED,
+                format!("not sent: the request id can't be recorded: {err}"),
+                None,
+            ),
+        };
+        let mut outcome = self
+            .finish_early_deny(
+                call_id,
+                &input.session_id,
+                &input.agent_id,
+                input.task_id.as_deref(),
+                &tool_call.name,
+                args_sha256.unwrap_or([0; 32]),
+                reason,
+                vec!["request_id_refused".to_owned()],
+                Some(code.to_owned()),
+                None,
+                started,
+            )
+            .await;
+        outcome.earlier = earlier;
+        outcome
+    }
+
+    /// What happened to the call that `agent_id` gave this id. `None` if it never used the id.
+    pub async fn request_record(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+    ) -> LocalResult<Option<RequestRecord>> {
+        match self.store.call_request(agent_id, request_id).await? {
+            Some(request) => requests::record(&self.store, &self.open_calls, request_id, &request)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn run_tool_call(&self, call_id: Uuid, input: ToolCallInput) -> ToolCallOutcome {
+        let started = Instant::now();
         let received_at = Utc::now();
 
         let Some(tool_call) = input.validated_frame.tool_call.clone() else {
@@ -2560,12 +2687,18 @@ impl Gateway {
                             } else {
                                 let now = Utc::now();
                                 let prepared_event = self.owner_event(&call, &pdp_decision, now);
+                                let mut key = CoalesceKey::from_canonical_call(&call);
+                                if let Some(request_id) = &input.request_id {
+                                    // Its own id means it's its own call, even next to an identical
+                                    // one, so what happened to it stays clear.
+                                    key.task_id = Some(format!("request:{request_id}"));
+                                }
                                 let reg_result = match prepared_event {
                                     Ok(ev) => self.approvals.register_pending_with_key(
                                         &call.session_id,
                                         &call.agent_id,
                                         ev,
-                                        CoalesceKey::from_canonical_call(&call),
+                                        key,
                                         now,
                                     ),
                                     Err(err) => Err(icy_approve::ApproveError::InvalidInput(err)),
@@ -4292,6 +4425,7 @@ impl Gateway {
             stage_id: None,
             reasons,
             watch_only: None,
+            earlier: None,
             recorded,
             latency_ms,
         }
@@ -4446,6 +4580,7 @@ impl Gateway {
             stage_id: None,
             reasons,
             watch_only: None,
+            earlier: None,
             recorded,
             latency_ms,
         }
@@ -4852,6 +4987,7 @@ mod tests {
             user_id: Some("owner-1".to_owned()),
             task_id: Some("task-1".to_owned()),
             stage_id: None,
+            request_id: None,
         }
     }
 
@@ -5090,6 +5226,151 @@ dry_run = true
             }
         });
         (addr, got_rx)
+    }
+
+    #[tokio::test]
+    async fn a_request_id_is_used_for_one_call() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        // This owner says yes to everything.
+        let (api, questions) = spawn_fake_telegram(vec![(42, "a")]).await;
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 2
+on_ask_timeout = "stage"
+
+[telegram]
+token_env = "ICY_TELEGRAM_TOKEN"
+chat_id = 42
+approver_ids = [42]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "allow"
+
+[[rules]]
+agent = "*"
+tools = ["mock__list_dir"]
+verdict = "deny"
+"#
+        );
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let (gw, mut runtime) = start_with(&cfg, store.clone(), Some(&api)).await;
+        let input = |agent: &str, tool: &str, args: Value, id: &str| {
+            let mut input = make_tool_input("sess-req", agent, tool, args);
+            input.request_id = Some(id.to_owned());
+            input
+        };
+        let look_up = async |id: &str| {
+            gw.request_record("agent-1", id)
+                .await
+                .expect("look up")
+                .expect("known id")
+        };
+
+        // Two copies at the same time: one goes out, and the other learns about it.
+        let read = |note| input("agent-1", "mock__read_file", json!({ "note": note }), "r1");
+        let (a, b) = tokio::join!(
+            gw.handle_tool_call(read("x")),
+            gw.handle_tool_call(read("x"))
+        );
+        let (sent, refused) = if a.allowed { (a, b) } else { (b, a) };
+        assert!(sent.allowed && !refused.allowed);
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some(ERROR_CODE_DUPLICATE_REQUEST)
+        );
+        assert_eq!(refused.earlier.expect("earlier").call_id, sent.call_id);
+        let found = look_up("r1").await;
+        assert_eq!(found.call_id, sent.call_id);
+        assert_eq!(found.status, Some(HeldActionStatus::Sent));
+
+        // The same id with other arguments is refused too. Another agent has its own ids.
+        let other = gw.handle_tool_call(read("y")).await;
+        assert_eq!(
+            other.error_code.as_deref(),
+            Some(ERROR_CODE_REQUEST_ID_REUSED)
+        );
+        assert!(
+            gw.request_record("agent-2", "r1")
+                .await
+                .expect("look up")
+                .is_none()
+        );
+        let theirs = input("agent-2", "mock__read_file", json!({ "note": "x" }), "r1");
+        assert!(gw.handle_tool_call(theirs).await.allowed);
+
+        // A denied call was never sent.
+        let denied = input("agent-1", "mock__list_dir", json!({}), "r2");
+        assert!(!gw.handle_tool_call(denied).await.allowed);
+        assert_eq!(look_up("r2").await.status, Some(HeldActionStatus::NotSent));
+
+        // The caller goes away while the owner is being asked. The yes still counts.
+        let exec = |id| input("agent-1", "mock__exec", json!({ "cmd": "a" }), id);
+        let caller = {
+            let (gw, call) = (Arc::clone(&gw), exec("r3"));
+            tokio::spawn(async move { gw.handle_tool_call(call).await })
+        };
+        while questions.lock().expect("lock").is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        caller.abort();
+        let settled = async |id: &'static str| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(found) = gw.request_record("agent-1", id).await.expect("look up")
+                        && found.status.is_some()
+                    {
+                        return found;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("settled")
+        };
+        let found = settled("r3").await;
+        assert_eq!(found.status, Some(HeldActionStatus::Sent));
+        assert_eq!(questions.lock().expect("lock").len(), 1);
+
+        // Nobody answers this one, so it is held, and the id leads to it.
+        let (silent_api, _) = spawn_fake_telegram(Vec::new()).await;
+        let (silent, mut silent_runtime) = start_with(&cfg, store.clone(), Some(&silent_api)).await;
+        let held = silent.handle_tool_call(exec("r4")).await;
+        silent_runtime.shutdown().await;
+        let found = look_up("r4").await;
+        assert!(held.stage_id.is_some());
+        assert_eq!(found.stage_id, held.stage_id);
+        assert_eq!(found.status, Some(HeldActionStatus::Waiting));
+
+        // icy stopped after the id was stored and before anything was sent.
+        let lost = CallRequest {
+            call_id: Uuid::now_v7(),
+            request_sha256: String::new(),
+        };
+        store
+            .claim_call_request("agent-1", "r5", &lost)
+            .await
+            .expect("claim");
+        assert_eq!(look_up("r5").await.status, Some(HeldActionStatus::NotSent));
+        // icy stopped after it started to send.
+        store
+            .record_call_started(lost.call_id, &"0".repeat(64))
+            .await
+            .expect("started");
+        assert_eq!(look_up("r5").await.status, Some(HeldActionStatus::Unknown));
+
+        runtime.shutdown().await;
+        mcp_handle.abort();
     }
 
     #[tokio::test]

@@ -72,6 +72,7 @@ use crate::mcp::{
     NonToolMcpGate, evaluate_elicitation_create, evaluate_sampling_create_message,
     sanitize_mcp_value, strip_untrusted_annotations, validate_and_classify_resource_uri,
 };
+use crate::requests;
 
 /// Default maximum inbound HTTP body size (2 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -89,6 +90,8 @@ const HEADER_ICY_TASK_ID: &str = "x-icy-task-id";
 const HEADER_ICY_TASK_EPOCH_ID: &str = "x-icy-task-epoch-id";
 /// Names the held action that a call repeats.
 const HEADER_ICY_STAGE_ID: &str = "x-icy-stage-id";
+/// The agent's own id for a call.
+const HEADER_ICY_REQUEST_ID: &str = "x-icy-request-id";
 const HEADER_ICY_VERDICT: &str = "x-icy-verdict";
 const HEADER_ICY_CALL_ID: &str = "x-icy-call-id";
 
@@ -273,6 +276,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .route("/v1/check", post(handle_v1_check))
         .route("/v1/actions/{stage_id}", get(handle_v1_action))
+        .route("/v1/requests/{request_id}", get(handle_v1_request))
         .route("/healthz", get(handle_healthz))
         .route(
             "/admin/freeze",
@@ -598,6 +602,21 @@ async fn handle_mcp_post(
                     }
                 },
             };
+            let request_id = match headers.get(HEADER_ICY_REQUEST_ID).map(|raw| raw.to_str()) {
+                None => None,
+                Some(Ok(id)) if requests::is_valid_id(id) => Some(id.to_owned()),
+                Some(_) => {
+                    return jsonrpc_error_response(
+                        StatusCode::BAD_REQUEST,
+                        req_id,
+                        -32600,
+                        "X-Icy-Request-Id must be 1 to 128 letters, digits, '-', '_', '.' or ':'",
+                        json!({ "error_code": "ICY_INVALID_REQUEST_ID" }),
+                        Some(&session_id),
+                        None,
+                    );
+                }
+            };
             let input = ToolCallInput {
                 raw_frame: raw_str.to_owned(),
                 validated_frame: validated,
@@ -606,6 +625,7 @@ async fn handle_mcp_post(
                 user_id,
                 task_id,
                 stage_id,
+                request_id,
             };
 
             if client_accepts_sse(&headers) {
@@ -908,6 +928,43 @@ async fn handle_v1_action(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(json!({ "error": "the held action can't be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Tells an agent what happened to the call it gave this id.
+async fn handle_v1_request(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    let agent = match state
+        .agents
+        .authenticate_async(&headers, extract_unix_peer(&extensions), "")
+        .await
+    {
+        Ok(agent) => agent,
+        Err(auth_err) => return auth_err.into_http_response(),
+    };
+    match state
+        .gateway
+        .request_record(&agent.agent_id, &request_id)
+        .await
+    {
+        Ok(Some(record)) => axum::Json(record.to_json()).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({ "error": "no call with this id" })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up a request id");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": "the call can't be looked up" })),
             )
                 .into_response()
         }
@@ -1528,6 +1585,9 @@ fn tool_call_outcome_json(req_id: Option<JsonRpcId>, outcome: &ToolCallOutcome) 
             data["staged"] = json!(true);
             data["stage_id"] = json!(stage_id);
         }
+        if let Some(earlier) = &outcome.earlier {
+            data["earlier"] = earlier.to_json();
+        }
         json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1586,6 +1646,9 @@ fn tool_call_json_response(
         if let Some(stage_id) = outcome.stage_id {
             data["staged"] = json!(true);
             data["stage_id"] = json!(stage_id);
+        }
+        if let Some(earlier) = &outcome.earlier {
+            data["earlier"] = earlier.to_json();
         }
         jsonrpc_error_response(
             StatusCode::OK,

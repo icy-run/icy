@@ -4,6 +4,8 @@
 //! 1. A path outside `allowed_roots`, or a private address, never reaches the tool server.
 //! 2. An amount the spend caps can't count is held for the owner.
 //! 3. A payment counts from the moment it is sent, also when its result never comes.
+//! 4. Changing a file that decides what an agent does later is held for the owner.
+//! 5. The agent learns which kind of check refused a call, and the log keeps the rest.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +15,9 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use icy_config::compile_and_verify;
-use icy_local::{DeviceKeyPair, Gateway, GatewayOptions, ServerConfig, serve_on_listener};
+use icy_local::{
+    DeviceKeyPair, Gateway, GatewayOptions, ServerConfig, run_log_local, serve_on_listener,
+};
 use icy_store_sqlite::SqliteStore;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -27,7 +31,7 @@ const OUTSIDE: &str = if cfg!(windows) {
     "/etc/passwd"
 };
 
-const TOOLS: [&str; 2] = ["copy", "pay"];
+const TOOLS: [&str; 3] = ["copy", "pay", "read_file"];
 
 struct Icy {
     base: String,
@@ -165,7 +169,7 @@ async fn a_path_or_address_is_checked_whatever_it_is_called() {
         |v: &str| json!({ "payload": json!({ "x": [v] }).to_string() }),
     ] {
         let answer = icy.stopped("files__copy", hide(OUTSIDE)).await;
-        assert!(answer.unwrap().contains("outside allowed roots"));
+        assert!(answer.unwrap().contains("path_confinement_rejected"));
         let answer = icy
             .stopped("files__copy", hide("http://169.254.169.254/"))
             .await;
@@ -214,4 +218,49 @@ async fn a_payment_icy_cannot_count_is_not_sent() {
     second["amount"] = json!("1.00");
     let answer = icy.stopped("web__pay", second).await;
     assert!(answer.unwrap().contains("icy can't count it"));
+}
+
+#[tokio::test]
+async fn changing_a_file_that_steers_an_agent_is_held() {
+    let dir = TempDir::new().unwrap();
+    let icy = start(dir.path()).await;
+    let root = dir.path().join("work");
+    std::fs::create_dir(root.join(".claude")).unwrap();
+    for name in ["CLAUDE.md", ".mcp.json", ".claude/settings.json"] {
+        let args = json!({ "path": root.join(name) });
+        let answer = icy.stopped("files__copy", args.clone()).await;
+        assert!(answer.unwrap().contains("agent_startup_file_write"));
+        std::fs::write(root.join(name), "x").unwrap();
+        assert_eq!(icy.stopped("files__read_file", args).await, None);
+    }
+    let note = json!({ "path": root.join("notes.md") });
+    assert_eq!(icy.stopped("files__copy", note).await, None);
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_tell_the_agent_the_details() {
+    let dir = TempDir::new().unwrap();
+    let icy = start(dir.path()).await;
+    let mut big = payment("p", "k");
+    big["amount"] = json!("61.25");
+    let answer = icy.stopped("web__pay", big).await.unwrap();
+    assert!(answer.contains("spend_quota_violation"), "{answer}");
+    for detail in ["61.25", "50.00", "projected"] {
+        assert!(!answer.contains(detail), "{detail} in {answer}");
+    }
+    let answer = icy
+        .stopped("files__copy", json!({ "path": OUTSIDE }))
+        .await
+        .unwrap();
+    assert!(!answer.contains("passwd") && !answer.contains("win.ini"));
+
+    for as_json in [false, true] {
+        let log = run_log_local(&dir.path().join("icy.db"), 10, as_json)
+            .await
+            .unwrap();
+        assert!(
+            log.contains("61.25") && log.contains("outside allowed roots"),
+            "{log}"
+        );
+    }
 }

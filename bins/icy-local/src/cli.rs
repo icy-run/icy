@@ -1224,6 +1224,7 @@ pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> Local
     let call_ids: Vec<_> = rows.iter().map(|row| row.call_id).collect();
     let outcomes = store.call_outcomes(&call_ids).await?;
     let watched = store.watch_only_calls(&call_ids).await?;
+    let reasons = store.call_reasons(&call_ids).await?;
     store.close().await;
 
     if as_json {
@@ -1232,11 +1233,12 @@ pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> Local
             let mut entry = serde_json::to_value(row)?;
             entry["result"] = serde_json::to_value(outcomes.get(&row.call_id))?;
             entry["watch_only_would"] = serde_json::to_value(watched.get(&row.call_id))?;
+            entry["reasons"] = serde_json::to_value(reasons.get(&row.call_id))?;
             entries.push(entry);
         }
         return Ok(serde_json::to_string_pretty(&entries)?);
     }
-    Ok(format_audit_table(&rows, &outcomes, &watched))
+    Ok(format_audit_table(&rows, &outcomes, &watched, &reasons))
 }
 
 /// Explicitly refreshes pinned upstream MCP tool schema SHA-256 digests (`icy pin refresh`).
@@ -1350,6 +1352,7 @@ fn format_audit_table(
     rows: &[AuditRow],
     outcomes: &std::collections::HashMap<uuid::Uuid, icy_store_sqlite::CallOutcomeRecord>,
     watched: &std::collections::HashMap<uuid::Uuid, String>,
+    reasons: &std::collections::HashMap<uuid::Uuid, Vec<String>>,
 ) -> String {
     if rows.is_empty() {
         return "No audit entries recorded.".to_owned();
@@ -1378,6 +1381,14 @@ fn format_audit_table(
             },
             row.latency_ms,
         );
+        // The agent is only told which kind of check refused a call, so the rest is shown here.
+        if row.final_verdict == Verdict::Deny {
+            for reason in reasons.get(&row.call_id).into_iter().flatten() {
+                // Part of it comes from the agent, so it must not control the terminal.
+                let reason = crate::telegram::visible(reason).replace('\n', "\\n");
+                let _ = writeln!(out, "    {reason}");
+            }
+        }
     }
     out.trim_end().to_owned()
 }

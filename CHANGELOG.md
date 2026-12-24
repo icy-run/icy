@@ -27,12 +27,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
 
 ### Changed
+- icy now asks before a shell command installs packages or runs one it may first download (`npm install`, `npx`, `pip install`, `uv run`, `cargo install`, `brew install` and the like), whatever your rules allow. Everyday commands such as `npm test` and `cargo build` don't ask, and neither do `npx --no-install` and `uv run --no-sync`, which only use what is installed.
+- icy now asks before a call changes a file that decides what an agent or shell does later: `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.cursor/`, `.mcp.json`, git hooks and settings, and shell startup files.
+- An agent is told which kind of check refused its call, and no longer the path, amount, limit or rule behind it. `icy log local` now shows you those for each refused call.
 - You may be asked more often. A tool server's answers now count as untrusted unless you set `answers = "trusted"`, and labels follow an agent into its new sessions. An approval that covers several calls ends when the agent first reads something untrusted, as before, so that happens sooner too.
 - icy now finds paths, web addresses and amounts in a tool's arguments by what they look like, at any depth, and not only under names such as `path` and `url`. A path outside a server's `allowed_roots` is refused whatever it is called. A path sent to a server without `allowed_roots`, or an amount the spend caps can't count, is a question for you.
 - A payment is counted before it is sent, so one whose result is unknown still counts after a restart. A payment icy can't count isn't sent.
 - The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
+- Approval cards spell out every character that hides or reorders text, such as zero-width spaces and tag characters, wherever you answer.
+- A command started through `timeout`, `setsid`, `stdbuf` or `ionice` is now judged like the command itself.
 - Identical retries from an agent that had read something untrusted each asked you again. Now they share one question.
 - The paired service is now told when a yes runs out unused, or when an action is closed because its file changed.
 - A power cut could undo icy's last records, so a call or a used yes could go out again. Each record now reaches the disk before the call goes out.

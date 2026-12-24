@@ -116,6 +116,27 @@ impl SqliteStore {
         Ok(found)
     }
 
+    /// Why each of `call_ids` was decided as it was, in the order the checks ran.
+    pub async fn call_reasons(
+        &self,
+        call_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, StoreError> {
+        let mut found = HashMap::with_capacity(call_ids.len());
+        for call_id in call_ids {
+            let reasons: Vec<String> = sqlx::query_scalar(
+                "SELECT r.value FROM events e, json_each(e.metadata_json, '$.reasons') r \
+                 WHERE e.call_id = ?1 ORDER BY e.rowid, r.key",
+            )
+            .bind(call_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            if !reasons.is_empty() {
+                found.insert(*call_id, reasons);
+            }
+        }
+        Ok(found)
+    }
+
     /// Outcomes for `call_ids`. Calls icy never forwarded are absent. A call that started and
     /// has no result yet is [`CallOutcome::Unknown`].
     pub async fn call_outcomes(

@@ -5366,14 +5366,9 @@ async fn e2e_canary_tripwire_raw_base64_hex_mcp_and_check() {
                 resp["error"]["data"]["error_code"],
                 icy_local::ERROR_CODE_CANARY_TRIPPED
             );
-            assert_eq!(
-                resp["error"]["data"]["canary_tripped"]["canary_id"],
-                seeded.canary_id
-            );
-            assert_eq!(
-                resp["error"]["data"]["canary_tripped"]["encoding_matched"],
-                *encoding
-            );
+            // Which canary, and how it was found, is for the owner and not the agent.
+            let told = resp["error"].to_string();
+            assert!(!told.contains(&seeded.canary_id) && !told.contains("encoding"));
             resp["error"]["data"]["call_id"]
                 .as_str()
                 .expect("call_id string")

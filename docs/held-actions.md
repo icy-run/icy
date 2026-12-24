@@ -56,6 +56,27 @@ A yes is marked as used before the call is sent. If icy stops in between, the st
 | `ICY_PASS_MISMATCH` | This isn't the call that was held. |
 | `ICY_REJECTED_BY_STALE_STATE` | A file or repository changed. |
 
+## If the agent never read the answer
+
+An agent that stops or loses its connection can't tell whether its call went out. To find out later, it gives the call its own id:
+
+```
+X-Icy-Request-Id: reply-8f2c
+```
+
+The id is 1 to 128 letters, digits, `-`, `_`, `.` or `:`, and belongs to that agent only. icy stores it before it checks the call or asks anyone, and carries on if the agent disconnects.
+
+```
+GET /v1/requests/reply-8f2c
+{"request_id": "reply-8f2c", "call_id": "...", "stage_id": null, "status": "sent"}
+```
+
+The statuses are the ones above, plus `in_progress` while icy is still working on the call. A 404 means icy never got the call. `stage_id` is set if the call was held.
+
+- **An id works for one call,** even one that was denied. A second call with the same id is never sent. It fails with `ICY_DUPLICATE_REQUEST`, or `ICY_REQUEST_ID_REUSED` if the call is different, and `earlier` holds the record above.
+- **To repeat a held action,** send `X-Icy-Stage-Id`. The request id isn't used on that call, and looking it up shows the repeat's result.
+- This works without a paired service.
+
 ## For services
 
 The messages are defined in [`held-action`](../schemas/held-action.schema.json), [`held-action-decision`](../schemas/held-action-decision.schema.json) and [`held-action-result`](../schemas/held-action-result.schema.json).

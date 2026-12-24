@@ -19,6 +19,7 @@ mod hardening;
 mod held;
 mod outcomes;
 mod pins;
+mod requests;
 mod spend;
 mod taint;
 mod telemetry;
@@ -43,6 +44,7 @@ pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
+pub use crate::requests::CallRequest;
 pub use crate::spend::{SpendOutcome, SpendRecord};
 pub use crate::taint::ArtifactKind;
 pub use crate::telemetry::IndexedAuditRow;
@@ -60,7 +62,7 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens (or creates) a file-backed SQLite database in WAL mode with
-    /// `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`,
+    /// `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA foreign_keys = ON`,
     /// then runs all embedded migrations.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -74,7 +76,9 @@ impl SqliteStore {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            // Each write reaches the disk before the call it is about goes out. With `Normal`, a
+            // power cut could undo it, and the call could be sent again.
+            .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
 

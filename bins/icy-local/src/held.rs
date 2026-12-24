@@ -733,4 +733,39 @@ mod tests {
             }
         }
     }
+
+    /// Someone who looks up the first call's id sees how the approved repeat is doing.
+    #[tokio::test]
+    async fn a_request_id_follows_the_approved_repeat() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let (first, held) = hold(&store, now).await;
+        apply_decision(&key.verifying_key(), &store, &yes(&key, &held, now), now)
+            .await
+            .expect("accepted");
+        let mut repeat = first.clone();
+        repeat.call_id = Uuid::now_v7();
+        use_pass(&store, held.stage_id, &repeat)
+            .await
+            .expect("used");
+
+        let request = icy_store_sqlite::CallRequest {
+            call_id: first.call_id,
+            request_sha256: String::new(),
+        };
+        let calls = crate::requests::OpenCalls::default();
+        let look_up = async || {
+            let found = crate::requests::record(&store, &calls, "r1", &request)
+                .await
+                .expect("look up");
+            assert_eq!(found.call_id, repeat.call_id);
+            assert_eq!(found.stage_id, Some(held.stage_id));
+            found.status
+        };
+        let open = calls.open(repeat.call_id);
+        assert_eq!(look_up().await, None, "still going out");
+        drop(open);
+        assert_eq!(look_up().await, Some(HeldActionStatus::Unknown));
+    }
 }

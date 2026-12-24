@@ -152,7 +152,8 @@ pub(crate) async fn apply_decision(
         Ok(())
     } else {
         Err(LocalError::Denied(
-            "the action was already answered, closed or expired".to_owned(),
+            "the action was already answered, closed or expired, or a freeze came after the answer"
+                .to_owned(),
         ))
     }
 }
@@ -267,20 +268,27 @@ pub(crate) async fn use_pass(
     }
 }
 
-/// Cancels every unused yes that one of `scopes` covers, and returns those actions.
+/// Ends every yes given before a freeze at `at` that one of `scopes` covers: unused ones are
+/// cancelled, and ones still on their way will be refused. Returns the cancelled actions.
 pub(crate) async fn cancel_for_freeze(
     store: &SqliteStore,
     device_id: &str,
     scopes: &[FreezeScope],
+    at: DateTime<Utc>,
 ) -> LocalResult<Vec<Uuid>> {
     let now = Utc::now();
     let mut cancelled = Vec::new();
-    for pass in store.unused_passes(now).await? {
+    for held in store.open_held_actions(now).await? {
         let covered = scopes
             .iter()
-            .any(|scope| scope_matches(scope, device_id, &pass.agent_id, &pass.session_id));
-        if covered && store.cancel_pass(pass.stage_id, now).await? {
-            cancelled.push(pass.stage_id);
+            .any(|scope| scope_matches(scope, device_id, &held.agent_id, &held.session_id));
+        if !covered {
+            continue;
+        }
+        // Always, in case the answer comes in right now.
+        store.mark_held_action_frozen(held.stage_id, at).await?;
+        if store.cancel_pass(held.stage_id, now).await? {
+            cancelled.push(held.stage_id);
         }
     }
     Ok(cancelled)
@@ -692,11 +700,25 @@ mod tests {
             apply_decision(&key.verifying_key(), &store, &yes(&key, &held, now), now)
                 .await
                 .expect("accepted");
-            let cancelled = cancel_for_freeze(&store, "dev", &[scope])
+            let cancelled = cancel_for_freeze(&store, "dev", &[scope], now)
                 .await
                 .expect("cancel");
             assert_eq!(cancelled.contains(&held.stage_id), covered);
             assert_eq!(status_of(waiting.stage_id).await, HeldActionStatus::Waiting);
+            // A yes from before the freeze that arrives after it is refused. A later one isn't.
+            let before = yes(&key, &waiting, now - Duration::seconds(1));
+            let accepted = apply_decision(&key.verifying_key(), &store, &before, now).await;
+            assert_eq!(accepted.is_err(), covered);
+            if covered {
+                let after = yes(&key, &waiting, now + Duration::seconds(1));
+                apply_decision(&key.verifying_key(), &store, &after, now)
+                    .await
+                    .expect("a new yes");
+            }
+            assert_eq!(
+                status_of(waiting.stage_id).await,
+                HeldActionStatus::Approved
+            );
             if covered {
                 assert_eq!(status_of(held.stage_id).await, HeldActionStatus::NotSent);
                 assert!(use_pass(&store, held.stage_id, &call).await.is_err());

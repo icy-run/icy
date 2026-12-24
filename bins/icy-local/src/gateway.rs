@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use icy_approve::{
     ApprovalController, CoalesceKey, DEFAULT_MAX_LEASES, LeaseAuthPolicy, LeaseStore,
@@ -549,7 +549,8 @@ impl RelayHandler for GatewayRelayHandler {
                     let device_id = self.device_keypair.device_id().to_owned();
                     let scopes = with_workers(&self.agent_parents, &scope);
                     tokio::spawn(async move {
-                        cancel_passes(&store, reports.as_ref(), &device_id, &scopes).await;
+                        cancel_passes(&store, reports.as_ref(), &device_id, &scopes, issued_at)
+                            .await;
                     });
                     let cancelled = self.approvals.deny_all_pending_for_freeze(&scope);
                     let revoked_leases = self.leases.revoke_for_freeze(&scope);
@@ -680,7 +681,14 @@ impl RelayHandler for GatewayRelayHandler {
             // A freeze that started meanwhile may have missed this yes.
             if let Some(freeze) = freeze() {
                 let scopes = with_workers(&agent_parents, &freeze.scope);
-                cancel_passes(&store, Some(&reports), &device_id, &scopes).await;
+                cancel_passes(
+                    &store,
+                    Some(&reports),
+                    &device_id,
+                    &scopes,
+                    freeze.issued_at,
+                )
+                .await;
             }
             let _ = reports.send(stage_id);
         });
@@ -1181,6 +1189,19 @@ impl Gateway {
             _ => (RelayHandle::disabled(), None),
         };
 
+        // A freeze may have started while icy was off, or just before it stopped.
+        for freeze in freeze_latch.active_entries() {
+            let scopes = with_workers(&agent_parents, &freeze.scope);
+            cancel_passes(
+                &store,
+                held_reports.as_ref(),
+                &device_id,
+                &scopes,
+                freeze.issued_at,
+            )
+            .await;
+        }
+
         let telemetry_task = TelemetryExporter::spawn_with_options(
             &telemetry_cfg,
             store.clone(),
@@ -1608,6 +1629,7 @@ impl Gateway {
                 self.held_reports.as_ref(),
                 &self.device_id,
                 &scopes,
+                notification.issued_at,
             )
             .await;
         }
@@ -2438,6 +2460,7 @@ impl Gateway {
                             self.held_reports.as_ref(),
                             &self.device_id,
                             &scopes,
+                            freeze_match.issued_at,
                         )
                         .await;
                     }
@@ -4670,8 +4693,9 @@ async fn cancel_passes(
     reports: Option<&mpsc::UnboundedSender<Uuid>>,
     device_id: &str,
     scopes: &[FreezeScope],
+    at: DateTime<Utc>,
 ) {
-    match held::cancel_for_freeze(store, device_id, scopes).await {
+    match held::cancel_for_freeze(store, device_id, scopes, at).await {
         Ok(cancelled) => {
             for stage_id in cancelled {
                 if let Some(reports) = reports {

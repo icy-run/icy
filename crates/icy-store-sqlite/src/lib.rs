@@ -40,7 +40,7 @@ pub use crate::canary::{CanaryTokenRecord, VALID_CANARY_KINDS};
 pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
 pub use crate::hardening::AgentTokenRecord;
-pub use crate::held::{HeldActionRecord, UnusedPass};
+pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
 pub use crate::spend::{SpendOutcome, SpendRecord};

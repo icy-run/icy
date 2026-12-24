@@ -2389,3 +2389,19 @@ fn agent_teams_need_two_agents_and_no_harness() {
         assert!(err.to_string().contains(why), "{err}");
     }
 }
+
+#[test]
+fn max_offline_secs_needs_the_service_and_a_sane_length() {
+    let load = |enabled: bool, secs: u64| {
+        parse_config(&format!(
+            "version = 1\n[cloud]\nenabled = {enabled}\nrelay_url = \"wss://app.icy.run/v1/relay\"\nmax_offline_secs = {secs}\n"
+        ))
+    };
+    for secs in [60, 300, 86_400] {
+        let cfg = load(true, secs).unwrap();
+        assert_eq!(cfg.cloud.unwrap().max_offline_secs, Some(secs));
+    }
+    for (enabled, secs) in [(true, 0), (true, 59), (true, 86_401), (false, 300)] {
+        assert!(load(enabled, secs).is_err(), "{enabled} {secs}");
+    }
+}

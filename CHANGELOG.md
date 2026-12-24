@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A tool server that redirects to another address no longer works. Put the final address in `icy.toml`.
 
 ### Added
+- `max_offline_secs` under `[cloud]`, off by default: when icy hasn't heard from the service for that long, every call is refused until it does. A freeze pressed there can't reach a computer that is offline, so this limits how long agents go on.
 - `[loop_brake]` in `icy.toml`: limits per agent on calls, refused calls, and how much data tools may hand back. On by default. A single result over 8 MB is held back.
 - `team` under `[agents.<id>]`: agents that work together share what they have read. `icy clear-labels` clears the whole team, so restart every agent in it first.
 - `user_id` under `[agents.<id>]`: whose daily limit and known payees an agent's payments count against. The agent can't name someone else.

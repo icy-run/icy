@@ -452,6 +452,11 @@ pub struct CloudConfig {
     /// only for a service that knows these messages.
     #[serde(default)]
     pub held_actions: bool,
+    /// Refuse every call once icy hasn't heard from the service for this many seconds, and until it
+    /// does after a start. A freeze pressed there can't reach this computer while it is offline, so
+    /// this is what limits how long agents go on. Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_offline_secs: Option<u64>,
 }
 
 /// `[telegram]` configuration section.
@@ -1030,6 +1035,20 @@ impl IcyConfig {
                 "cloud.relay_url must be a non-empty URL without whitespace or control characters"
                     .to_string(),
             ));
+        }
+
+        if let Some(secs) = cloud.max_offline_secs {
+            if !cloud.enabled {
+                return Err(ConfigError::Validation(
+                    "cloud.max_offline_secs needs cloud.enabled = true".to_string(),
+                ));
+            }
+            // Contact is renewed every 15 seconds, so anything shorter would stop a healthy icy.
+            if !(60..=86_400).contains(&secs) {
+                return Err(ConfigError::Validation(format!(
+                    "cloud.max_offline_secs must be between 60 and 86400, not {secs}"
+                )));
+            }
         }
 
         if cloud.enabled {

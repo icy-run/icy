@@ -453,6 +453,10 @@ pub struct GatewayHealth {
     pub upstreams: usize,
     /// `true` if outbound WSS relay is currently authenticated and connected.
     pub relay_connected: bool,
+    /// Whether every call is refused because the service has been out of reach for longer than
+    /// `[cloud] max_offline_secs`.
+    #[serde(default)]
+    pub offline_stop: bool,
 }
 
 /// Notification broadcast to live `GET /mcp` SSE subscribers.
@@ -1095,6 +1099,8 @@ pub struct Gateway {
     protected_paths: Vec<PathBuf>,
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
+    /// `[cloud] max_offline_secs`.
+    max_offline: Option<Duration>,
     /// Set when `[cloud] held_actions` is on.
     held_reports: Option<mpsc::UnboundedSender<Uuid>>,
     open_calls: OpenCalls,
@@ -1218,6 +1224,18 @@ impl Gateway {
         let discord = options.discord.map(Arc::new);
         let discord_task = discord.as_ref().map(|d| d.spawn(Arc::clone(&approvals)));
 
+        let max_offline = cloud_cfg
+            .as_ref()
+            .filter(|cfg| cfg.enabled)
+            .and_then(|cfg| cfg.max_offline_secs)
+            .map(Duration::from_secs);
+        if max_offline.is_some() && options.cloud_verifying_key.is_none() {
+            return Err(LocalError::Cli(
+                "cloud.max_offline_secs needs the service's public key (ICY_CLOUD_PUBKEY_HEX): without it a freeze from the service is ignored"
+                    .to_owned(),
+            ));
+        }
+
         let mut held_reports = None;
         let (relay, relay_task) = match cloud_cfg {
             Some(cfg) if cfg.enabled => {
@@ -1317,6 +1335,7 @@ impl Gateway {
             protected_paths,
             decider,
             relay,
+            max_offline,
             held_reports,
             open_calls: OpenCalls::default(),
             telegram,
@@ -1720,6 +1739,7 @@ impl Gateway {
             active_freezes: active.len(),
             upstreams: self.upstreams.upstream_count(),
             relay_connected: self.relay.is_connected(),
+            offline_stop: self.is_offline_too_long(),
         }
     }
 
@@ -2007,6 +2027,7 @@ impl Gateway {
     }
 
     /// Freeze state for an agent, including a freeze on any agent it answers to.
+    /// While the service that could send one is out of reach for too long, everything is frozen.
     pub(crate) fn freeze_check(&self, agent_id: &str, session_id: &str) -> Option<FreezeMatch> {
         frozen(
             &self.freeze_latch,
@@ -2015,6 +2036,18 @@ impl Gateway {
             agent_id,
             session_id,
         )
+        .or_else(|| {
+            self.is_offline_too_long().then(|| FreezeMatch {
+                scope: FreezeScope::Global,
+                issued_at: Utc::now(),
+                source: FreezeSource::Offline,
+            })
+        })
+    }
+
+    fn is_offline_too_long(&self) -> bool {
+        self.max_offline
+            .is_some_and(|limit| !self.relay.heard_within(limit))
     }
 
     /// Evaluates `req` for its own agent and again for every agent it answers to. The strictest
@@ -2849,7 +2882,8 @@ impl Gateway {
                 if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     reasons.push("freeze_latch_active".to_owned());
                     denial_reason = Some(freeze_match.reason());
-                    if checked.is_ok() {
+                    // Being offline isn't the owner changing their mind, so a yes stays usable.
+                    if checked.is_ok() && freeze_match.source != FreezeSource::Offline {
                         let scopes = with_workers(&self.agent_parents, &freeze_match.scope);
                         cancel_passes(
                             &self.store,
@@ -5992,6 +6026,74 @@ dry_run = true
             }
         });
         (addr, got_rx)
+    }
+
+    #[tokio::test]
+    async fn an_offline_computer_stops_when_the_owner_asked_for_it() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let cloud_sk = SigningKey::from_bytes(&[0x78u8; 32]);
+        let device_kp = DeviceKeyPair::generate("dev-offline");
+        let (_push, push_rx) = mpsc::channel(8);
+        let (ws_addr, _got) = spawn_fake_service(device_kp.verifying_key(), push_rx).await;
+        let start = async |relay: SocketAddr, limit: &str| {
+            let cfg = format!(
+                r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[cloud]
+enabled = true
+relay_url = "ws://{relay}/v1/relay"
+{limit}
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+
+[[rules]]
+agent = "*"
+tools = ["mock__read_file"]
+verdict = "allow"
+"#
+            );
+            Gateway::start(
+                compile_and_verify(&cfg, None).await.expect("bundle"),
+                SqliteStore::open_in_memory().await.expect("store"),
+                GatewayOptions::new(device_kp.clone())
+                    .with_cloud_verifying_key(Some(cloud_sk.verifying_key())),
+            )
+            .await
+            .expect("start")
+        };
+        let frozen = |gw: &Gateway| gw.freeze_check("agent-1", "s").map(|f| f.source);
+
+        // Refused from the start, and also once connected, until a waiting freeze would be here.
+        let (gw, mut runtime) = start(ws_addr, "max_offline_secs = 60").await;
+        assert_eq!(frozen(&gw), Some(FreezeSource::Offline));
+        assert!(gw.relay().wait_connected(Duration::from_secs(3)).await);
+        assert_eq!(frozen(&gw), Some(FreezeSource::Offline));
+        assert!(gw.health().offline_stop);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while frozen(&gw).is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("calls go out once the service answers");
+        assert!(!gw.health().offline_stop);
+        // Gone for longer than the limit.
+        assert!(!gw.relay().heard_within(Duration::ZERO));
+        runtime.shutdown().await;
+
+        // Nobody answers there. Without the setting, that changes nothing.
+        let nobody: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        let (gw, mut runtime) = start(nobody, "").await;
+        assert_eq!(frozen(&gw), None);
+        runtime.shutdown().await;
+        mcp_handle.abort();
     }
 
     #[tokio::test]

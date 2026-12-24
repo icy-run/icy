@@ -15,8 +15,8 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -148,6 +148,44 @@ fn is_raw_literal_loopback_v6_authority(raw_authority: &str) -> bool {
     false
 }
 
+/// How long a new connection waits before it counts as contact. The service sends a freeze it still
+/// has to deliver right after sign-in, and no call may slip out before it.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// A connection with no message at all for this many heartbeats is closed and opened again. Each
+/// heartbeat sends a ping, so a live one always has something to say.
+const SILENT_HEARTBEATS: u32 = 3;
+
+/// When the service was last heard from.
+#[derive(Debug)]
+struct Contact {
+    start: Instant,
+    /// Milliseconds after `start`, plus one. Zero means never.
+    heard: AtomicU64,
+}
+
+impl Contact {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            heard: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
+
+    fn mark(&self) {
+        self.heard.store(self.elapsed_ms() + 1, Ordering::Release);
+    }
+
+    fn within(&self, limit: Duration) -> bool {
+        let heard = self.heard.load(Ordering::Acquire);
+        heard != 0 && u128::from((self.elapsed_ms() + 1).saturating_sub(heard)) < limit.as_millis()
+    }
+}
+
 /// Configuration for the outbound persistent WSS relay client.
 #[derive(Clone, Debug)]
 pub struct RelayClientConfig {
@@ -227,6 +265,7 @@ enum OutboundCommand {
 #[derive(Clone, Debug)]
 pub struct RelayHandle {
     connected: Arc<AtomicBool>,
+    contact: Arc<Contact>,
     connected_rx: watch::Receiver<bool>,
     outbound_tx: Option<mpsc::Sender<OutboundCommand>>,
 }
@@ -240,6 +279,7 @@ impl RelayHandle {
         let (_tx, rx) = watch::channel(false);
         Self {
             connected: Arc::new(AtomicBool::new(false)),
+            contact: Arc::new(Contact::new()),
             connected_rx: rx,
             outbound_tx: None,
         }
@@ -259,11 +299,14 @@ impl RelayHandle {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let loop_connected = Arc::clone(&connected);
+        let contact = Arc::new(Contact::new());
+        let loop_contact = Arc::clone(&contact);
         let task = tokio::spawn(async move {
             run_relay_loop(
                 config,
                 handler,
                 loop_connected,
+                loop_contact,
                 connected_tx,
                 outbound_rx,
                 shutdown_rx,
@@ -273,6 +316,7 @@ impl RelayHandle {
 
         let handle = Self {
             connected,
+            contact,
             connected_rx,
             outbound_tx: Some(outbound_tx),
         };
@@ -287,6 +331,13 @@ impl RelayHandle {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Whether the service was heard from less than `limit` ago, on a connection old enough to have
+    /// delivered a waiting freeze.
+    #[must_use]
+    pub fn heard_within(&self, limit: Duration) -> bool {
+        self.contact.within(limit)
     }
 
     /// Waits up to `timeout` for the relay to reach the authenticated connected state.
@@ -411,6 +462,7 @@ async fn run_relay_loop(
     config: RelayClientConfig,
     handler: Arc<dyn RelayHandler>,
     connected: Arc<AtomicBool>,
+    contact: Arc<Contact>,
     connected_tx: watch::Sender<bool>,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -427,6 +479,7 @@ async fn run_relay_loop(
             &config,
             &handler,
             &connected,
+            &contact,
             &connected_tx,
             &mut outbound_rx,
             &mut shutdown_rx,
@@ -481,10 +534,12 @@ enum SessionExit {
     Disconnected { was_authenticated: bool },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_run_session(
     config: &RelayClientConfig,
     handler: &Arc<dyn RelayHandler>,
     connected: &Arc<AtomicBool>,
+    contact: &Contact,
     connected_tx: &watch::Sender<bool>,
     outbound_rx: &mut mpsc::Receiver<OutboundCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -567,6 +622,11 @@ async fn connect_and_run_session(
 
     let mut heartbeat = tokio::time::interval(config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let signed_in = Instant::now();
+    let mut last_message = signed_in;
+    let settled = tokio::time::sleep(SETTLE);
+    tokio::pin!(settled);
+    let mut settling = true;
     // Skip immediate initial tick.
     heartbeat.tick().await;
 
@@ -583,7 +643,17 @@ async fn connect_and_run_session(
                     return Ok(SessionExit::Shutdown);
                 }
             }
+            // Ask for a sign of life now, so calls don't wait for the next heartbeat.
+            () = &mut settled, if settling => {
+                settling = false;
+                sink.send(Message::Ping(Vec::new().into())).await?;
+            }
             _ = heartbeat.tick() => {
+                if last_message.elapsed() > config.heartbeat_interval * SILENT_HEARTBEATS {
+                    tracing::warn!("the relay connection went silent; connecting again");
+                    return Ok(SessionExit::Disconnected { was_authenticated: true });
+                }
+                sink.send(Message::Ping(Vec::new().into())).await?;
                 send_device_frame(
                     &mut sink,
                     DeviceToCloud::Heartbeat {
@@ -637,6 +707,7 @@ async fn connect_and_run_session(
                 }
             }
             maybe_msg = stream.next() => {
+                let heard = matches!(&maybe_msg, Some(Ok(msg)) if !msg.is_close());
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         handle_cloud_text(text.as_str(), handler);
@@ -656,6 +727,13 @@ async fn connect_and_run_session(
                     }
                     Some(Err(err)) => {
                         return Err(LocalError::from(err));
+                    }
+                }
+                // After the message is handled, so a freeze counts before the contact does.
+                if heard {
+                    last_message = Instant::now();
+                    if signed_in.elapsed() >= SETTLE {
+                        contact.mark();
                     }
                 }
             }
@@ -775,6 +853,18 @@ mod tests {
         assert!(validate_relay_url("wss://").is_err());
         assert!(validate_relay_url("wss:///v1/relay").is_err());
         assert!(validate_relay_url("wss://user:pass@app.icy.run/v1/relay").is_err());
+    }
+
+    #[test]
+    fn contact_counts_only_when_recent() {
+        let contact = Contact::new();
+        assert!(!contact.within(Duration::MAX), "never heard");
+        contact.mark();
+        assert!(contact.within(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!contact.within(Duration::from_millis(20)));
+        contact.mark();
+        assert!(contact.within(Duration::from_secs(60)));
     }
 
     #[test]

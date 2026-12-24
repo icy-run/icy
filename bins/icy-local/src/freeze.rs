@@ -41,6 +41,9 @@ pub enum FreezeSource {
     LocalAdminApi,
     /// Pushed over the outbound WSS relay after Ed25519 signature verification.
     CloudRelay,
+    /// The service hasn't been heard from for `[cloud] max_offline_secs`. Never saved: it ends by
+    /// itself when the service answers.
+    Offline,
 }
 
 /// Recorded active freeze entry for a specific scope.
@@ -70,6 +73,9 @@ impl FreezeMatch {
     /// Returns a concise, audit-safe description of why the call was frozen.
     #[must_use]
     pub fn reason(&self) -> String {
+        if self.source == FreezeSource::Offline {
+            return "blocked: this computer is offline, so a stop couldn't reach it".to_owned();
+        }
         match &self.scope {
             FreezeScope::Global => "blocked by active global FREEZE".to_owned(),
             FreezeScope::Device { device_id } => {

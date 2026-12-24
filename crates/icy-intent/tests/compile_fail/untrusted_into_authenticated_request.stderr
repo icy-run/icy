@@ -9,5 +9,7 @@ error[E0308]: mismatched types
 note: associated function defined here
   --> src/isolation.rs
    |
+   | impl TrustedPromptInput {
+...
    |     pub fn construct(
    |            ^^^^^^^^^

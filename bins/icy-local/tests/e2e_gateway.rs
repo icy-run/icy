@@ -647,6 +647,8 @@ allowed_roots = ["{workspace_dir}"]
 [upstreams.gmail]
 transport = "http"
 url = "{http_mcp_url}"
+# Otherwise the first answer marks the session, which ends any lease granted before it.
+answers = "trusted"
 
 [[rules]]
 agent = "*"

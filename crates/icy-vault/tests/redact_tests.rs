@@ -262,6 +262,33 @@ fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
     assert!(!serialized.contains(secret));
 }
 
+/// A value isn't left as it is just because it looks hidden.
+#[test]
+fn a_value_that_looks_hidden_is_still_hidden() {
+    let redactor = DiffRedactor::new(["files__write.content"], key()).expect("redactor");
+    let real = redactor
+        .redact_diff(&sample_diff("files", "write", json!({ "content": "x" })))
+        .diff
+        .canonical_args["content"]
+        .clone();
+    let with = |key: &str, value: serde_json::Value| {
+        let mut fake = real.clone();
+        fake[key] = value;
+        fake
+    };
+    for fake in [
+        with("say", json!("PRIVATE")),
+        with("sha256", json!("PRIVATE")),
+        with("token", json!("{{ICY_REF:redacted:PRIVATE}}")),
+        json!("{{ICY_REF:redacted:PRIVATE}}"),
+    ] {
+        let shown =
+            redactor.redact_diff(&sample_diff("files", "write", json!({ "content": fake })));
+        assert_eq!(shown.redacted_count(), 1);
+        assert!(!shown.diff.canonical_args.to_string().contains("PRIVATE"));
+    }
+}
+
 #[test]
 fn redact_composes_with_sealed_vault_for_unconfigured_secrets() {
     let vault = SealedVault::new();

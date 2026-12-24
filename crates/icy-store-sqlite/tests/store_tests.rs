@@ -56,7 +56,7 @@ fn make_valid_audit_row(
 }
 
 #[tokio::test]
-async fn file_backed_pragmas_wal_normal_foreign_keys() {
+async fn file_backed_pragmas_wal_full_foreign_keys() {
     let dir = tempdir().expect("create tempdir");
     let db_path = dir.path().join("nested").join("icy.sqlite");
 
@@ -73,7 +73,10 @@ async fn file_backed_pragmas_wal_normal_foreign_keys() {
         .fetch_one(store.pool())
         .await
         .expect("query synchronous");
-    assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+    assert_eq!(
+        synchronous, 2,
+        "expected PRAGMA synchronous = FULL (2): with NORMAL, a power cut can undo a write"
+    );
 
     let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys;")
         .fetch_one(store.pool())

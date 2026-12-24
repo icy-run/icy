@@ -39,12 +39,22 @@ If icy isn't running, the hook exits `2`.
        "PreToolUse": [
          {
            "matcher": "Bash",
-           "hooks": [{ "type": "command", "command": "icy hook", "timeout": 180 }]
+           "hooks": [
+             {
+               "type": "command",
+               "command": "icy hook",
+               "timeout": 180,
+               "onFailure": "block"
+             }
+           ]
          }
        ]
      }
    }
    ```
+
+Don't leave out `onFailure`. Without it, Claude Code runs the tool anyway if the hook crashes, takes
+too long or can't be found. If you set this up before, add that line.
 
 To cover file edits too, set `matcher` to `Bash|Write|Edit`.
 

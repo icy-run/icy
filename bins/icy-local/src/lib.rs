@@ -32,6 +32,7 @@ pub mod mcp_admin;
 pub mod pin_update;
 pub mod policy_sync;
 pub mod relay;
+mod requests;
 pub mod selftest;
 pub mod server;
 pub mod service;
@@ -130,8 +131,9 @@ pub use crate::selftest::{
     ReleaseProofReport, SelfTestCase, format_selftest_report, run_selftest_suite,
 };
 pub use crate::server::{
-    AdminFreezeRequest, AdminFreezeResponse, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_BODY_BYTES,
-    ServerConfig, bind_and_serve, build_router, serve_on_listener,
+    AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
+    DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router,
+    serve_on_listener,
 };
 #[cfg(unix)]
 pub use crate::server::{bind_and_serve_unix, serve_on_unix_listener};

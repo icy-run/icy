@@ -1209,6 +1209,40 @@ fn mcp_rejects_batch_duplicate_keys_bypass_check_and_v1_to_v2_rug_pull() {
     let bypass_meta = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"files__read","arguments":{},"_meta":{"progressToken":1,"bypass_check":true}}}"#;
     assert!(validate_jsonrpc_frame(bypass_meta).is_err());
 
+    // Notes that a client is known to send are dropped, and don't open the door to anything else.
+    let call = |meta: serde_json::Value| {
+        validate_jsonrpc_frame(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "files__read", "arguments": {}, "_meta": meta}})
+            .to_string(),
+        )
+        .map(|frame| serde_json::to_value(frame.tool_call.unwrap().meta).unwrap())
+    };
+    let notes = json!({
+        "progressToken": 1, "callId": "call_1", "threadId": "t", "sessionId": "s", "windowId": "w",
+        "itemId": "i", "plugin_id": "p", "x-codex-turn-metadata": {"bypass_check": true},
+        "openai/confirmation_policies": {}, "claudecode/toolUseId": "toolu_1",
+        "vscode.conversationId": "c"
+    });
+    assert_eq!(call(notes.clone()).unwrap(), json!({"progressToken": 1}));
+    for name in [
+        "bypass_check",
+        "task_epoch_id",
+        "taskEpochId",
+        "callid",
+        "callId ",
+        "openai/",
+        "icy/allow",
+        "vscode",
+        "x-codex-other",
+    ] {
+        let mut meta = notes.clone();
+        meta[name] = json!("x");
+        assert!(call(meta).is_err(), "{name}");
+    }
+    assert!(call(json!({"progressToken": {"a": 1}})).is_err());
+    assert!(call(json!([])).is_err());
+
     let bypass_typed = r#"{"action":"read","bypass_check":true}"#;
     assert!(parse_strict_envelope::<TypedControlEnvelope>(bypass_typed).is_err());
 

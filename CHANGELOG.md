@@ -60,6 +60,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
+- Tool calls from Codex, Claude Code and VS Code are no longer refused. These apps add notes for themselves to each call's `_meta`, and icy refused every call that had one. icy now drops notes under names it knows come from such an app, and still refuses any other name.
 - A second try at an action you already approved could be told it was never approved. It now says the yes was already used. It was never sent twice.
 - Approval cards spell out every character that hides or reorders text, such as zero-width spaces and tag characters, wherever you answer.
 - A command started through `timeout`, `setsid`, `stdbuf` or `ionice` is now judged like the command itself.

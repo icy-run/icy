@@ -129,12 +129,54 @@ pub struct JsonRpcRequestEnvelope {
     pub params: Option<Value>,
 }
 
-/// Optional `_meta` block allowed inside MCP `tools/call` params (`deny_unknown_fields`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The `_meta` block of an MCP `tools/call`.
+///
+/// Clients put notes for themselves here. A note under a name that is known to come from a client
+/// is dropped, so it can't change a verdict and never reaches a tool server. Any other name (e.g.
+/// `bypass_check` or `task_epoch_id`) is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
 pub struct McpCallMeta {
-    #[serde(rename = "progressToken", default)]
+    #[serde(rename = "progressToken", skip_serializing_if = "Option::is_none")]
     pub progress_token: Option<JsonRpcId>,
+}
+
+/// Names without a client's prefix that Codex puts in `_meta`.
+const CODEX_META_KEYS: &[&str] = &[
+    "callId",
+    "itemId",
+    "plugin_id",
+    "sessionId",
+    "threadId",
+    "windowId",
+    "x-codex-turn-metadata",
+];
+
+/// Prefixes that clients put before their own names in `_meta`, as in `claudecode/toolUseId`.
+const CLIENT_META_PREFIXES: &[&str] = &["claudecode/", "codex/", "openai/", "vscode."];
+
+fn is_client_meta_key(key: &str) -> bool {
+    CODEX_META_KEYS.contains(&key)
+        || CLIENT_META_PREFIXES
+            .iter()
+            .any(|prefix| key.len() > prefix.len() && key.starts_with(prefix))
+}
+
+impl TryFrom<Map<String, Value>> for McpCallMeta {
+    type Error = String;
+
+    fn try_from(meta: Map<String, Value>) -> Result<Self, Self::Error> {
+        let mut progress_token = None;
+        for (key, value) in meta {
+            if key == "progressToken" {
+                progress_token = serde_json::from_value(value)
+                    .map_err(|e| format!("invalid progressToken: {e}"))?;
+            } else if !is_client_meta_key(&key) {
+                return Err(format!("unknown field `{key}` in _meta"));
+            }
+        }
+        Ok(Self { progress_token })
+    }
 }
 
 /// Strict typed MCP `tools/call` params rejecting unknown fields (e.g. `bypass_check=true`).

@@ -497,6 +497,19 @@ impl ToolPinRegistry {
     }
 }
 
+fn type_matches(expected_type: &str, value: &Value) -> bool {
+    match expected_type {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
 fn validate_value_against_schema(
     namespaced_tool: &str,
     schema: &Value,
@@ -515,21 +528,48 @@ fn validate_value_against_schema(
         return Ok(());
     };
 
-    if let Some(expected_type) = schema_obj.get("type").and_then(Value::as_str) {
-        let type_matches = match expected_type {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "number" => value.is_number(),
-            "null" => value.is_null(),
-            _ => true,
-        };
-        if !type_matches {
+    let expected_types: Vec<&str> = match schema_obj.get("type") {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if !expected_types.is_empty() && !expected_types.iter().any(|t| type_matches(t, value)) {
+        return Err(CanonError::ToolSchemaViolation {
+            namespaced_tool: namespaced_tool.to_owned(),
+            reason: format!("expected type '{}' at {path}", expected_types.join("|")),
+        });
+    }
+
+    // Value bounds. `manifest` treats a text field as bounded only because these are enforced.
+    let enum_ok = schema_obj
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_none_or(|allowed| allowed.contains(value));
+    let const_ok = schema_obj.get("const").is_none_or(|c| c == value);
+    let max_len_ok = match (
+        value.as_str(),
+        schema_obj.get("maxLength").and_then(Value::as_u64),
+    ) {
+        (Some(s), Some(max)) => s.chars().count() as u64 <= max,
+        _ => true,
+    };
+    if !(enum_ok && const_ok && max_len_ok) {
+        return Err(CanonError::ToolSchemaViolation {
+            namespaced_tool: namespaced_tool.to_owned(),
+            reason: format!("value outside the pinned enum/const/maxLength bound at {path}"),
+        });
+    }
+
+    for union in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema_obj.get(union).and_then(Value::as_array)
+            && !branches.iter().any(|branch| {
+                validate_value_against_schema(namespaced_tool, branch, value, path, depth + 1)
+                    .is_ok()
+            })
+        {
             return Err(CanonError::ToolSchemaViolation {
                 namespaced_tool: namespaced_tool.to_owned(),
-                reason: format!("expected type '{expected_type}' at {path}"),
+                reason: format!("value matches no '{union}' branch at {path}"),
             });
         }
     }

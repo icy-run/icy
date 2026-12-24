@@ -38,6 +38,19 @@ pub struct TemporalEvalOutcome {
     pub triggered_rules: Vec<TriggeredTemporalRule>,
 }
 
+impl TemporalEvalOutcome {
+    /// Records a triggered rule, composing its verdict monotonically (floored at `Ask`).
+    pub(crate) fn trigger(&mut self, mut rule: TriggeredTemporalRule) {
+        rule.verdict = rule.verdict.compose(Verdict::Ask);
+        self.triggered = true;
+        self.verdict = Some(
+            self.verdict
+                .map_or(rule.verdict, |prev| prev.compose(rule.verdict)),
+        );
+        self.triggered_rules.push(rule);
+    }
+}
+
 /// Resolves a list of load-time [`TemporalBindParam`] placeholders into concrete
 /// [`TemporalBind`] values for `(session_id, agent_id, now)`.
 pub fn resolve_temporal_binds(

@@ -10,12 +10,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use icy_config::{DeciderMode, DeciderSettings};
 use icy_decider::{
-    BreakerState, DeciderConfig, DeciderEngine, DeciderInput, ModelProvider, OwnerApprovalReset,
+    BreakerState, DEFAULT_LAYA_TIMEOUT, DeciderConfig, DeciderEngine, DeciderInput, LayaConfig,
+    LayaProvider, ModelProvider, OrcaRouterConfig, OrcaRouterProvider, OwnerApprovalReset,
+    RedactedApiKey,
 };
 use icy_pdp::PdpDecision;
 use icy_types::{CanonicalCall, Verdict};
+use url::Url;
 
+use crate::decider_context::DeciderContext;
 use crate::error::{LocalError, LocalResult};
 
 /// Output emitted by a [`SemanticDecider`] stage.
@@ -27,6 +32,8 @@ pub struct DeciderOutcome {
     pub jev_probs: Option<BTreeMap<String, f64>>,
     /// Optional second-tier semantic judge verdict recorded into [`icy_types::AuditRow`].
     pub second_judge_verdict: Option<Verdict>,
+    /// `true` when an unclear call needed the second judge and it failed; the fast score stands.
+    pub second_judge_failed: bool,
     /// Optional decider storm signal triggering immediate session auto-pause (`Deny` +
     /// `DeviceToCloud::SessionPaused`).
     pub storm_signal: Option<String>,
@@ -34,11 +41,12 @@ pub struct DeciderOutcome {
 
 /// Async pluggable semantic decider stage executed after `icy-canon` and `icy-pdp`.
 pub trait SemanticDecider: Send + Sync + Debug {
-    /// Scores `call` given deterministic `pdp_decision`.
+    /// Scores `call` given deterministic `pdp_decision` and the untrusted text in `context`.
     fn evaluate<'a>(
         &'a self,
         call: &'a CanonicalCall,
         pdp_decision: &'a PdpDecision,
+        context: &'a DeciderContext,
     ) -> Pin<Box<dyn Future<Output = LocalResult<DeciderOutcome>> + Send + 'a>>;
 
     /// Returns `true` when this decider runs in shadow mode (observation-only: scores and logs
@@ -69,16 +77,65 @@ impl SemanticDecider for NoopDecider {
         &'a self,
         _call: &'a CanonicalCall,
         _pdp_decision: &'a PdpDecision,
+        _context: &'a DeciderContext,
     ) -> Pin<Box<dyn Future<Output = LocalResult<DeciderOutcome>> + Send + 'a>> {
         Box::pin(async {
             Ok(DeciderOutcome {
                 verdict: Verdict::Allow,
                 jev_probs: None,
                 second_judge_verdict: None,
+                second_judge_failed: false,
                 storm_signal: None,
             })
         })
     }
+}
+
+/// Builds the decider described by `[decider]`, or `None` when it is off.
+///
+/// A missing or unreadable key file is an error, so the gateway never starts with a decider the
+/// owner believes is running.
+pub fn decider_from_settings(
+    settings: &DeciderSettings,
+) -> LocalResult<Option<Arc<dyn SemanticDecider>>> {
+    let shadow = match settings.mode {
+        DeciderMode::Off => return Ok(None),
+        DeciderMode::Shadow => true,
+        DeciderMode::Enforce => false,
+    };
+    let (Some(laya_url), Some(laya_model), Some(base_url), Some(key_file)) = (
+        &settings.laya_url,
+        &settings.laya_model,
+        &settings.base_url,
+        &settings.api_key_file,
+    ) else {
+        return Err(LocalError::Gateway(
+            "[decider] needs laya_url, laya_model, base_url and api_key_file".to_owned(),
+        ));
+    };
+    let parse = |name: &str, url: &str| {
+        Url::parse(url)
+            .map_err(|err| LocalError::Gateway(format!("[decider] {name} is invalid: {err}")))
+    };
+    let judge = OrcaRouterProvider::new(OrcaRouterConfig::new(
+        parse("base_url", base_url)?,
+        RedactedApiKey::from_file(key_file)?,
+    )?)?;
+    let laya = LayaConfig {
+        base_url: parse("laya_url", laya_url)?,
+        model: laya_model.clone(),
+        api_key: settings
+            .laya_key_file
+            .as_ref()
+            .map(RedactedApiKey::from_file)
+            .transpose()?,
+        timeout: DEFAULT_LAYA_TIMEOUT,
+    };
+    let provider = Arc::new(LayaProvider::new(laya, Arc::new(judge))?);
+    let adapter =
+        IcyDeciderAdapter::new(provider, DeciderConfig::default())?.with_shadow_mode(shadow);
+    tracing::info!(shadow, "semantic decider is on");
+    Ok(Some(Arc::new(adapter)))
 }
 
 /// Adapter wiring [`icy_decider::DeciderEngine`] directly into `icy-local`'s Step 5
@@ -183,20 +240,25 @@ impl<P: ModelProvider + 'static> SemanticDecider for IcyDeciderAdapter<P> {
         &'a self,
         call: &'a CanonicalCall,
         pdp_decision: &'a PdpDecision,
+        context: &'a DeciderContext,
     ) -> Pin<Box<dyn Future<Output = LocalResult<DeciderOutcome>> + Send + 'a>> {
         Box::pin(async move {
-            let input = DeciderInput::from_canonical_call(
+            let mut input = DeciderInput::from_canonical_call(
                 call,
                 pdp_decision.taint_state.clone(),
                 pdp_decision.ring0_verdict,
                 pdp_decision.pdp_verdict,
-                Vec::new(),
+                context.untrusted_payloads.clone(),
             );
+            // The arguments leave this machine, so use the sealed and redacted copy.
+            input.canonical_args = context.args.clone();
             let outcome = self.engine.evaluate(&input).await;
 
             // Defense-in-depth monotonicity invariant: `DeciderEngine` never downgrades
             // `ring0.compose(pdp)`.
             let local_floor = pdp_decision.ring0_verdict.compose(pdp_decision.pdp_verdict);
+            let second_judge_failed =
+                outcome.second_judge_invoked && outcome.second_judge_verdict.is_none();
             let decider_verdict = outcome
                 .decider_verdict
                 .compose(outcome.second_judge_verdict.unwrap_or(Verdict::Allow));
@@ -215,6 +277,7 @@ impl<P: ModelProvider + 'static> SemanticDecider for IcyDeciderAdapter<P> {
                     shadow_second_judge = ?outcome.second_judge_verdict,
                     shadow_pause_recommended = outcome.session_pause_recommended,
                     cusum_escalated = outcome.cusum_escalated,
+                    degraded_reason = outcome.degraded_reason.as_deref(),
                     "icy-decider shadow evaluation completed"
                 );
                 return Ok(DeciderOutcome {
@@ -223,6 +286,7 @@ impl<P: ModelProvider + 'static> SemanticDecider for IcyDeciderAdapter<P> {
                     verdict: Verdict::Allow,
                     jev_probs: outcome.jev_probs,
                     second_judge_verdict: outcome.second_judge_verdict,
+                    second_judge_failed,
                     storm_signal: None,
                 });
             }
@@ -249,6 +313,7 @@ impl<P: ModelProvider + 'static> SemanticDecider for IcyDeciderAdapter<P> {
                 verdict: decider_verdict,
                 jev_probs: outcome.jev_probs,
                 second_judge_verdict: outcome.second_judge_verdict,
+                second_judge_failed,
                 storm_signal,
             })
         })
@@ -393,7 +458,10 @@ mod tests {
 
         let call = sample_call("sess-unit-cusum");
         let pdp = sample_pdp(Verdict::Allow, Verdict::Allow);
-        let out = adapter.evaluate(&call, &pdp).await.expect("evaluate");
+        let out = adapter
+            .evaluate(&call, &pdp, &DeciderContext::default())
+            .await
+            .expect("evaluate");
         assert_eq!(out.verdict, Verdict::Ask);
         assert_eq!(out.second_judge_verdict, Some(Verdict::Ask));
         assert_eq!(out.jev_probs, Some(probs));
@@ -446,7 +514,10 @@ mod tests {
 
         let call = sample_call("sess-unit-shadow");
         let pdp = sample_pdp(Verdict::Allow, Verdict::Allow);
-        let out = adapter.evaluate(&call, &pdp).await.expect("evaluate");
+        let out = adapter
+            .evaluate(&call, &pdp, &DeciderContext::default())
+            .await
+            .expect("evaluate");
         assert_eq!(out.verdict, Verdict::Allow);
         assert_eq!(out.jev_probs, Some(probs));
         assert_eq!(out.second_judge_verdict, Some(Verdict::Deny));
@@ -467,12 +538,18 @@ mod tests {
 
         let call1 = sample_call("sess-unit-breaker");
         let pdp = sample_pdp(Verdict::Allow, Verdict::Allow);
-        let out1 = adapter.evaluate(&call1, &pdp).await.expect("eval 1");
+        let out1 = adapter
+            .evaluate(&call1, &pdp, &DeciderContext::default())
+            .await
+            .expect("eval 1");
         assert_eq!(out1.verdict, Verdict::Ask);
         assert!(out1.storm_signal.is_none());
 
         let call2 = sample_call("sess-unit-breaker");
-        let out2 = adapter.evaluate(&call2, &pdp).await.expect("eval 2");
+        let out2 = adapter
+            .evaluate(&call2, &pdp, &DeciderContext::default())
+            .await
+            .expect("eval 2");
         assert_eq!(out2.verdict, Verdict::Ask);
         assert!(
             out2.storm_signal.is_some(),

@@ -10,7 +10,8 @@
 //! - Every `stdio` child server is confined before `execve` via [`icy_sandbox::apply_pre_exec`]
 //!   with a deny-by-default [`icy_sandbox::SandboxProfile`] derived from `allowed_roots`.
 //! - External `http` upstreams ALWAYS route through [`icy_canon::build_safe_http_client`] with
-//!   full SSRF/PSL/IP-pinning checks. Only explicit loopback literals (`127.0.0.1` / `[::1]`)
+//!   full SSRF/PSL/IP-pinning checks and never follow a redirect. Only explicit
+//!   loopback literals (`127.0.0.1` / `[::1]`)
 //!   declared in `icy.toml` (e.g. local MCP sidecars) use a redirect-disabled loopback client.
 
 mod stdio;
@@ -39,7 +40,12 @@ use crate::upstream::stdio::StdioUpstreamClient;
 pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const MAX_EXTERNAL_REDIRECTS: usize = 3;
+/// A redirect would send the call again to an address the owner never set up, with any secret
+/// filled into its arguments. The owner puts the final address in `icy.toml` instead.
+const MAX_EXTERNAL_REDIRECTS: usize = 0;
+/// Most bytes buffered from one upstream reply. `[loop_brake].max_response_bytes` is the tighter,
+/// configurable ceiling on what an agent receives.
+pub(crate) const MAX_RESPONSE_BYTES: usize = icy_config::MAX_UPSTREAM_RESPONSE_BYTES as usize;
 
 /// Recorded v1→v2 MCP tool schema rug pull detected against a persisted/registered pin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,9 +211,15 @@ impl HttpUpstreamClient {
             req = req.header("Mcp-Session-Id", sid);
         }
 
-        let resp = req.send().await.map_err(|e| LocalError::Upstream {
-            upstream: self.upstream.clone(),
-            message: format!("HTTP request '{method}' failed: {e}"),
+        let mut resp = req.send().await.map_err(|e| {
+            let upstream = self.upstream.clone();
+            let message = format!("HTTP request '{method}' failed: {e}");
+            // No connection means nothing was sent.
+            if e.is_connect() {
+                LocalError::UpstreamRejected { upstream, message }
+            } else {
+                LocalError::Upstream { upstream, message }
+            }
         })?;
 
         if let Some(sid_hdr) = resp
@@ -227,10 +239,21 @@ impl HttpUpstreamClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let body_text = resp.text().await.map_err(|e| LocalError::Upstream {
+        // Read in chunks and stop at the ceiling, whatever Content-Length claims.
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| LocalError::Upstream {
             upstream: self.upstream.clone(),
             message: format!("failed to read HTTP response body for '{method}': {e}"),
-        })?;
+        })? {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(LocalError::Upstream {
+                    upstream: self.upstream.clone(),
+                    message: format!("response to '{method}' is over {MAX_RESPONSE_BYTES} bytes"),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body_text = String::from_utf8_lossy(&body).into_owned();
 
         if !status.is_success() {
             return Err(LocalError::Upstream {
@@ -335,7 +358,7 @@ async fn build_upstream_http_client(
     }
 
     // External HTTP MCP upstream: strictly enforce Ring-0 URL normalization, Mozilla PSL,
-    // connect-time IP/CIDR filtering, IP pinning, and redirect-hop re-validation.
+    // connect-time IP/CIDR filtering and IP pinning. Redirects are refused.
     let _canonical = url_guard.validate_and_resolve(raw_url).await?;
     let client = build_safe_http_client(Arc::clone(url_guard), MAX_EXTERNAL_REDIRECTS)?;
     Ok(client)
@@ -762,9 +785,13 @@ pub(crate) fn extract_jsonrpc_result(
     payload: Value,
 ) -> LocalResult<Value> {
     if let Some(err) = payload.get("error") {
-        return Err(LocalError::UpstreamRejected {
-            upstream: upstream.to_owned(),
-            message: format!("upstream JSON-RPC error for '{method}': {err}"),
+        let upstream = upstream.to_owned();
+        let message = format!("upstream JSON-RPC error for '{method}': {err}");
+        // These codes mean the request was refused before it ran. Any other error, such as the
+        // server's own timeout, leaves the outcome unknown.
+        return Err(match err.get("code").and_then(Value::as_i64) {
+            Some(-32700 | -32602..=-32600) => LocalError::UpstreamRejected { upstream, message },
+            _ => LocalError::Upstream { upstream, message },
         });
     }
     payload

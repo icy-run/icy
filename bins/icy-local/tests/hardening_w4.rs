@@ -462,6 +462,11 @@ default_verdict = "deny"
 transport = "http"
 url = "{}"
 
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
+
 [[rules]]
 agent = "sqlite-agent"
 tools = ["gmail__read"]
@@ -564,6 +569,11 @@ default_verdict = "ask"
 transport = "http"
 url = "{}"
 egress_tools = ["send"]
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
 
 [agents.worker-agent]
 token_sha256 = "{}"
@@ -868,6 +878,11 @@ default_verdict = "deny"
 transport = "http"
 url = "{}"
 
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
+
 [agents.claude-hook]
 token_sha256 = "{}"
 trusted_harness = false
@@ -995,6 +1010,11 @@ enabled = true
 [upstreams.gmail]
 transport = "http"
 url = "{}"
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
 
 [[rules]]
 agent = "*"
@@ -1205,6 +1225,11 @@ enabled = true
 transport = "http"
 url = "{}"
 
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
+
 [[rules]]
 agent = "*"
 tools = ["gmail__send"]
@@ -1311,6 +1336,11 @@ enabled = true
 [upstreams.gmail]
 transport = "http"
 url = "{}"
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
 
 [[rules]]
 agent = "*"
@@ -1682,9 +1712,17 @@ transport = "http"
 url = "http://{mock_addr}/mcp"
 allowed_roots = ['{ws}']
 
+[upstreams.git.declared_text_fields]
+"push.remote" = ["remote name"]
+
 [upstreams.gmail]
 transport = "http"
 url = "http://{mock_addr}/mcp"
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
+"send.cc" = ["recipient"]
+"read.id" = ["message id"]
 
 [[rules]]
 name = "allow-gmail-read"

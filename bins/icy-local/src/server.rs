@@ -59,6 +59,7 @@ pub use crate::gateway::{CheckRequest, CheckResponse};
 use crate::gateway::{
     ERROR_CODE_WATCH_ONLY, Gateway, ToolCallInput, ToolCallOutcome, WatchOnlyRecord,
 };
+use crate::hook::DEFAULT_HOOK_SESSION_ID;
 #[cfg(unix)]
 use crate::ingress::bind_unix_listener;
 use crate::ingress::{
@@ -85,7 +86,6 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 const HEADER_ICY_SESSION_ID: &str = "x-icy-session-id";
-const HEADER_ICY_USER_ID: &str = "x-icy-user-id";
 const HEADER_ICY_TASK_ID: &str = "x-icy-task-id";
 const HEADER_ICY_TASK_EPOCH_ID: &str = "x-icy-task-epoch-id";
 /// Names the held action that a call repeats.
@@ -94,6 +94,11 @@ const HEADER_ICY_STAGE_ID: &str = "x-icy-stage-id";
 const HEADER_ICY_REQUEST_ID: &str = "x-icy-request-id";
 const HEADER_ICY_VERDICT: &str = "x-icy-verdict";
 const HEADER_ICY_CALL_ID: &str = "x-icy-call-id";
+
+/// Fixed guidance on every refused call: stop calling tools and answer in the user channel.
+/// Advisory only; enforcement is the verdict itself.
+const NEXT_STEP_ASK_USER: &str =
+    "Do not retry or call another tool for this. Tell the user what was refused and ask them.";
 
 /// Configuration for the inbound HTTP / SSE server and optional Unix domain socket listener.
 #[derive(Clone, Debug)]
@@ -233,6 +238,8 @@ struct ServerState {
     non_tool_gate: Option<Arc<NonToolMcpGate>>,
     /// Per-`(agent_id, session_id)` active `task_epoch_id` locked against untrusted rotation.
     session_tasks: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// Which agent each session id belongs to. Rebuilt from recorded calls after a restart.
+    session_owners: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// Request payload for `POST /admin/freeze` and `POST /admin/unfreeze`.
@@ -262,8 +269,11 @@ pub struct AdminLabelsClearRequest {
 /// Response payload returned by `POST /admin/labels/clear`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminLabelsClearResponse {
-    /// How many of the agent's sessions no longer pass on their labels.
+    /// How many of the agents' sessions no longer pass on their labels.
     pub sessions_forgotten: u64,
+    /// The agents that were cleared: the one asked for and the rest of its team.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// Response payload returned by `GET /admin/freeze`, `POST /admin/freeze`, and `POST /admin/unfreeze`.
@@ -289,6 +299,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         agents: config.agents,
         non_tool_gate: config.non_tool_gate,
         session_tasks: Arc::new(Mutex::new(HashMap::new())),
+        session_owners: Arc::new(Mutex::new(HashMap::new())),
     };
 
     Router::new()
@@ -555,11 +566,17 @@ async fn handle_mcp_post(
             if validated.envelope.method == "initialize" {
                 Uuid::now_v7().to_string()
             } else {
-                "default-session".to_owned()
+                DEFAULT_SESSION_ID.to_owned()
             }
         });
+    if let Err(auth_err) = claim_session(&state, &authenticated, &session_id).await {
+        return auth_err.into_http_response();
+    }
     let agent_id = authenticated.agent_id.clone();
-    let user_id = extract_header(&headers, HEADER_ICY_USER_ID);
+    let user_id = match state.agents.resolve_user_id(&authenticated, &headers) {
+        Ok(user_id) => user_id,
+        Err(auth_err) => return auth_err.into_http_response(),
+    };
     let meta_task_epoch = extract_meta_task_epoch(validated.envelope.params.as_ref());
     let (task_id, task_epoch_id) = match resolve_task_boundary(
         &state.session_tasks,
@@ -724,11 +741,7 @@ async fn handle_mcp_post(
             )
         }
         METHOD_RESOURCES_READ => {
-            if let Some(freeze_match) = state.gateway.freeze_latch().check(
-                state.gateway.device_id(),
-                &agent_id,
-                &session_id,
-            ) {
+            if let Some(freeze_match) = state.gateway.freeze_check(&agent_id, &session_id) {
                 let denial = NonToolDenial {
                     method: METHOD_RESOURCES_READ.to_owned(),
                     verdict: Verdict::Deny,
@@ -1069,6 +1082,10 @@ async fn handle_v1_check(
             .into_response();
     }
 
+    if let Err(auth_err) = claim_session(&state, &authenticated, &req.session_id).await {
+        return auth_err.into_http_response();
+    }
+
     // Enforce X-Icy-Task rotation locking: only `trusted_harness == true` may set/rotate task IDs.
     let (resolved_task_id, _) = match resolve_task_boundary(
         &state.session_tasks,
@@ -1091,7 +1108,10 @@ async fn handle_v1_check(
             .into_response();
     }
 
-    let user_id = extract_header(&headers, HEADER_ICY_USER_ID);
+    let user_id = match state.agents.resolve_user_id(&authenticated, &headers) {
+        Ok(user_id) => user_id,
+        Err(auth_err) => return auth_err.into_http_response(),
+    };
     let check_resp = state.gateway.handle_check(req, user_id).await;
     let call_id_str = check_resp.call_id.to_string();
     let verdict_hdr = verdict_header_str(check_resp.verdict);
@@ -1197,16 +1217,20 @@ async fn handle_admin_labels_clear(
         return resp;
     }
     let agent_key = req.agent_id.as_deref().unwrap_or(NO_TOKEN_AGENT_KEY);
-    match state.gateway.store().forget_agent_sessions(agent_key).await {
+    // A teammate's sessions would pass the same labels straight back, so a team is cleared together.
+    let mut agents = state.agents.team_of(agent_key);
+    if agents.is_empty() {
+        agents.push(agent_key);
+    }
+    match state.gateway.store().forget_agent_sessions(&agents).await {
         Ok(sessions_forgotten) => {
-            tracing::warn!(
-                agent = agent_key,
-                sessions_forgotten,
-                "owner cleared an agent's labels"
-            );
+            tracing::warn!(?agents, sessions_forgotten, "owner cleared agents' labels");
             (
                 StatusCode::OK,
-                Json(AdminLabelsClearResponse { sessions_forgotten }),
+                Json(AdminLabelsClearResponse {
+                    sessions_forgotten,
+                    agents: agents.into_iter().map(str::to_owned).collect(),
+                }),
             )
                 .into_response()
         }
@@ -1521,14 +1545,16 @@ fn extract_meta_task_epoch(params: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Gives `session_id` the labels of every session this agent has used, so a new session id is not a
-/// way to drop them. Only a `trusted_harness` caller may start a session clean.
+/// Gives `session_id` the labels of every session this agent or its team has used, so neither a new
+/// session id nor a teammate is a way to drop them. Only a `trusted_harness` caller may start a session clean.
 async fn carry_agent_taint(
     state: &ServerState,
     authenticated: &AuthenticatedAgent,
     session_id: &str,
 ) -> Result<(), String> {
-    if authenticated.trusted_harness {
+    let team = state.agents.team_of(&authenticated.agent_id);
+    // A token in the database can say an agent is a harness even though `icy.toml` put it in a team.
+    if authenticated.trusted_harness && team.is_empty() {
         return Ok(());
     }
     // Without agent tokens the agent names itself, so all callers count as one.
@@ -1539,7 +1565,7 @@ async fn carry_agent_taint(
     match state
         .gateway
         .store()
-        .carry_agent_taint(agent_key, session_id)
+        .carry_agent_taint(agent_key, &team, session_id)
         .await
     {
         Ok(_) => Ok(()),
@@ -1547,6 +1573,60 @@ async fn carry_agent_taint(
             tracing::error!(error = %err, agent = agent_key, "call denied: labels unavailable");
             Err(err.to_string())
         }
+    }
+}
+
+/// Session id used when an MCP client sends none. Shared by every such client, so nobody owns it.
+const DEFAULT_SESSION_ID: &str = "default-session";
+
+/// Owners kept in memory. Past this the map is dropped and refilled from recorded calls.
+const MAX_SESSION_OWNERS: usize = 65_536;
+
+/// Ties `session_id` to the first agent that uses it and refuses every other agent, so one agent
+/// can't act under, or add labels to, another's session. Without agent tokens the caller names
+/// itself, so there is no identity to tie a session to.
+async fn claim_session(
+    state: &ServerState,
+    authenticated: &AuthenticatedAgent,
+    session_id: &str,
+) -> Result<(), AuthError> {
+    if authenticated.method == AuthMethod::LegacyUnconfigured
+        || [DEFAULT_SESSION_ID, DEFAULT_HOOK_SESSION_ID].contains(&session_id)
+    {
+        return Ok(());
+    }
+    let unavailable = |detail: String| AuthError::StoreUnavailable { detail };
+    let poisoned = || unavailable("session owner lock poisoned".to_owned());
+
+    let known = state
+        .session_owners
+        .lock()
+        .map_err(|_| poisoned())?
+        .get(session_id)
+        .cloned();
+    let owner = match known {
+        Some(owner) => owner,
+        None => {
+            let recorded = state
+                .gateway
+                .store()
+                .session_agent(session_id)
+                .await
+                .map_err(|err| unavailable(err.to_string()))?;
+            let mut owners = state.session_owners.lock().map_err(|_| poisoned())?;
+            if owners.len() >= MAX_SESSION_OWNERS {
+                owners.clear();
+            }
+            owners
+                .entry(session_id.to_owned())
+                .or_insert_with(|| recorded.unwrap_or_else(|| authenticated.agent_id.clone()))
+                .clone()
+        }
+    };
+    if owner == authenticated.agent_id {
+        Ok(())
+    } else {
+        Err(AuthError::SessionOwnedByOther)
     }
 }
 
@@ -1685,6 +1765,7 @@ fn refusal_for_agent(outcome: &ToolCallOutcome) -> (String, Value) {
         "final_verdict": verdict_header_str(outcome.final_verdict),
         "decision_status": outcome.decision_status.as_str(),
         "reasons": reasons,
+        "next_step": NEXT_STEP_ASK_USER,
     });
     if let Some(code) = &outcome.error_code {
         data["error_code"] = json!(code);
@@ -1992,6 +2073,9 @@ default_verdict = "deny"
 transport = "http"
 url = "http://{mail}/mcp"
 
+[upstreams.mail.declared_text_fields]
+"send.note" = ["test note"]
+
 [agents.watcher]
 token_sha256 = "{}"
 watch_only = true
@@ -2142,6 +2226,64 @@ verdict = "allow"
                 assert!(!gateway.freeze_latch().is_global_frozen());
             }
             let _ = shutdown.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_belongs_to_the_first_agent_that_uses_it() {
+        let toml = format!(
+            "version = 1\n[gateway]\ndefault_verdict = \"deny\"\n\
+             [agents.alice]\ntoken_sha256 = \"{}\"\n[agents.bob]\ntoken_sha256 = \"{}\"\n",
+            sha256_token_hex("alice-token"),
+            sha256_token_hex("bob-token")
+        );
+        let (addr, gateway, _shutdown) = start_test_tcp_server(&toml, |cfg, bundle, store| {
+            cfg.with_compiled_bundle(bundle, store, UrlGuardPolicy::default())
+                .expect("with_compiled_bundle")
+        })
+        .await;
+        // Recorded before this server started, as after a restart.
+        let earlier = icy_store_sqlite::EventRecord {
+            call_id: Uuid::now_v7(),
+            session_id: "s-old".to_owned(),
+            agent_id: "alice".to_owned(),
+            upstream: "files".to_owned(),
+            tool: "read".to_owned(),
+            namespaced_tool: "files__read".to_owned(),
+            verdict: Verdict::Allow,
+            target: None,
+            metadata_json: json!({}),
+            created_at: chrono::Utc::now(),
+        };
+        gateway.store().record_event(&earlier).await.expect("event");
+
+        let client = reqwest::Client::new();
+        let send = |token: &'static str, session: &'static str, path: &'static str| {
+            let body = if path == "mcp" {
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })
+            } else {
+                json!({ "session_id": session, "agent_id": "x", "namespaced_tool": "files__read", "args": {} })
+            };
+            let request = client
+                .post(format!("http://{addr}/{path}"))
+                .bearer_auth(token)
+                .header("Mcp-Session-Id", session)
+                .json(&body);
+            async move { request.send().await.expect("send").status() }
+        };
+        assert_eq!(send("alice-token", "s-new", "mcp").await, StatusCode::OK);
+        assert_eq!(
+            send("alice-token", "s-new", "v1/check").await,
+            StatusCode::OK
+        );
+        for (session, path) in [("s-new", "mcp"), ("s-new", "v1/check"), ("s-old", "mcp")] {
+            let status = send("bob-token", session, path).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{session} {path}");
+        }
+        assert_eq!(send("alice-token", "s-old", "mcp").await, StatusCode::OK);
+        for token in ["alice-token", "bob-token"] {
+            let status = send(token, DEFAULT_SESSION_ID, "mcp").await;
+            assert_eq!(status, StatusCode::OK);
         }
     }
 
@@ -2674,7 +2816,7 @@ verdict = "allow"
         // The sensitive session above would carry over and turn this read into an ask.
         gateway
             .store()
-            .forget_agent_sessions(NO_TOKEN_AGENT_KEY)
+            .forget_agent_sessions(&[NO_TOKEN_AGENT_KEY])
             .await
             .expect("start clean");
 

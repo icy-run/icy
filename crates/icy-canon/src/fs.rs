@@ -396,6 +396,22 @@ pub(crate) enum ParsedInputPath {
 ///
 /// Rejects empty strings, null bytes, any `..` traversal component (including backslash-delimited
 /// traversal), and trailing `/.` components.
+/// Whether `path` hides `/`, `\\`, `.` or NUL behind percent-encoding, however often encoded.
+fn has_encoded_separator(path: &str) -> bool {
+    path.match_indices('%').any(|(at, _)| {
+        // `%252f` decodes to `%2f`: skip every nested `25`.
+        let mut code = &path.as_bytes()[at + 1..];
+        while let Some(rest) = code.strip_prefix(b"25") {
+            code = rest;
+        }
+        code.get(..2).is_some_and(|hex| {
+            [b"2f", b"5c", b"2e", b"00"]
+                .iter()
+                .any(|encoded| hex.eq_ignore_ascii_case(*encoded))
+        })
+    })
+}
+
 pub(crate) fn parse_and_prevalidate_input(raw_path: &str) -> Result<ParsedInputPath, CanonError> {
     if raw_path.is_empty() {
         return Err(CanonError::InvalidPath {
@@ -408,6 +424,14 @@ pub(crate) fn parse_and_prevalidate_input(raw_path: &str) -> Result<ParsedInputP
         return Err(CanonError::InvalidPath {
             path: raw_path.replace('\0', "\\0"),
             reason: "null byte in path".to_owned(),
+        });
+    }
+
+    // An upstream that decodes the path would see a separator icy never checked.
+    if has_encoded_separator(raw_path) {
+        return Err(CanonError::InvalidPath {
+            path: raw_path.to_owned(),
+            reason: "percent-encoded separator, dot or null byte in path".to_owned(),
         });
     }
 

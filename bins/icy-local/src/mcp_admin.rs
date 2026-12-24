@@ -1192,6 +1192,7 @@ fn build_cedar_context_from_audit(row: &AuditRow) -> CedarEvalContext {
         spend_exceeded: false,
         new_payee: false,
         temporal_triggered: false,
+        undeclared_text: false,
         agent_id: row.agent_id.clone(),
     }
 }

@@ -106,6 +106,10 @@ struct PersistedFreezeState {
     devices: BTreeMap<String, FreezeEntry>,
     agents: BTreeMap<String, FreezeEntry>,
     sessions: BTreeMap<String, FreezeEntry>,
+    /// Latest cloud `issued_at` per scope, so an old signed thaw stays refused after a restart.
+    /// Absent in files written before this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_cloud_ts: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +130,7 @@ impl FreezeStateInner {
             devices: self.devices.clone(),
             agents: self.agents.clone(),
             sessions: self.sessions.clone(),
+            last_cloud_ts: self.last_cloud_ts.clone(),
         }
     }
 
@@ -141,8 +146,17 @@ impl FreezeStateInner {
             devices: state.devices,
             agents: state.agents,
             sessions: state.sessions,
-            last_cloud_ts: BTreeMap::new(),
+            last_cloud_ts: state.last_cloud_ts,
         })
+    }
+
+    fn entry(&self, scope: &FreezeScope) -> Option<&FreezeEntry> {
+        match scope {
+            FreezeScope::Global => self.global.as_ref(),
+            FreezeScope::Device { device_id } => self.devices.get(device_id),
+            FreezeScope::Agent { agent_id } => self.agents.get(agent_id),
+            FreezeScope::Session { session_id } => self.sessions.get(session_id),
+        }
     }
 
     fn has_scoped_freezes(&self) -> bool {
@@ -325,7 +339,9 @@ impl FreezeLatch {
     /// verified against the configured cloud `VerifyingKey`.
     ///
     /// Rejects stale replays with `issued_at` strictly earlier than the last verified cloud
-    /// command for the same scope.
+    /// command for the same scope. A thaw must also be newer than that command and newer than the
+    /// freeze it lifts. If this machine's clock runs ahead, a cloud thaw of a local freeze can be
+    /// refused; the owner can still thaw locally.
     pub fn apply_verified_cloud_command(
         &self,
         scope: FreezeScope,
@@ -351,9 +367,12 @@ impl FreezeLatch {
             .inner
             .write()
             .map_err(|_| LocalError::Gateway("freeze latch lock poisoned".to_owned()))?;
-        let last_cloud_ts = std::mem::take(&mut guard.last_cloud_ts);
-        *guard = loaded;
-        guard.last_cloud_ts = last_cloud_ts;
+        // Keep the later time per scope, so a reload can never make an old command acceptable.
+        let in_memory = std::mem::replace(&mut *guard, loaded).last_cloud_ts;
+        for (scope_key, seen) in in_memory {
+            let latest = guard.last_cloud_ts.entry(scope_key).or_insert(seen);
+            *latest = (*latest).max(seen);
+        }
         self.global_active
             .store(guard.global.is_some(), Ordering::Release);
         self.scoped_active
@@ -385,6 +404,17 @@ impl FreezeLatch {
                     return Err(LocalError::Relay(format!(
                         "rejecting stale cloud FreezeCommand for {scope_key}: issued_at {issued_at} < previous {prev}"
                     )));
+                }
+                // A thaw lifts protection, so it must be newer than the last cloud command (a thaw
+                // works once) and newer than the freeze it lifts, including one set locally.
+                if !active {
+                    let used = guard.last_cloud_ts.get(&scope_key) == Some(&issued_at);
+                    let frozen_since = guard.entry(&scope).map(|entry| entry.issued_at);
+                    if used || frozen_since.is_some_and(|since| issued_at <= since) {
+                        return Err(LocalError::Relay(format!(
+                            "rejecting old cloud thaw for {scope_key}: issued_at {issued_at} was already used or is not newer than the active freeze"
+                        )));
+                    }
                 }
                 guard.last_cloud_ts.insert(scope_key, issued_at);
             }
@@ -564,5 +594,113 @@ mod tests {
             .expect("global thaw");
         assert!(!reloaded.is_global_frozen());
         assert!(reloaded.check("dev-2", "agent-b", "sess-9").is_none());
+    }
+
+    #[test]
+    fn old_cloud_thaw_is_still_refused_after_a_restart() {
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join(FREEZE_STATE_FILENAME);
+        let thawed_at = Utc::now();
+        let frozen_at = thawed_at + Duration::seconds(60);
+
+        let before = FreezeLatch::with_state_file(&state_path).expect("init latch");
+        before
+            .apply_verified_cloud_command(FreezeScope::Global, true, frozen_at)
+            .expect("freeze");
+        drop(before);
+
+        let after = FreezeLatch::with_state_file(&state_path).expect("restart");
+        assert!(
+            after
+                .apply_verified_cloud_command(FreezeScope::Global, false, thawed_at)
+                .is_err(),
+            "a thaw older than the freeze must stay refused after a restart"
+        );
+        assert!(after.is_global_frozen());
+
+        after.reload_from_disk().expect("reload");
+        assert!(
+            after
+                .apply_verified_cloud_command(FreezeScope::Global, false, thawed_at)
+                .is_err()
+        );
+        after
+            .apply_verified_cloud_command(
+                FreezeScope::Global,
+                false,
+                frozen_at + Duration::seconds(1),
+            )
+            .expect("a newer thaw still works");
+        assert!(!after.is_global_frozen());
+    }
+
+    #[test]
+    fn state_file_from_before_cloud_times_were_saved_still_loads() {
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join(FREEZE_STATE_FILENAME);
+        fs::write(
+            &state_path,
+            format!(
+                r#"{{"version":{FREEZE_STATE_VERSION},"global":null,"devices":{{}},"agents":{{}},"sessions":{{}}}}"#
+            ),
+        )
+        .expect("write old state");
+        let latch = FreezeLatch::with_state_file(&state_path).expect("old file loads");
+        assert!(!latch.is_any_frozen());
+    }
+
+    #[test]
+    fn old_cloud_thaw_never_lifts_a_later_local_freeze() {
+        let scopes = [
+            FreezeScope::Global,
+            FreezeScope::Device {
+                device_id: "dev-1".to_owned(),
+            },
+            FreezeScope::Agent {
+                agent_id: "agent-a".to_owned(),
+            },
+            FreezeScope::Session {
+                session_id: "sess-1".to_owned(),
+            },
+        ];
+        for scope in scopes {
+            let now = Utc::now();
+            let old = now - Duration::hours(1);
+            let frozen = |latch: &FreezeLatch| latch.check("dev-1", "agent-a", "sess-1").is_some();
+
+            // No cloud command seen before the local freeze.
+            let latch = FreezeLatch::new();
+            latch
+                .apply_local(scope.clone(), true, FreezeSource::LocalCli, now)
+                .expect("local freeze");
+            assert!(
+                latch
+                    .apply_verified_cloud_command(scope.clone(), false, old)
+                    .is_err()
+            );
+            assert!(frozen(&latch));
+
+            // A thaw that was already used can't be used again, even against a freeze whose
+            // local clock runs behind.
+            let latch = FreezeLatch::new();
+            latch
+                .apply_verified_cloud_command(scope.clone(), false, now)
+                .expect("first use");
+            latch
+                .apply_local(scope.clone(), true, FreezeSource::LocalCli, old)
+                .expect("local freeze");
+            assert!(
+                latch
+                    .apply_verified_cloud_command(scope.clone(), false, now)
+                    .is_err()
+            );
+            assert!(frozen(&latch));
+
+            // A newer thaw still works.
+            latch
+                .apply_verified_cloud_command(scope, false, now + Duration::seconds(1))
+                .expect("newer thaw");
+            assert!(!frozen(&latch));
+        }
     }
 }

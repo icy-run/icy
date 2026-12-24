@@ -31,6 +31,8 @@ enabled = false
 token_sha256 = "56e0fef5ac53a25adc9a906f43598516d8cffab0c46a1d7c05100b68e0967780"
 # Fail-closed: do not trust the agent to self-rotate `X-Icy-Task`.
 trusted_harness = false
+# Whose daily cap (`per_user_daily_max`) and known payees apply. The agent can't choose another.
+user_id = "owner"
 
 [spend_caps]
 currency = "USD"

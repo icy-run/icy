@@ -17,6 +17,7 @@
 
 pub mod cli;
 pub mod decider;
+pub mod decider_context;
 pub mod discord;
 pub mod doctor;
 pub mod error;
@@ -66,7 +67,10 @@ pub use crate::cli::{
     run_freeze_command, run_init, run_init_with_options, run_log_local, run_login, run_mcp_admin,
     run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_up,
 };
-pub use crate::decider::{DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider};
+pub use crate::decider::{
+    DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
+};
+pub use crate::decider_context::DeciderContext;
 pub use crate::doctor::{
     AgentCoverageFinding, AgentCoverageStatus, CheckStatus, DoctorOptions, DoctorReport,
     DoctorSummary, HealthCheckResult, format_doctor_report, run_doctor_audit,

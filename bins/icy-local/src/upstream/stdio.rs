@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use icy_sandbox::SandboxProfile;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::error::{LocalError, LocalResult};
-use crate::upstream::{MCP_PROTOCOL_VERSION, extract_jsonrpc_result};
+use crate::upstream::{MAX_RESPONSE_BYTES, MCP_PROTOCOL_VERSION, extract_jsonrpc_result};
 
 /// Resolves an executable name or path to an existing absolute path on disk, if found.
 fn resolve_command_path(command: &str) -> Option<PathBuf> {
@@ -145,6 +145,41 @@ impl std::fmt::Debug for StdioUpstreamClient {
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
+}
+
+/// Reads one line of at most `max` bytes, or `None` at end of stream. A longer line is read to
+/// its end and dropped, so the next reply still starts at a line boundary.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if total == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let end = chunk.iter().position(|b| *b == b'\n').map(|i| i + 1);
+        let used = end.unwrap_or(chunk.len());
+        total = total.saturating_add(used);
+        if total <= max {
+            line.extend_from_slice(&chunk[..used]);
+        }
+        reader.consume(used);
+        if end.is_some() {
+            break;
+        }
+    }
+    if total > max {
+        return Err(std::io::Error::other(format!("reply is over {max} bytes")));
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 impl StdioUpstreamClient {
@@ -332,62 +367,59 @@ impl StdioUpstreamClient {
 
         let mut guard = self.session.lock().await;
         let session = guard.as_mut().ok_or_else(|| self.stopped())?;
-        let response_val: Value =
-            tokio::time::timeout(self.timeout, async {
-                session
-                    .stdin
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|e| LocalError::Upstream {
-                        upstream: self.upstream.clone(),
-                        message: format!("stdin write error for '{method}': {e}"),
-                    })?;
-                session
-                    .stdin
-                    .flush()
-                    .await
-                    .map_err(|e| LocalError::Upstream {
-                        upstream: self.upstream.clone(),
-                        message: format!("stdin flush error for '{method}': {e}"),
-                    })?;
+        let response_val: Value = tokio::time::timeout(self.timeout, async {
+            session
+                .stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| LocalError::Upstream {
+                    upstream: self.upstream.clone(),
+                    message: format!("stdin write error for '{method}': {e}"),
+                })?;
+            session
+                .stdin
+                .flush()
+                .await
+                .map_err(|e| LocalError::Upstream {
+                    upstream: self.upstream.clone(),
+                    message: format!("stdin flush error for '{method}': {e}"),
+                })?;
 
-                let mut buf = String::new();
-                loop {
-                    buf.clear();
-                    let n = session.stdout.read_line(&mut buf).await.map_err(|e| {
-                        LocalError::Upstream {
-                            upstream: self.upstream.clone(),
-                            message: format!("stdout read error for '{method}': {e}"),
-                        }
+            loop {
+                let line = read_bounded_line(&mut session.stdout, MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| LocalError::Upstream {
+                        upstream: self.upstream.clone(),
+                        message: format!("stdout read error for '{method}': {e}"),
                     })?;
-                    if n == 0 {
-                        return Err(LocalError::Upstream {
-                            upstream: self.upstream.clone(),
-                            message: format!("stdio child closed stdout while awaiting '{method}'"),
-                        });
-                    }
-                    let trimmed = buf.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let parsed: Value =
-                        serde_json::from_str(trimmed).map_err(|e| LocalError::Upstream {
-                            upstream: self.upstream.clone(),
-                            message: format!("invalid JSON-RPC line from stdio child: {e}"),
-                        })?;
-                    // Skip server-initiated notifications without an id matching our request.
-                    if parsed.get("id").and_then(Value::as_i64) == Some(id) {
-                        return Ok(parsed);
-                    }
+                let Some(buf) = line else {
+                    return Err(LocalError::Upstream {
+                        upstream: self.upstream.clone(),
+                        message: format!("stdio child closed stdout while awaiting '{method}'"),
+                    });
+                };
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-            })
-            .await
-            .map_err(|_| {
-                LocalError::Timeout(format!(
-                    "stdio upstream '{}' timed out waiting for '{method}'",
-                    self.upstream
-                ))
-            })??;
+                let parsed: Value =
+                    serde_json::from_str(trimmed).map_err(|e| LocalError::Upstream {
+                        upstream: self.upstream.clone(),
+                        message: format!("invalid JSON-RPC line from stdio child: {e}"),
+                    })?;
+                // Skip server-initiated notifications without an id matching our request.
+                if parsed.get("id").and_then(Value::as_i64) == Some(id) {
+                    return Ok(parsed);
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            LocalError::Timeout(format!(
+                "stdio upstream '{}' timed out waiting for '{method}'",
+                self.upstream
+            ))
+        })??;
 
         extract_jsonrpc_result(&self.upstream, method, response_val)
     }

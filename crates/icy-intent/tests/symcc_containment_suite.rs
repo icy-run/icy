@@ -161,6 +161,7 @@ fn clean_ctx(agent_id: &str) -> CedarEvalContext {
         spend_exceeded: false,
         new_payee: false,
         temporal_triggered: false,
+        undeclared_text: false,
         agent_id: agent_id.to_owned(),
     }
 }

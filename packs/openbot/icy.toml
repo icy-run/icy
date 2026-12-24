@@ -31,6 +31,8 @@ enabled = false
 token_sha256 = "0fa0f3da50aca4d2ce5110a9e8905414a9c449b05d762687a2dfeef8000e3f51"
 # Fail-closed: community bots must not self-rotate `X-Icy-Task` to shed taint.
 trusted_harness = false
+# Whose daily cap (`per_user_daily_max`) and known payees apply. The agent can't choose another.
+user_id = "owner"
 
 [spend_caps]
 currency = "USD"

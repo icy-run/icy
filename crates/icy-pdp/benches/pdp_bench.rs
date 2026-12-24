@@ -83,6 +83,7 @@ fn bench_pdp(c: &mut Criterion) {
         spend_exceeded: false,
         new_payee: false,
         temporal_triggered: false,
+        undeclared_text: false,
         agent_id: "worker-1".to_owned(),
     };
 

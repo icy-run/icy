@@ -23,6 +23,9 @@ use crate::upstream::is_explicit_loopback_upstream_url;
 /// Default local gateway URL consulted by `icy hook`.
 pub const DEFAULT_HOOK_GATEWAY_URL: &str = "http://127.0.0.1:8737";
 
+/// Session id used when a hook payload names none.
+pub const DEFAULT_HOOK_SESSION_ID: &str = "hook-session";
+
 /// Exit code emitted when `icy hook` allows a tool call.
 pub const HOOK_EXIT_ALLOW: i32 = 0;
 
@@ -59,7 +62,7 @@ impl Default for HookOptions {
         Self {
             gateway_url: DEFAULT_HOOK_GATEWAY_URL.to_owned(),
             agent_token: None,
-            default_session_id: "hook-session".to_owned(),
+            default_session_id: DEFAULT_HOOK_SESSION_ID.to_owned(),
             default_agent_id: "hook-agent".to_owned(),
             timeout: DEFAULT_HOOK_TIMEOUT,
         }

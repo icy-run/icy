@@ -158,6 +158,22 @@ fn fs_rejects_traversal_null_bytes_outside_roots_and_sibling_prefixes() {
 
     // Valid relative path and root itself.
     assert!(fs_guard.resolve_path("sub/ok.txt").is_ok());
+    for encoded in [
+        "sub%2fok.txt",
+        "sub%5Cok.txt",
+        "%2e%2e/x",
+        "a%252Fb",
+        "a%00b",
+    ] {
+        assert!(
+            matches!(
+                fs_guard.resolve_path(encoded),
+                Err(CanonError::InvalidPath { .. })
+            ),
+            "{encoded}"
+        );
+    }
+    assert!(fs_guard.resolve_path("sub/100%.txt").is_ok());
     assert!(fs_guard.resolve_path("./sub/ok.txt").is_ok());
     assert!(fs_guard.resolve_path(".").is_ok());
     assert!(fs_guard.resolve_path(allowed.to_str().unwrap()).is_ok());
@@ -890,6 +906,17 @@ async fn url_guard_defeats_dns_rebinding_mixed_records_and_unsafe_redirects() {
                 5,
             )
             .is_ok()
+    );
+
+    // With no redirects allowed, even a hop to an allowed address is refused.
+    assert!(
+        strict_guard
+            .validate_redirect_hop(
+                &prev,
+                &url::Url::parse("https://docs.alice.github.io/next").unwrap(),
+                0,
+            )
+            .is_err()
     );
 
     // 4. End-to-end hardened reqwest client refuses connection to a domain resolving to loopback

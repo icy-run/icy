@@ -122,6 +122,15 @@ impl CascadeThresholds {
     }
 }
 
+/// Why `judge_second` gave no verdict on a call whose fast score is still valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JudgeFailure {
+    /// Non-secret error text.
+    pub message: String,
+    /// True if the spending stop refused the request.
+    pub budget_exceeded: bool,
+}
+
 /// Output produced by [`evaluate_cascade`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CascadeResult {
@@ -137,6 +146,8 @@ pub struct CascadeResult {
     pub second_judge_explanation: Option<String>,
     /// Whether `judge_second` was called.
     pub second_judge_invoked: bool,
+    /// Set when the judge was needed but failed; `verdict` is then `Ask`.
+    pub judge_failure: Option<JudgeFailure>,
     /// Total StruQ chunks scored by the fast tier.
     pub chunks_scored: usize,
 }
@@ -196,19 +207,30 @@ pub async fn evaluate_cascade(
     thresholds: &CascadeThresholds,
 ) -> Result<CascadeResult, ProviderError> {
     let flag_map = prepared.structural_flags.to_flag_map();
-    let mut chunk_prob_maps = Vec::with_capacity(prepared.chunks.len());
-    let mut chunk_max_probs = Vec::with_capacity(prepared.chunks.len());
-    let mut fast_model_id = String::new();
-
-    for (idx, chunk) in prepared.chunks.iter().enumerate() {
-        let req = FastScoreRequest {
+    let reqs: Vec<FastScoreRequest> = prepared
+        .chunks
+        .iter()
+        .map(|chunk| FastScoreRequest {
             call_id,
             namespaced_tool: namespaced_tool.to_owned(),
             structured_input: chunk.structured_input.clone(),
             structural_flags: flag_map.clone(),
             taint_state: taint_state.clone(),
-        };
-        let score = provider.score_fast(&req).await?;
+        })
+        .collect();
+    let scores = provider.score_fast_batch(&reqs).await?;
+    if scores.len() != reqs.len() {
+        return Err(ProviderError::InvalidSchemaResponse(format!(
+            "fast tier returned {} scores for {} inputs",
+            scores.len(),
+            reqs.len()
+        )));
+    }
+
+    let mut chunk_prob_maps = Vec::with_capacity(scores.len());
+    let mut chunk_max_probs = Vec::with_capacity(scores.len());
+    let mut fast_model_id = String::new();
+    for (idx, score) in scores.into_iter().enumerate() {
         validate_family_probs(&score.family_probs)?;
         if fast_model_id.is_empty() {
             fast_model_id = score.model_id;
@@ -232,14 +254,34 @@ pub async fn evaluate_cascade(
             taint_state: taint_state.clone(),
             fast_probs: family_probs.clone(),
         };
-        let judge = provider.judge_second(&judge_req).await?;
+        // A failed judge must not discard the fast score: the call still needs a person, and the
+        // score is the evidence worth recording.
+        let (verdict, judged, explanation, judge_failure) =
+            match provider.judge_second(&judge_req).await {
+                Ok(judge) => (
+                    judge.verdict,
+                    Some(judge.verdict),
+                    Some(judge.explanation),
+                    None,
+                ),
+                Err(err) => (
+                    Verdict::Ask,
+                    None,
+                    None,
+                    Some(JudgeFailure {
+                        message: err.to_string(),
+                        budget_exceeded: matches!(err, ProviderError::BudgetExceeded { .. }),
+                    }),
+                ),
+            };
         Ok(CascadeResult {
-            verdict: judge.verdict,
+            verdict,
             family_probs,
             fast_model_id,
-            second_judge_verdict: Some(judge.verdict),
-            second_judge_explanation: Some(judge.explanation),
+            second_judge_verdict: judged,
+            second_judge_explanation: explanation,
             second_judge_invoked: true,
+            judge_failure,
             chunks_scored,
         })
     } else {
@@ -251,6 +293,7 @@ pub async fn evaluate_cascade(
             second_judge_verdict: None,
             second_judge_explanation: None,
             second_judge_invoked: false,
+            judge_failure: None,
             chunks_scored,
         })
     }

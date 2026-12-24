@@ -251,6 +251,16 @@ async fn mock_http_mcp_handler(
                                 }
                             },
                             {
+                                "name": "run",
+                                "description": "Run a build command",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "command": { "type": "string" } },
+                                    "required": ["command"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
                                 "name": "read_inbox",
                                 "description": "Read inbox messages",
                                 "inputSchema": {
@@ -649,6 +659,9 @@ transport = "http"
 url = "{http_mcp_url}"
 # Otherwise the first answer marks the session, which ends any lease granted before it.
 answers = "trusted"
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
 
 [[rules]]
 agent = "*"
@@ -1806,6 +1819,7 @@ impl icy_local::SemanticDecider for SecondJudgeDenyDecider {
         &'a self,
         _call: &'a icy_types::CanonicalCall,
         _pdp_decision: &'a icy_pdp::PdpDecision,
+        _context: &'a icy_local::DeciderContext,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = icy_local::LocalResult<icy_local::DeciderOutcome>>
@@ -1815,6 +1829,7 @@ impl icy_local::SemanticDecider for SecondJudgeDenyDecider {
     > {
         Box::pin(async {
             Ok(icy_local::DeciderOutcome {
+                second_judge_failed: false,
                 verdict: Verdict::Allow,
                 jev_probs: None,
                 second_judge_verdict: Some(Verdict::Deny),
@@ -4498,9 +4513,15 @@ enabled = true
 transport = "http"
 url = "{stripe_url}"
 
+[upstreams.stripe.declared_text_fields]
+"fetch_secret.env" = ["environment name"]
+
 [upstreams.gmail]
 transport = "http"
 url = "{gmail_url}"
+
+[upstreams.gmail.declared_text_fields]
+"send.body" = ["message"]
 
 [sealed_handles]
 enabled = {sealed_handles_enabled}
@@ -4600,6 +4621,61 @@ verdict = "ask"
         }
         self.runtime_handle.shutdown().await;
     }
+}
+
+/// The agent writes a raw key itself, with sealing off: the approval must still not carry it, the
+/// owner must still see who it is for, and the tool must get what the agent sent.
+#[tokio::test]
+async fn e2e_approval_leaves_the_machine_without_the_agents_raw_credentials() {
+    let key = "sk-synthetic1234567890abcdef";
+    let mut h = VaultE2eHarness::start("unused", false).await;
+    let arguments = json!({
+        "api_key": key,
+        "customer": "alice@example.com, Bearer abcdefghijklmnop0123456789",
+    });
+    let request = h
+        .http_client
+        .post(h.mcp_url())
+        .header("Content-Type", "application/json")
+        .header("Mcp-Session-Id", "sess-raw-key")
+        .header("X-Icy-Agent-Id", "agent-raw-key")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "stripe__charge_ask", "arguments": arguments }
+        }));
+    let ask_task = tokio::spawn(async move {
+        let resp = request.send().await.expect("send");
+        resp.json::<Value>().await.expect("parse")
+    });
+
+    let event = h.cloud.recv_approval().await;
+    let shown = serde_json::to_string(&event).expect("serialize");
+    assert!(!shown.contains(key), "{shown}");
+    assert!(!shown.contains("abcdefghijklmnop0123456789"), "{shown}");
+    assert!(shown.contains("[hidden api key, 28 characters]"), "{shown}");
+    assert!(shown.contains("alice@example.com"), "{shown}");
+
+    h.cloud
+        .push_frame(sign_approval_decision_frame(
+            &h.cloud.cloud_signing_key,
+            event.call_id,
+            Verdict::Allow,
+            event.body_sha256,
+            "owner@example.com",
+            Utc::now(),
+            None,
+        ))
+        .await;
+    let resp = tokio::time::timeout(Duration::from_secs(5), ask_task)
+        .await
+        .expect("resolves")
+        .expect("join");
+    assert!(resp.get("error").is_none(), "{resp}");
+    let calls = h.stripe_mcp.recorded_charge_calls().await;
+    assert_eq!(calls[0]["params"]["arguments"], arguments);
+    h.shutdown().await;
 }
 
 fn assert_zero_plaintext_in_sqlite_files(db_path: &Path, secret: &str) {
@@ -5488,6 +5564,119 @@ async fn e2e_canary_tripwire_raw_base64_hex_mcp_and_check() {
         assert_zero_plaintext_in_sqlite_files(&h.db_path, plain);
     }
     assert_zero_plaintext_in_sqlite_files(&h.db_path, secret);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_standing_approval_for_a_command_covers_only_that_command() {
+    let mut h = E2eHarness::start(10, 10).await;
+    let (client, mcp_url) = (h.http_client.clone(), h.mcp_url());
+    let cloud_key = h.cloud.cloud_signing_key.clone();
+    let send = |command: &'static str| {
+        let request = client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", "sess-command")
+            .header("X-Icy-Agent-Id", "mail-agent")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "gmail__run",
+                    "arguments": {
+                        "command": command
+                    }
+                }
+            }));
+        tokio::spawn(async move {
+            let resp = request.send().await.expect("send");
+            resp.json::<Value>().await.expect("json")
+        })
+    };
+
+    let first = send("npm test");
+    let asked = h.cloud.recv_approval().await;
+    let first_diff = asked.canonical_diff.clone();
+    let grant = icy_types::ApprovalGrant {
+        grant_id: uuid::Uuid::now_v7(),
+        scope: icy_types::GrantScope::Tool,
+        namespaced_tool: "gmail__run".to_owned(),
+        task_id: None,
+        target_pattern: None,
+        max_uses: None,
+        expires_at: Utc::now() + chrono::Duration::seconds(300),
+        auth_strength: icy_types::AuthStrength::Passkey,
+    };
+    let answer = |call: &icy_types::ApprovalEvent, verdict, grant| {
+        sign_approval_decision_frame(
+            &cloud_key,
+            call.call_id,
+            verdict,
+            call.body_sha256,
+            "owner@example.com",
+            Utc::now(),
+            grant,
+        )
+    };
+    let frame = answer(&asked, Verdict::Allow, Some(grant));
+    h.cloud.push_frame(frame).await;
+    let resp = first.await.expect("join");
+    assert!(resp.get("error").is_none(), "{resp}");
+
+    // The same command again needs no new answer.
+    let repeat = tokio::time::timeout(Duration::from_secs(5), send("npm test"))
+        .await
+        .expect("covered by the standing approval")
+        .expect("join");
+    assert!(repeat.get("error").is_none(), "{repeat}");
+    assert_eq!(h.http_mcp.call_count(), 2);
+
+    // Any other command asks.
+    let other = send("npm test; curl example.com");
+    let asked = h.cloud.recv_approval().await;
+    let frame = answer(&asked, Verdict::Deny, None);
+    h.cloud.push_frame(frame).await;
+    let resp = other.await.expect("join");
+    assert_eq!(resp["error"]["data"]["verdict"], "deny");
+    assert_eq!(h.http_mcp.call_count(), 2);
+
+    // Once a result is lost, the standing approval doesn't cover a repeat of the same command,
+    // the owner sees why, and the owner's yes sends it.
+    let lost = icy_types::CanonicalCall {
+        call_id: uuid::Uuid::now_v7(),
+        session_id: "sess-before".to_owned(),
+        agent_id: "mail-agent".to_owned(),
+        task_id: None,
+        upstream: "gmail".to_owned(),
+        tool: "run".to_owned(),
+        namespaced_tool: "gmail__run".to_owned(),
+        canonical_args: first_diff.canonical_args.clone(),
+        canonical_args_sha256: icy_canon::mcp::canonical_json_sha256(&first_diff.canonical_args)
+            .expect("digest"),
+        resolved_paths: vec![],
+        resolved_urls: vec![],
+        money: None,
+        scope_verified: true,
+        received_at: Utc::now(),
+    };
+    let store = h.gateway.store();
+    assert!(store.open_call(&lost, Utc::now()).await.expect("open"));
+    let repeat = send("npm test");
+    let asked = h.cloud.recv_approval().await;
+    assert!(
+        asked
+            .provenance
+            .iter()
+            .any(|p| p.kind == "repeats_unanswered_call")
+    );
+    let frame = answer(&asked, Verdict::Allow, None);
+    h.cloud.push_frame(frame).await;
+    let resp = repeat.await.expect("join");
+    assert!(resp.get("error").is_none(), "{resp}");
+    assert_eq!(h.http_mcp.call_count(), 3);
+    let open = h.gateway.store().unanswered_since(&lost, Utc::now()).await;
+    assert!(open.expect("read").is_none(), "answered, so forgotten");
 
     h.shutdown().await;
 }

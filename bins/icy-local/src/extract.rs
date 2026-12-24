@@ -7,6 +7,9 @@
 //! - Extracts candidate paths, URLs, monetary payloads, payees, recipients, git branches, and
 //!   memory keys deterministically for Ring-0 canonicalization and PDP evaluation.
 
+use std::net::IpAddr;
+
+use icy_canon::check_forbidden_ip;
 use icy_pdp::taint_observation;
 use icy_types::{CanonicalPath, SensitivityLevel, TaintState, TrustLevel};
 use serde_json::{Map, Value};
@@ -141,7 +144,60 @@ const NOT_MONEY_WORDS: &[&str] = &[
 
 /// Addresses other than `http` and `https` that make a server fetch something.
 const OTHER_FETCH_SCHEMES: &[&str] = &[
-    "ws", "wss", "ftp", "ftps", "sftp", "tftp", "gopher", "dict", "ldap", "ldaps", "jar", "smb",
+    "ws",
+    "wss",
+    "ftp",
+    "ftps",
+    "sftp",
+    "tftp",
+    "gopher",
+    "dict",
+    "ldap",
+    "ldaps",
+    "jar",
+    "smb",
+    "ssh",
+    "scp",
+    "rsync",
+    "telnet",
+    "nfs",
+    "git",
+    "git+ssh",
+    "git+http",
+    "git+https",
+    "svn",
+    "redis",
+    "rediss",
+    "mysql",
+    "postgres",
+    "postgresql",
+    "mongodb",
+    "mongodb+srv",
+    "amqp",
+    "amqps",
+    "smtp",
+    "smtps",
+    "imap",
+    "imaps",
+    "rtsp",
+];
+
+/// Names of values that say which machine to connect to, compared without `_` and `-`.
+const HOST_KEYS: &[&str] = &[
+    "host",
+    "hostname",
+    "hosts",
+    "hostport",
+    "ip",
+    "ipaddress",
+    "ipaddr",
+    "address",
+    "addr",
+    "server",
+    "target",
+    "domain",
+    "remotehost",
+    "proxy",
 ];
 
 /// How deep icy looks into nested arguments, and how many paths and addresses it checks in a call.
@@ -372,6 +428,10 @@ fn find_by_looks(
     match val {
         Value::Object(map) => {
             for (key, val) in map {
+                // As in `{"files": {"/etc/passwd": "..."}}`.
+                if looks_like_path(key.trim()) {
+                    add_found(key.trim(), |m| &mut m.found_paths, meta);
+                }
                 find_by_looks(key, val, depth + 1, finds_files, meta);
             }
         }
@@ -400,14 +460,18 @@ fn find_by_looks(
                 find_by_looks(key, &inner, depth + 1, finds_files, meta);
                 return;
             }
+            if names_private_machine(&plain_key, text) {
+                push_new(&mut meta.unchecked, ADDRESS_NOT_CHECKED);
+            }
             if looks_like_amount(text) {
                 meta.uncounted_amount |= is_uncounted_amount(key);
                 return;
             }
 
-            let named_path = PATH_KEYS.contains(&key.to_ascii_lowercase().as_str())
-                || plain_key == "paths"
-                || plain_key == "filepath";
+            let named_path = plain_key == "paths"
+                || PATH_KEYS
+                    .iter()
+                    .any(|name| name.replace('_', "") == plain_key);
             match address_kind(text) {
                 Some(Address::Web) => add_found(text, |m| &mut m.candidate_urls, meta),
                 Some(Address::File(path)) => add_found(&path, |m| &mut m.found_paths, meta),
@@ -453,6 +517,40 @@ enum Address {
     Other,
 }
 
+/// An address of this machine or a private network without `http://` in front, which the URL checks
+/// never see: `169.254.169.254`, `[::1]:80`, or `localhost` and `0x7f000001` in a value named like
+/// a host.
+fn names_private_machine(plain_key: &str, text: &str) -> bool {
+    if plain_key == "version" {
+        return false;
+    }
+    let machine = text.split('/').next().unwrap_or(text);
+    let host = match machine.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => match machine.split_once(':') {
+            Some((host, port)) if !port.contains(':') => host,
+            _ => machine,
+        },
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return check_forbidden_ip(ip).is_some();
+    }
+    if !HOST_KEYS.contains(&plain_key) || host.is_empty() {
+        return false;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    // Other ways to write an IPv4 address: one number, hex, octal, or fewer than four parts.
+    let number = |part: &str| match part.strip_prefix("0x") {
+        Some(hex) => hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()),
+    };
+    host == "localhost"
+        || [".localhost", ".internal", ".local"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+        || host.split('.').all(number)
+}
+
 /// Reads the scheme the way a URL parser would: any case, and ignoring tabs and line breaks.
 fn address_kind(text: &str) -> Option<Address> {
     let joined: String = text
@@ -482,7 +580,7 @@ fn looks_like_path(text: &str) -> bool {
     let b = text.as_bytes();
     text.starts_with('/')
         || text == "~"
-        || text.starts_with("~/")
+        || (text.starts_with('~') && text.contains('/'))
         || text.starts_with("\\\\")
         || (cfg!(windows) && text.starts_with('\\'))
         || (b.len() > 2
@@ -524,6 +622,40 @@ fn words_in(key: &str) -> Vec<String> {
         after_lower = c.is_lowercase();
     }
     words
+}
+
+/// Counts the rows in a tool result, for the export ceiling. icy counts them itself; a total
+/// claimed by the tool is ignored. Every array item counts, and text that is not JSON counts by
+/// line. `structuredContent` usually repeats the text blocks, so the larger of the two is used.
+#[must_use]
+pub fn count_result_rows(result: &Value) -> u64 {
+    fn items(value: &Value) -> u64 {
+        match value {
+            Value::Array(list) => list
+                .iter()
+                .fold(list.len() as u64, |n, v| n.saturating_add(items(v))),
+            Value::Object(map) => map.values().fold(0, |n, v| n.saturating_add(items(v))),
+            _ => 0,
+        }
+    }
+    let Some(blocks) = result.get("content").and_then(Value::as_array) else {
+        return items(result);
+    };
+    let text = blocks
+        .iter()
+        .filter_map(|b| {
+            b.get("text")
+                .or_else(|| b.pointer("/resource/text"))
+                .and_then(Value::as_str)
+        })
+        .fold(0u64, |n, text| {
+            let rows = serde_json::from_str::<Value>(text).map_or_else(
+                |_| text.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+                |parsed| items(&parsed),
+            );
+            n.saturating_add(rows)
+        });
+    text.max(result.get("structuredContent").map_or(0, items))
 }
 
 fn push_string_or_array(val: &Value, out: &mut Vec<String>) {
@@ -671,6 +803,66 @@ mod tests {
         }
         let mut meta = found("load", json!({ "target": "gopher://127.0.0.1:6379/x" }));
         assert_eq!(meta.settle_found(true, false), ["address_not_checked"]);
+    }
+
+    #[test]
+    fn asks_about_private_machines_without_a_url() {
+        for args in [
+            json!({ "host": "169.254.169.254" }),
+            json!({ "anything": "169.254.169.254" }),
+            json!({ "options": { "where": "10.0.0.5:6379" } }),
+            json!({ "peers": ["127.0.0.1/admin"] }),
+            json!({ "address": "[::1]" }),
+            json!({ "address": "[::1]:80" }),
+            json!({ "address": "::1" }),
+            json!({ "host": "0x7f000001" }),
+            json!({ "host": "2130706433" }),
+            json!({ "host": "127.1" }),
+            json!({ "host-name": "LOCALHOST" }),
+            json!({ "server": "localhost:5432" }),
+            json!({ "domain": "metadata.google.internal." }),
+            json!({ "target": "redis://10.0.0.5" }),
+            json!({ "repo": "ssh://10.0.0.5/x" }),
+        ] {
+            let mut meta = found("connect", args.clone());
+            assert_eq!(
+                meta.settle_found(true, true),
+                ["address_not_checked"],
+                "{args}"
+            );
+        }
+        for args in [
+            json!({ "host": "example.com", "server": "eu-1", "address": "12 High St" }),
+            json!({ "ip": "8.8.8.8", "version": "10.0.0.1", "release": "1.2.3" }),
+            json!({ "id": "2130706433", "count": "42", "time": "12:30" }),
+            json!({ "target": "production", "text": "try localhost" }),
+        ] {
+            assert!(
+                found("connect", args.clone())
+                    .settle_found(true, true)
+                    .is_empty(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_address_does_not_hide_a_path() {
+        let mut meta = found("copy", json!({ "from": "127.0.0.1/../../etc/passwd" }));
+        assert_eq!(meta.settle_found(true, false), ["address_not_checked"]);
+        assert_eq!(meta.candidate_paths, ["127.0.0.1/../../etc/passwd"]);
+    }
+
+    #[test]
+    fn finds_paths_in_names_and_in_camel_case() {
+        for (args, path) in [
+            (json!({ "files": { "/etc/passwd": "x" } }), "/etc/passwd"),
+            (json!({ "sourcePath": "notes/a.md" }), "notes/a.md"),
+            (json!({ "o": { "target-path": "b.md" } }), "b.md"),
+            (json!({ "from": "~root/x" }), "~root/x"),
+        ] {
+            assert_eq!(found("copy", args).found_paths, [path]);
+        }
     }
 
     #[test]

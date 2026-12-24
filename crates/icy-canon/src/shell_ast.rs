@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 use brush_parser::ast::{
     AndOr, AssignmentValue, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
@@ -30,6 +31,7 @@ use brush_parser::word::{
 };
 use brush_parser::{Parser, ParserOptions};
 use icy_types::Verdict;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -242,7 +244,23 @@ pub fn is_shell_tool(upstream: &str, tool: &str, namespaced_tool: &str) -> bool 
         "shell" | "bash" | "sh" | "zsh" | "terminal" | "exec"
     ) || matches!(
         tl.as_str(),
-        "bash" | "sh" | "zsh" | "shell" | "shell_exec" | "run_shell" | "run_command"
+        "bash"
+            | "sh"
+            | "zsh"
+            | "shell"
+            | "shell_exec"
+            | "shell_command"
+            | "run_shell"
+            | "run_shell_command"
+            | "run_bash"
+            | "run_command"
+            | "run_terminal_cmd"
+            | "run_terminal_command"
+            | "run_in_terminal"
+            | "exec_command"
+            | "execute_bash"
+            | "execute_command"
+            | "execute_shell_command"
     ) || matches!(
         ns.as_str(),
         "shell__exec"
@@ -256,34 +274,109 @@ pub fn is_shell_tool(upstream: &str, tool: &str, namespaced_tool: &str) -> bool 
     )
 }
 
+/// PowerShell and `cmd.exe` have their own syntax, which the shell parser here can't read.
+fn is_windows_shell_tool(upstream: &str, tool: &str) -> bool {
+    [upstream, tool].iter().any(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "powershell" | "pwsh" | "cmd" | "run_powershell" | "execute_powershell"
+        )
+    })
+}
+
 /// Extracts a shell command string from canonical tool arguments, if present.
 ///
 /// Recognizes common argument schemas (`command`, `cmd`, `script`, `bash`, `sh`, or `argv`).
 #[must_use]
 pub fn extract_shell_command_from_args(args: &Value) -> Option<String> {
-    let obj = args.as_object()?;
-    for key in ["command", "cmd", "script", "bash", "sh"] {
-        if let Some(val) = obj.get(key)
-            && let Some(s) = val.as_str()
-        {
-            return Some(s.to_owned());
-        }
-    }
-    if let Some(arr) = obj.get("argv").and_then(Value::as_array) {
-        let mut parts = Vec::with_capacity(arr.len());
-        for item in arr {
-            parts.push(item.as_str()?);
-        }
-        if !parts.is_empty() {
-            return Some(parts.join(" "));
-        }
-    }
-    None
+    commands_in(args, |name| {
+        matches!(name, "script" | "bash" | "sh") || is_command_argument(name)
+    })
+    .into_iter()
+    .next()
 }
 
-/// Analyzes a tool call's arguments if `(upstream, tool, namespaced_tool)` is a shell tool.
+/// Argument names that carry a command line, compared in lowercase without `_` and `-`.
+fn is_command_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "command" | "commands" | "cmd" | "cmdline" | "commandline" | "shellcommand" | "argv"
+    )
+}
+
+/// Every command line in the arguments `is_command` picks: a string, or a list of words. A command
+/// with a separate `args` list is judged with and without it, as the tool may use or ignore it.
+fn commands_in(args: &Value, is_command: impl Fn(&str) -> bool) -> Vec<String> {
+    let Some(obj) = args.as_object() else {
+        return Vec::new();
+    };
+    let words = |val: &Value| -> Option<Vec<String>> {
+        val.as_array()?
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect()
+    };
+    let more_words = ["args", "arguments"]
+        .iter()
+        .find_map(|key| words(obj.get(*key)?))
+        .unwrap_or_default();
+
+    let mut commands = Vec::new();
+    for (key, val) in obj {
+        let name: String = key
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-'))
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !is_command(&name) {
+            continue;
+        }
+        if let Some(line) = val.as_str() {
+            commands.push(line.to_owned());
+            if !more_words.is_empty() {
+                commands.push(with_quoted_words(line, &more_words));
+            }
+        } else if let Some(list) = words(val).filter(|list| !list.is_empty()) {
+            // One command split into words, or one command line per item: judge it both ways.
+            commands.push(with_quoted_words(
+                "",
+                &[list.as_slice(), &more_words].concat(),
+            ));
+            if list.iter().any(|item| item.contains(' ')) {
+                commands.push(list.join("\n"));
+            }
+        }
+    }
+    commands
+}
+
+fn with_quoted_words(line: &str, words: &[String]) -> String {
+    let mut out = line.to_owned();
+    for word in words {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let plain = !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+        if plain {
+            out.push_str(word);
+        } else {
+            out.push('\'');
+            out.push_str(&word.replace('\'', "'\\''"));
+            out.push('\'');
+        }
+    }
+    out
+}
+
+/// Analyzes a tool call's arguments if `(upstream, tool, namespaced_tool)` is a shell tool, or if
+/// an argument is named like a command.
 ///
-/// Fails closed with `EscalateDeny` if a shell tool is invoked without a valid string command.
+/// Fails closed with `EscalateDeny` if a shell tool is invoked without a valid string command. A
+/// tool icy doesn't know as a shell is only ever raised to `EscalateAsk`, because its `command` may
+/// not be a shell command at all.
 #[must_use]
 pub fn analyze_shell_tool_call(
     upstream: &str,
@@ -291,33 +384,66 @@ pub fn analyze_shell_tool_call(
     namespaced_tool: &str,
     canonical_args: &Value,
 ) -> Option<ShellAstAnalysis> {
+    let riskiest = |commands: Vec<String>| {
+        commands
+            .iter()
+            .map(|command| analyze_shell_command(command))
+            .max_by_key(|analysis| analysis.risk)
+    };
+
     if !is_shell_tool(upstream, tool, namespaced_tool) {
-        return None;
+        if is_windows_shell_tool(upstream, tool) {
+            return Some(unparsed_analysis(ShellFinding::new(
+                "other_shell_not_checked",
+                ShellRisk::EscalateAsk,
+                format!(
+                    "'{namespaced_tool}' runs PowerShell or cmd commands, which icy can't check"
+                ),
+            )));
+        }
+        let mut analysis = riskiest(commands_in(canonical_args, is_command_argument))?;
+        if analysis.risk < ShellRisk::EscalateAsk {
+            return None;
+        }
+        analysis.risk = ShellRisk::EscalateAsk;
+        for finding in &mut analysis.findings {
+            finding.risk = finding.risk.min(ShellRisk::EscalateAsk);
+        }
+        analysis.findings.push(ShellFinding::new(
+            "command_argument",
+            ShellRisk::EscalateAsk,
+            format!("'{namespaced_tool}' was given what looks like a risky shell command"),
+        ));
+        return Some(analysis);
     }
 
-    match extract_shell_command_from_args(canonical_args) {
-        Some(cmd) => Some(analyze_shell_command(&cmd)),
-        None => Some(ShellAstAnalysis {
-            raw_command: String::new(),
-            parsed_ok: false,
-            parse_error: Some(format!(
-                "shell tool '{namespaced_tool}' missing string command argument"
-            )),
-            risk: ShellRisk::EscalateDeny,
-            commands: Vec::new(),
-            pipelines: Vec::new(),
-            substitutions: Vec::new(),
-            redirects: Vec::new(),
-            env_vars: Vec::new(),
-            brace_expansions: Vec::new(),
-            findings: vec![ShellFinding::new(
-                "missing_shell_command",
-                ShellRisk::EscalateDeny,
-                format!(
-                    "shell tool '{namespaced_tool}' invoked without a valid string command argument (fail-closed)"
-                ),
-            )],
-        }),
+    let commands = commands_in(canonical_args, |name| {
+        matches!(name, "script" | "bash" | "sh") || is_command_argument(name)
+    });
+    riskiest(commands).or_else(|| {
+        Some(unparsed_analysis(ShellFinding::new(
+            "missing_shell_command",
+            ShellRisk::EscalateDeny,
+            format!(
+                "shell tool '{namespaced_tool}' invoked without a valid string command argument (fail-closed)"
+            ),
+        )))
+    })
+}
+
+fn unparsed_analysis(finding: ShellFinding) -> ShellAstAnalysis {
+    ShellAstAnalysis {
+        raw_command: String::new(),
+        parsed_ok: false,
+        parse_error: Some(finding.detail.clone()),
+        risk: finding.risk,
+        commands: Vec::new(),
+        pipelines: Vec::new(),
+        substitutions: Vec::new(),
+        redirects: Vec::new(),
+        env_vars: Vec::new(),
+        brace_expansions: Vec::new(),
+        findings: vec![finding],
     }
 }
 
@@ -779,7 +905,7 @@ impl AnalyzerState {
 
         if let Some(cmd_info) = cmd_word_info {
             let name = cmd_info.unquoted.clone();
-            let basename = command_basename(&name).to_owned();
+            let basename = command_basename(&name);
 
             if cmd_info.has_dynamic_expansion || cmd_info.has_brace_expansion {
                 self.add_finding(
@@ -877,7 +1003,7 @@ impl AnalyzerState {
                     && let Some((wrapped, rest)) = rest.split_first()
                 {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -890,7 +1016,7 @@ impl AnalyzerState {
                 let run = args.iter().position(|a| a == "run").unwrap_or(0);
                 if let Some((wrapped, rest)) = unwrap_command_after_flags(&args[run + 1..]) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -902,7 +1028,7 @@ impl AnalyzerState {
                 let value_flags = ["-i", "-o", "-e", "-c", "-n", "-p", "--class", "--classdata"];
                 if let Some((wrapped, rest)) = unwrap_leading_options(args, &value_flags) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -941,7 +1067,7 @@ impl AnalyzerState {
                 );
                 if let Some((wrapped, rest)) = unwrap_leading_options(args, &["-a", "-c", "-l"]) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -956,7 +1082,7 @@ impl AnalyzerState {
                 );
                 if let Some((wrapped, rest)) = unwrap_command_after_flags(args) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -972,9 +1098,16 @@ impl AnalyzerState {
                     );
                     return;
                 }
+                if let Some(option) = unknown_wrapper_option(basename, args) {
+                    self.add_finding(
+                        "wrapper_option_not_checked",
+                        ShellRisk::EscalateAsk,
+                        format!("'{basename} {option}' may hide the command it runs"),
+                    );
+                }
                 if let Some((wrapped, rest)) = unwrap_env_or_wrapper_args(basename, args) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -1006,6 +1139,39 @@ impl AnalyzerState {
                         ShellRisk::EscalateAsk,
                         format!("sub-shell invocation '{basename}' requires approval"),
                     );
+                }
+            }
+            "powershell" | "pwsh" | "cmd" => {
+                self.add_finding(
+                    "shell_wrapper_exec",
+                    ShellRisk::EscalateAsk,
+                    format!("'{basename}' runs commands icy can't read"),
+                );
+            }
+            // `sh` runs `time -f FORMAT command` as a program; the parser takes `time` away first.
+            option if option.starts_with('-') => {
+                self.add_finding(
+                    "wrapper_option_not_checked",
+                    ShellRisk::EscalateAsk,
+                    format!("'{option}' may hide the command it runs"),
+                );
+            }
+            cmd if runs_other_programs(cmd) => {
+                self.add_finding(
+                    "indirect_exec",
+                    ShellRisk::EscalateAsk,
+                    format!("'{cmd}' runs another program or script"),
+                );
+            }
+            "sed" | "gsed" => {
+                if sed_runs_commands(args) {
+                    self.add_finding(
+                        "sed_command_exec",
+                        ShellRisk::EscalateAsk,
+                        "'sed' script uses 'e', which runs commands",
+                    );
+                } else {
+                    self.escalate(ShellRisk::Mutating);
                 }
             }
             cmd if is_python_binary(cmd) => {
@@ -1114,16 +1280,11 @@ impl AnalyzerState {
                 }
             }
             "awk" | "gawk" | "mawk" | "nawk" => {
-                let joined = args.join(" ");
-                if joined.contains("system(")
-                    || joined.contains("getline")
-                    || joined.contains("|&")
-                    || joined.contains("ENVIRON")
-                {
+                if awk_runs_commands(args) {
                     self.add_finding(
                         "awk_command_exec",
                         ShellRisk::EscalateAsk,
-                        format!("'{basename}' program uses system/getline/ENVIRON"),
+                        format!("'{basename}' program uses system/getline/ENVIRON or a pipe"),
                     );
                 }
             }
@@ -1135,7 +1296,7 @@ impl AnalyzerState {
                 );
                 if let Some((wrapped, rest)) = unwrap_command_after_flags(args) {
                     self.classify_command_slice(
-                        command_basename(wrapped),
+                        &command_basename(wrapped),
                         rest,
                         in_substitution,
                         depth,
@@ -1997,14 +2158,34 @@ fn expand_brace_members(members: &[BraceExpressionMember], limit: usize) -> (Vec
     (out, truncated)
 }
 
-fn command_basename(cmd: &str) -> &str {
-    cmd.rsplit('/').next().unwrap_or(cmd)
+/// The program's name as the rules below spell it. macOS and Windows find `CURL` and `curl.exe`
+/// just as well as `curl`.
+fn command_basename(cmd: &str) -> String {
+    let name = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    let mut lower = name.to_ascii_lowercase();
+    for extension in [".exe", ".cmd", ".bat", ".com"] {
+        if lower.len() > extension.len() && lower.ends_with(extension) {
+            lower.truncate(lower.len() - extension.len());
+            break;
+        }
+    }
+    lower
 }
 
 fn is_shell_interpreter_name(name: &str) -> bool {
     matches!(
         name,
-        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "csh" | "tcsh" | "fish"
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
     )
 }
 
@@ -2063,6 +2244,13 @@ fn is_network_command(name: &str) -> bool {
             | "tcpdump"
             | "sendmail"
             | "mail"
+            | "aria2c"
+            | "lynx"
+            | "w3m"
+            | "https"
+            | "mosh"
+            | "certutil"
+            | "bitsadmin"
     )
 }
 
@@ -2267,6 +2455,149 @@ fn unwrap_env_or_wrapper_args<'a>(
         break;
     }
     args.get(idx).map(|cmd| (cmd.as_str(), &args[idx + 1..]))
+}
+
+/// The first option of a wrapper such as `env` that icy doesn't know. Its value could be mistaken
+/// for the command, as in `time -f %e curl ...`, or be the command, as in `env -S 'curl ...'`.
+fn unknown_wrapper_option<'a>(wrapper: &str, args: &'a [String]) -> Option<&'a str> {
+    let (flags, value_flags): (&[&str], &[&str]) = match wrapper {
+        "env" => (
+            &["-", "-i", "--ignore-environment", "-0", "--null", "-v"],
+            &["-u", "--unset", "-C", "--chdir"],
+        ),
+        "command" => (&["-v", "-V", "-p"], &[]),
+        "nice" => (&[], &["-n"]),
+        "time" => (&["-p"], &[]),
+        _ => (&[], &[]),
+    };
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if wrapper == "env" && arg.contains('=') && !arg.starts_with('-') {
+            continue;
+        }
+        if arg == "--" || !arg.starts_with('-') {
+            return None;
+        }
+        if value_flags.contains(&arg) {
+            rest.next();
+            continue;
+        }
+        let joined_value = arg
+            .split_once('=')
+            .is_some_and(|(name, _)| name.starts_with("--") && value_flags.contains(&name));
+        let niceness = wrapper == "nice"
+            && arg
+                .trim_start_matches("-n")
+                .trim_start_matches('-')
+                .chars()
+                .all(|c| c.is_ascii_digit());
+        if !flags.contains(&arg) && !joined_value && !niceness {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+/// Programs whose job is to run another program or a script, with options too varied to follow.
+fn runs_other_programs(name: &str) -> bool {
+    matches!(
+        name,
+        "busybox"
+            | "toybox"
+            | "chroot"
+            | "unshare"
+            | "nsenter"
+            | "setpriv"
+            | "runuser"
+            | "systemd-run"
+            | "start-stop-daemon"
+            | "taskset"
+            | "chrt"
+            | "flock"
+            | "watch"
+            | "script"
+            | "parallel"
+            | "strace"
+            | "ltrace"
+            | "gdb"
+            | "lldb"
+            | "unbuffer"
+            | "rlwrap"
+            | "screen"
+            | "tmux"
+            | "expect"
+            | "tclsh"
+            | "osascript"
+            | "rscript"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "rundll32"
+            | "vi"
+            | "vim"
+            | "nvim"
+            | "emacs"
+    )
+}
+
+/// `system()`, `getline`, and `print ... | "command"` run commands; `ENVIRON` reads secrets.
+fn awk_runs_commands(args: &[String]) -> bool {
+    static TEXT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("static awk regex is valid"));
+    static PIPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"print[^;{}]*\|").expect("static awk regex is valid"));
+    let joined = args.join(" ");
+    let code = TEXT.replace_all(&joined, "\"\"").replace("||", "");
+    joined.contains("system(")
+        || joined.contains("getline")
+        || joined.contains("|&")
+        || joined.contains("ENVIRON")
+        || PIPE.is_match(&code)
+}
+
+/// GNU `sed` runs commands with its `e` command (`1e id`) and the `e` flag (`s/a/b/e`).
+fn sed_runs_commands(args: &[String]) -> bool {
+    static E_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[\s;{}0-9$/!])e(?:\s|;|\}|$)").expect("static sed regex is valid")
+    });
+    args.iter().any(|arg| {
+        let script = if arg.starts_with("--") {
+            arg.split_once('=').map_or("", |(_, value)| value)
+        } else {
+            arg.strip_prefix("-e").unwrap_or(arg)
+        };
+        if script.starts_with('-') {
+            return false;
+        }
+        E_COMMAND.is_match(script) || sed_substitutes_with_e(script)
+    })
+}
+
+fn sed_substitutes_with_e(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    (0..chars.len()).any(|start| {
+        let begins = start == 0 || !chars[start - 1].is_alphabetic();
+        let Some(&delimiter) = chars.get(start + 1) else {
+            return false;
+        };
+        if chars[start] != 's' || !begins || delimiter.is_alphanumeric() || delimiter == ' ' {
+            return false;
+        }
+        let mut rest = chars[start + 2..].iter();
+        let mut parts = 0;
+        while parts < 2 {
+            match rest.next() {
+                Some('\\') => {
+                    rest.next();
+                }
+                Some(&c) if c == delimiter => parts += 1,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        rest.take_while(|c| c.is_ascii_alphanumeric())
+            .any(|&flag| flag == 'e')
+    })
 }
 
 fn is_sensitive_env_override(name: &str) -> bool {

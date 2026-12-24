@@ -27,12 +27,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          # Both Mac builds use the Intel runner: jobs for GitHub's arm64 Macs were cancelled
-          # because none was free.
-          - target: aarch64-apple-darwin
-            os: macos-15-intel
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
+          # No Mac builds: GitHub gave this repository no Mac runner, arm64 or Intel, and one missing
+          # build stops the whole release. Mac users build from source.
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
@@ -46,7 +42,6 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test
-        if: matrix.target != 'aarch64-apple-darwin' # an Intel Mac can't run it
         shell: bash
         run: target/${{ matrix.target }}/release/icy --version
 

@@ -3,6 +3,7 @@
 use std::fs;
 use std::str::FromStr;
 
+use cedar_policy::{Policy, PolicyId};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use icy_config::{SymccProofReport, compile_and_verify, compile_without_symcc};
 use icy_pdp::{
@@ -1688,4 +1689,64 @@ verdict = "deny"
     assert_eq!(rot_live.ask_mode, Some(icy_pdp::AskMode::Live));
     assert_eq!(rot_live.decision_status, icy_pdp::DecisionStatus::Staged);
     assert!(rot_live.is_live_ask());
+}
+
+/// Cedar skips a policy that fails while it runs, so a broken `forbid` alone would forbid nothing.
+/// icy has to notice the error and never allow the call.
+#[tokio::test]
+async fn a_policy_that_fails_never_allows() {
+    let toml = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["desk__*"]
+verdict = "allow"
+"#;
+    let ctx = CedarEvalContext {
+        scope_verified: false,
+        taint_untrusted: false,
+        taint_sensitive: false,
+        rule_of_two: false,
+        spend_exceeded: false,
+        new_payee: false,
+        temporal_triggered: false,
+        agent_id: "a".to_owned(),
+    };
+    for broken in [
+        "context.nope == true",
+        r#"Icy::Tool::"ghost".is_egress"#,
+        "9223372036854775807 + 1 > 0",
+    ] {
+        for (effect, in_deny_set, expected) in [
+            (None, false, Verdict::Allow),
+            (Some("permit"), true, Verdict::Deny),
+            (Some("forbid"), false, Verdict::Ask),
+        ] {
+            let mut bundle = compile_and_verify(toml, None).await.expect("compile");
+            if let Some(effect) = effect {
+                let source = format!("{effect}(principal, action, resource) when {{ {broken} }};");
+                let policy = Policy::parse(Some(PolicyId::new("broken")), source).expect("parse");
+                let set = if in_deny_set {
+                    &mut bundle.deny_policies
+                } else {
+                    &mut bundle.allow_policies
+                };
+                set.add(policy).expect("add");
+            }
+            let alone = bundle.evaluate("a", "desk__read_file", &ctx).expect("eval");
+            assert_eq!(alone.verdict, expected, "bundle, {effect:?}: {broken}");
+
+            let store = SqliteStore::open_in_memory().await.expect("store");
+            let engine = PdpEngine::new(bundle, store).expect("engine");
+            let outcome = engine
+                .evaluate_cedar_only("a", "desk__read_file", &ctx)
+                .expect("eval");
+            assert_eq!(outcome.verdict, expected, "engine, {effect:?}: {broken}");
+        }
+    }
 }

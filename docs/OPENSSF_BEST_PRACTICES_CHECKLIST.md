@@ -30,7 +30,7 @@ Completing the Passing criteria unlocks the official OpenSSF Best Practices badg
 * **Automated Test Suite (`test` / `test_invocation` / `test_most` / `test_continuous_integration`):**
   * Invoked via standard `cargo test --locked`.
   * Runs on every push and PR via GitHub Actions (`.github/workflows/ci.yml`) on Linux (`ubuntu-latest`) and Windows (`windows-latest`), plus scheduled macOS CI.
-  * Includes 127-case conformance suite (`schemas/`), `proptest` monotonicity checks (10,000 randomized tuples), `trybuild` compile-fail isolation tests, and Ring-0 adversarial suites.
+  * Includes `proptest` monotonicity checks (10,000 randomized tuples), `trybuild` compile-fail isolation tests, and Ring-0 adversarial suites.
 * **Warning Flags (`warnings` / `warnings_fixed` / `warnings_strict`):** Enforced strictly via `RUSTFLAGS="-D warnings"`, `cargo clippy --all-targets --locked`, and `cargo fmt --all --check` in CI.
 
 ## 5. Security

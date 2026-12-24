@@ -126,9 +126,9 @@ approver_ids = ["000000000000000000"]
 
 ## 5. Decisions and allowances
 
-Rule matching, tool-name splitting and argument redaction are pinned down by the JSON cases in
-[`conformance/`](./conformance/README.md). Where this section and those cases disagree, the cases
-win.
+In v0.1, rule matching, tool-name splitting and argument redaction were pinned down by the JSON
+cases in [`conformance/`](./conformance/README.md). They describe the old root `src/` crate and
+aren't run against the current code.
 
 For each `tools/call`, in this order:
 1. **Auth:** wrong `Host` header (DNS-rebinding defense) or unknown/revoked key → reject.

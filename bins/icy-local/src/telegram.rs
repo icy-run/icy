@@ -100,18 +100,7 @@ fn escape_html(text: &str) -> String {
 pub(crate) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        let hides = matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}'
-        );
-        if hides || (ch.is_control() && ch != '\n') {
+        if icy_approve::hides_text(ch) || (ch.is_control() && ch != '\n') {
             out.extend(ch.escape_unicode());
         } else {
             out.push(ch);

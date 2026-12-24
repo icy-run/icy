@@ -84,7 +84,7 @@ claude mcp add --transport http icy http://127.0.0.1:8737/mcp \
   --header "Authorization: Bearer YOUR_AGENT_KEY"
 ```
 
-Any MCP client that speaks streamable HTTP works the same way. Run `icy log local` to see each decision.
+Any MCP client that speaks streamable HTTP works the same way. Run `icy log local` to see each decision, and why a call was refused. The agent is only told which kind of check refused it.
 
 ## Write rules
 
@@ -210,7 +210,7 @@ An agent that runs as the same user as icy can read that file. Run agents you do
 Each call goes through these steps, and the strictest answer wins. An error or a timeout is a deny.
 
 1. **Freeze.** Is this agent, session or device stopped?
-2. **The real target.** Paths, URLs and shell commands are resolved first, so `../../.ssh/id_rsa` or a cloud metadata address written as one number doesn't slip past.
+2. **The real target.** Paths, URLs and shell commands are resolved first, so `../../.ssh/id_rsa` or a cloud metadata address written as one number doesn't slip past. A command that installs packages, or a change to a file that decides what an agent or shell does later (`CLAUDE.md`, `.claude/`, `.mcp.json`, a git hook, `.bashrc`), is a question for you, whatever your rules allow.
 3. **The tool itself.** A tool whose description changed since icy first saw it is caught.
 4. **Your rules.** They compile to [Cedar](https://www.cedarpolicy.com) policies, along with your spend caps.
 5. **What the agent has read.** If it has read both something sensitive and something untrusted, sending data out or changing anything becomes an ask. This carries over when the agent starts a new session. See [Trusted tool servers](#trusted-tool-servers).
@@ -257,7 +257,7 @@ An agent can't drop what it has read by opening a new session. When you've resta
 | `icy up` | Check the rules and start the gateway on `127.0.0.1:8737` |
 | `icy freeze` / `icy unfreeze` | Stop or resume every agent, or one of them |
 | `icy hook` | Check a built-in tool call from Claude Code, Cursor or Hermes |
-| `icy log local` | Show recent decisions and results |
+| `icy log local` | Show recent decisions and results, and why each refused call was refused |
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
 | `icy pin refresh` | Accept changed tool descriptions |

@@ -383,26 +383,44 @@ pub fn render_aspi_safe_card(event: &ApprovalEvent) -> RenderedApprovalCard {
     }
 }
 
-/// Returns `true` for Unicode BiDi overrides/isolates (Trojan Source) and Unicode line/paragraph
-/// separators that can visually spoof rendered approval fields.
-fn is_bidi_or_line_sep(ch: char) -> bool {
+/// Returns `true` for a character that shows nothing or reorders the text around it, so an approver
+/// would read something other than what runs: BiDi controls (Trojan Source), line separators,
+/// zero-width characters, blank letters, tag characters and variation selectors.
+///
+/// `U+FE0F` isn't listed, because ordinary emoji carry it.
+#[must_use]
+pub fn hides_text(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0E}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
-/// Escapes control characters, Unicode BiDi controls, and Unicode line/paragraph separators inside
+/// Escapes control characters and characters that [hide text](hides_text) inside
 /// compact JSON display strings using valid RFC 8259 `\uXXXX` escapes (leaving `body_sha256`
 /// computation completely untouched).
 fn sanitize_display_json(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for ch in json.chars() {
-        if ch.is_control() || is_bidi_or_line_sep(ch) {
-            let _ = write!(out, "\\u{:04x}", ch as u32);
+        if ch.is_control() || hides_text(ch) {
+            // JSON writes a character above U+FFFF as two escapes.
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
         } else {
             out.push(ch);
         }
@@ -410,7 +428,7 @@ fn sanitize_display_json(json: &str) -> String {
     out
 }
 
-/// Escapes control characters, Unicode BiDi controls, and line/paragraph separators so untrusted
+/// Escapes control characters and characters that [hide text](hides_text) so untrusted
 /// strings cannot visually spoof or break out of single-line fields.
 pub(crate) fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -419,7 +437,7 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_or_line_sep(c) => {
+            c if c.is_control() || hides_text(c) => {
                 let _ = write!(out, "\\u{{{:04x}}}", c as u32);
             }
             c => out.push(c),

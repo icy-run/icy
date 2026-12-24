@@ -25,7 +25,7 @@ use icy_approve::{
 };
 use icy_canon::{
     CanonRequest, FsConfinement, Ring0Canonicalizer, SpendPolicy, SpendWindowTracker, UrlGuard,
-    UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256, hex_encode_32,
+    UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256, hex_encode_32, is_startup_path,
 };
 use icy_config::{CanaryTokensConfig, CompiledPolicyBundle};
 use icy_decider::OwnerApprovalReset;
@@ -1869,6 +1869,22 @@ impl Gateway {
         extracted.settle_found(checks_paths, has_spend_caps)
     }
 
+    /// The path this call may change that decides what an agent or shell does later, such as
+    /// `CLAUDE.md` or a git hook. Checks each path as given and with links followed.
+    fn startup_file_changed(&self, call: &CanonicalCall, given: &[String]) -> Option<String> {
+        // `Glob` only lists names, though its name isn't among the read-only verbs.
+        if call.namespaced_tool == "hook__glob"
+            || !self.pdp.bundle().is_mutating(&call.namespaced_tool)
+        {
+            return None;
+        }
+        given
+            .iter()
+            .chain(call.resolved_paths.iter().map(|path| &path.canonical))
+            .find(|path| is_startup_path(path))
+            .cloned()
+    }
+
     /// Returns whether `agent_id` is permitted to invoke `upstream` under its configured
     /// `[agents.<agent_id>].allowed_upstreams` allowlist. Unconfigured agents have no restriction.
     #[must_use]
@@ -2286,6 +2302,10 @@ impl Gateway {
         for ask in owner_asks {
             ring0_verdict = ring0_verdict.compose(Verdict::Ask);
             reasons.push(format!("ring0:{ask}"));
+        }
+        if let Some(path) = self.startup_file_changed(&call, &extracted.candidate_paths) {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:agent_startup_file_write:{path}"));
         }
 
         if ring0_verdict == Verdict::Deny {
@@ -4039,6 +4059,10 @@ impl Gateway {
         for ask in owner_asks {
             ring0_verdict = ring0_verdict.compose(Verdict::Ask);
             reasons.push(format!("ring0:{ask}"));
+        }
+        if let Some(path) = self.startup_file_changed(&call, &extracted.candidate_paths) {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:agent_startup_file_write:{path}"));
         }
 
         if ring0_verdict == Verdict::Deny {

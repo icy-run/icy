@@ -174,11 +174,12 @@ impl SqliteStore {
     }
 
     /// Notes that `agent_key` uses `session_id`, and gives that session the joined taint of every
-    /// session the agent has used. Without this, an agent could drop its taint by picking a new
-    /// session id.
+    /// session used by that agent or by one of `teammates`. Without this, an agent could drop its
+    /// taint by picking a new session id or by passing the work on.
     pub async fn carry_agent_taint(
         &self,
         agent_key: &str,
+        teammates: &[&str],
         session_id: &str,
     ) -> Result<TaintState, StoreError> {
         require_non_empty("agent_key", agent_key)?;
@@ -190,13 +191,15 @@ impl SqliteStore {
             .execute(&self.pool)
             .await?;
 
+        let mut sources = teammates.to_vec();
+        sources.push(agent_key);
         // DISTINCT, because an agent's sessions mostly end up with the same taint.
         let rows = sqlx::query(
             "SELECT DISTINCT t.trust, t.sens, t.tainted_sources_json \
              FROM agent_sessions a JOIN taint_ledger t ON t.session_id = a.session_id \
-             WHERE a.agent_key = ?1",
+             WHERE a.agent_key IN (SELECT value FROM json_each(?1))",
         )
-        .bind(agent_key)
+        .bind(serde_json::to_string(&sources)?)
         .fetch_all(&self.pool)
         .await?;
         let mut carried = TaintState::clean();
@@ -214,14 +217,18 @@ impl SqliteStore {
         self.merge_session_taint(session_id, &carried).await
     }
 
-    /// Forgets which sessions `agent_key` has used, so its next new session starts clean. The old
-    /// sessions keep their taint. Returns how many sessions were forgotten.
-    pub async fn forget_agent_sessions(&self, agent_key: &str) -> Result<u64, StoreError> {
-        require_non_empty("agent_key", agent_key)?;
-        let done = sqlx::query("DELETE FROM agent_sessions WHERE agent_key = ?1")
-            .bind(agent_key)
-            .execute(&self.pool)
-            .await?;
+    /// Forgets which sessions `agent_keys` have used, so their next new sessions start clean. The
+    /// old sessions keep their taint. Returns how many sessions were forgotten.
+    pub async fn forget_agent_sessions(&self, agent_keys: &[&str]) -> Result<u64, StoreError> {
+        for agent_key in agent_keys {
+            require_non_empty("agent_key", agent_key)?;
+        }
+        let done = sqlx::query(
+            "DELETE FROM agent_sessions WHERE agent_key IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(serde_json::to_string(agent_keys)?)
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected())
     }
 

@@ -10,6 +10,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod loop_brake;
 pub mod taint;
 pub mod temporal;
 
@@ -20,6 +21,9 @@ pub use icy_store_sqlite::{ArtifactKind, SqliteStore};
 pub use icy_types::{
     AskMode, CanonicalCall, DecisionStatus, ProvenanceEntry, RuleOfTwoMode, SensitivityLevel,
     TaintState, TrustLevel, Verdict,
+};
+pub use loop_brake::{
+    AGENT_BRAKE_RULE_NAME, EXPORT_BRAKE_RULE_NAME, LOOP_BRAKE_RULE_NAME, REFUSAL_BRAKE_RULE_NAME,
 };
 pub use taint::{
     ResolvedTaint, is_clean, rule_of_two_floor_verdict, rule_of_two_triggers, sensitive_source,

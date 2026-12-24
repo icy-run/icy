@@ -17,7 +17,7 @@ use cedar_policy::{
     Authorizer, Context, Decision, Entities, Entity, EntityId, EntityTypeName, EntityUid, PolicyId,
     Request, RestrictedExpression,
 };
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use icy_config::{
     CEDAR_AGENT_ENTITY_TYPE, CEDAR_INVOKE_ACTION, CEDAR_TOOL_ENTITY_TYPE, CedarEvalContext,
     CedarEvalOutcome, CompiledPolicyBundle, DryRunEvalOutcome, SpendCapsConfig,
@@ -30,6 +30,7 @@ use icy_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::PdpError;
+use crate::loop_brake::LoopBrake;
 use crate::taint::{
     persist_post_verdict_taint, propagate_session_taint_to_artifact, resolve_call_taint,
     rule_of_two_floor_verdict, rule_of_two_triggers,
@@ -61,6 +62,10 @@ pub struct PdpRequest {
     /// Optional taint observation directly attached to this call's inputs.
     #[serde(default)]
     pub incoming_taint: Option<TaintState>,
+    /// Optional unbounded text fields this call populates without an operator declaration,
+    /// computed by `icy-canon` from the pinned schema (never by a model or tool result).
+    #[serde(default)]
+    pub undeclared_text_fields: Vec<String>,
 }
 
 impl PdpRequest {
@@ -74,6 +79,7 @@ impl PdpRequest {
             payee: None,
             memory_keys_read: Vec::new(),
             incoming_taint: None,
+            undeclared_text_fields: Vec::new(),
         }
     }
 
@@ -99,6 +105,13 @@ impl PdpRequest {
         S: Into<String>,
     {
         self.memory_keys_read = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Attaches the undeclared optional text fields this call populates.
+    #[must_use]
+    pub fn with_undeclared_text_fields(mut self, fields: Vec<String>) -> Self {
+        self.undeclared_text_fields = fields;
         self
     }
 
@@ -217,6 +230,7 @@ pub struct PdpEngine {
     agent_entity_type: EntityTypeName,
     tool_entity_type: EntityTypeName,
     invoke_action_uid: EntityUid,
+    loop_brake: LoopBrake,
 }
 
 impl PdpEngine {
@@ -242,6 +256,7 @@ impl PdpEngine {
             agent_entity_type,
             tool_entity_type,
             invoke_action_uid,
+            loop_brake: LoopBrake::default(),
         })
     }
 
@@ -320,6 +335,28 @@ impl PdpEngine {
         kind: ArtifactKind,
     ) -> Result<TaintState, PdpError> {
         propagate_session_taint_to_artifact(&self.store, session_id, artifact_key, kind).await
+    }
+
+    /// Counts a refused attempt against `agent_id`. Returns `true` when the agent has reached
+    /// `freeze_after_refused` and must be frozen.
+    pub fn record_refusal(&self, agent_id: &str, now: DateTime<Utc>) -> Result<bool, PdpError> {
+        let bundle = self.try_bundle()?;
+        self.loop_brake
+            .record_refusal(agent_id, now, &bundle.config.loop_brake)
+    }
+
+    /// Charges a tool result to `agent_id`'s export budget. Returns `false` once the window total
+    /// is over a ceiling: the result must then be withheld unless the owner approved this call.
+    pub fn charge_export(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+        bytes: u64,
+        rows: u64,
+    ) -> Result<bool, PdpError> {
+        let bundle = self.try_bundle()?;
+        self.loop_brake
+            .charge_export(agent_id, now, bytes, rows, &bundle.config.loop_brake)
     }
 
     /// Returns the persisted taint state for `session_id` (clean if unseen).
@@ -517,9 +554,13 @@ impl PdpEngine {
             }
         }
 
+        // Reserve this attempt before any await, so parallel calls cannot share one budget slot
+        // and a failed event write cannot hide a call from the count.
+        let loop_brake = self.loop_brake.reserve(call, &bundle.config.loop_brake)?;
+
         // 1–3. Run independent read-only SQLite phases (taint lookup, temporal queries, spend
         //      quotas) concurrently; deterministic reason ordering is preserved below.
-        let (resolved_taint, temporal, spend) = tokio::try_join!(
+        let (resolved_taint, mut temporal, spend) = tokio::try_join!(
             resolve_call_taint(
                 &self.store,
                 call,
@@ -536,6 +577,10 @@ impl PdpEngine {
             ),
             self.evaluate_spend_quotas(&bundle, req),
         )?;
+
+        for rule in loop_brake {
+            temporal.trigger(rule);
+        }
 
         let triggered_temporal_rules: Vec<String> = temporal
             .triggered_rules
@@ -565,6 +610,7 @@ impl PdpEngine {
             spend_exceeded: spend.spend_exceeded,
             new_payee: spend.new_payee,
             temporal_triggered: temporal.triggered,
+            undeclared_text: !req.undeclared_text_fields.is_empty(),
             agent_id: call.agent_id.clone(),
         };
 
@@ -618,6 +664,15 @@ impl PdpEngine {
         if new_payee_triggered {
             let floor = bundle.config.gateway.default_verdict.compose(Verdict::Ask);
             pdp_verdict = pdp_verdict.compose(floor);
+        }
+
+        if !req.undeclared_text_fields.is_empty() {
+            let floor = bundle.config.gateway.default_verdict.compose(Verdict::Ask);
+            pdp_verdict = pdp_verdict.compose(floor);
+            reasons.push(format!(
+                "undeclared_optional_text: {}",
+                req.undeclared_text_fields.join(", ")
+            ));
         }
 
         // 8. Strictly monotone composition with Ring-0 verdict: NEVER downgrade ring0_verdict.
@@ -808,6 +863,10 @@ impl PdpEngine {
             (
                 "temporal_triggered".to_owned(),
                 RestrictedExpression::new_bool(ctx.temporal_triggered),
+            ),
+            (
+                "undeclared_text".to_owned(),
+                RestrictedExpression::new_bool(ctx.undeclared_text),
             ),
             (
                 "agent_id".to_owned(),

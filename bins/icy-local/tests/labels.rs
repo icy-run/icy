@@ -75,8 +75,13 @@ async fn tool_server(State(sent): State<Arc<AtomicUsize>>, Json(req): Json<Value
     Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }))
 }
 
-/// `desk` isn't marked, `notes` is trusted. Every tool on both is allowed.
 async fn start(with_agents: bool) -> Icy {
+    start_with(with_agents, "").await
+}
+
+/// `desk` isn't marked, `notes` is trusted. Every tool on both is allowed. `team_line` is added to
+/// the settings of `worker` and `helper`.
+async fn start_with(with_agents: bool, team_line: &str) -> Icy {
     let sent = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tools = listener.local_addr().unwrap();
@@ -85,6 +90,18 @@ async fn start(with_agents: bool) -> Icy {
         .with_state(Arc::clone(&sent));
     tokio::spawn(async move { axum::serve(listener, app).await });
 
+    // Free text the owner didn't declare is asked about first, which isn't what these tests are for.
+    let declared: String = ["desk", "notes"]
+        .iter()
+        .map(|server| {
+            let fields = TOOLS
+                .map(|t| format!("\"{t}.body\" = [\"message\"]\n\"{t}.memory_key\" = [\"key\"]\n"));
+            format!(
+                "[upstreams.{server}.declared_text_fields]\n{}",
+                fields.concat()
+            )
+        })
+        .collect();
     let mut toml = format!(
         r#"
 version = 1
@@ -104,6 +121,7 @@ url = "http://{tools}/mcp"
 answers = "trusted"
 private_tools = ["read_inbox"]
 
+{declared}
 [[rules]]
 agent = "*"
 tools = ["desk__*", "notes__*"]
@@ -120,6 +138,9 @@ verdict = "allow"
             toml.push_str(&format!(
                 "\n[agents.{id}]\ntoken_sha256 = \"{digest}\"\ntrusted_harness = {trusted}\n"
             ));
+            if !trusted {
+                toml.push_str(team_line);
+            }
         }
     }
 
@@ -248,6 +269,35 @@ async fn a_new_session_id_keeps_the_old_labels() {
     // Another agent isn't affected.
     assert!(icy.goes_out(HELPER, "d", "notes__send_note").await);
     assert_eq!(icy.trust("d").await, TrustLevel::Trusted);
+}
+
+#[tokio::test]
+async fn teammates_share_labels() {
+    let icy = start_with(true, "team = \"inbox\"\n").await;
+    assert!(icy.goes_out(HELPER, "h1", "notes__send_note").await);
+    // Each half is read by a different agent.
+    assert!(icy.goes_out(WORKER, "w1", "notes__read_inbox").await);
+    assert!(icy.goes_out(HELPER, "h1", "desk__get_issue").await);
+    assert!(!icy.goes_out(HELPER, "h1", "notes__send_note").await);
+    assert!(!icy.goes_out(HELPER, "h2", "notes__send_note").await);
+    assert!(!icy.goes_out(WORKER, "w1", "notes__send_note").await);
+
+    // An agent outside the team isn't affected.
+    assert!(icy.goes_out(HARNESS, "x", "notes__send_note").await);
+}
+
+#[tokio::test]
+async fn clearing_one_teammate_clears_the_team() {
+    let icy = start_with(true, "team = \"inbox\"\n").await;
+    icy.has_read_a_secret("w1").await;
+    icy.goes_out(WORKER, "w1", "desk__get_issue").await;
+    assert!(!icy.goes_out(HELPER, "h1", "notes__send_note").await);
+    let done = run_clear_labels(Some("helper".to_owned()), &icy.base, Some(ADMIN)).await;
+    assert!(done.unwrap().contains("helper, worker: 2 old session(s)"));
+    assert!(icy.goes_out(HELPER, "h2", "notes__send_note").await);
+    // The old session stays marked, and using it again marks the team again.
+    assert!(!icy.goes_out(WORKER, "w1", "notes__send_note").await);
+    assert!(!icy.goes_out(HELPER, "h2", "notes__send_note").await);
 }
 
 #[tokio::test]

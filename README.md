@@ -119,6 +119,24 @@ parent = "release-lead"
 
 A worker can never do more than its parent. Each call is checked against both sets of rules, and the stricter answer wins.
 
+### Agents that work together
+
+If two agents share work, give them the same team, so what one reads counts for both:
+
+```toml
+[agents.reader]
+token_sha256 = "..."
+team = "inbox"
+
+[agents.sender]
+token_sha256 = "..."
+team = "inbox"
+```
+
+### Limits on every agent
+
+An agent that makes more than 30 calls to one tool, or 120 in all, in a minute has to ask. So does one that keeps getting refused, and after 100 refusals in 10 minutes icy freezes it. Change the numbers under `[loop_brake]`; `icy init` writes them out for you as comments.
+
 ### Watch an agent before you trust it
 
 A watch-only agent can look but not act. icy runs its checks on each call and records it, but only sends the tools you list:
@@ -241,6 +259,15 @@ A tool with a name like `fetch` or `search` stays untrusted even then.
 
 An agent can't drop what it has read by opening a new session. When you've restarted an agent and want it to start fresh, run `icy clear-labels --agent claude-code`. It needs the admin password, like `icy unfreeze`. Files the agent wrote keep their labels. An agent set up with `trusted_harness = true` starts each session fresh by itself, so only use that for a program that keeps its sessions apart.
 
+### Optional text
+
+A tool can offer optional text fields that you never think about, and an agent can be talked into putting private text there. icy asks before it sends one you haven't listed:
+
+```toml
+[upstreams.mail.declared_text_fields]
+"send.body" = ["message"]
+```
+
 ## What icy doesn't do
 
 - **It only sees calls sent through it.** An agent's built-in shell and file tools go around MCP. Add [`icy hook`](./examples/claude-code-hook.md) to cover them: it follows your rules and asks you when a rule or a risky command calls for it.
@@ -248,6 +275,10 @@ An agent can't drop what it has read by opening a new session. When you've resta
 - **It doesn't see what agents tell each other.** If one agent passes text to another outside icy, the second one isn't marked as having read it. The same goes for what an agent reads with its own built-in tools.
 - **It doesn't stop prompt injection.** An agent can still be fooled by what it reads. icy limits what it can do next.
 - **It doesn't track model spend.** Spend caps cover payments made through tools, not tokens.
+
+## Upgrading
+
+Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older icy can't open a database that a newer one has used. Then read "Before you upgrade" in [CHANGELOG.md](CHANGELOG.md).
 
 ## Commands
 

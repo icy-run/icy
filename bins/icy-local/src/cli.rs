@@ -24,6 +24,7 @@ use icy_store_sqlite::SqliteStore;
 use icy_types::{AuditRow, FreezeScope, Verdict};
 use rand::Rng;
 
+use crate::decider::decider_from_settings;
 use crate::discord::DiscordChannel;
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FREEZE_STATE_FILENAME, FreezeLatch, FreezeSource};
@@ -102,6 +103,41 @@ new_payee_requires_ask = true
 # answers = "trusted"
 # List the tools that return private content:
 # private_tools = ["read_email"]
+# [upstreams.gmail.declared_text_fields]   # optional free text not listed here asks first
+# "send.body" = ["message"]
+
+# Action Budgets & Loop Brakes, on by default. Going over one asks first.
+# [loop_brake]
+# max_calls_per_tool = 30        # one tool, one session, per window_secs
+# max_calls_per_agent = 120      # all tools and sessions of one agent, per window_secs
+# window_secs = 60
+# max_refused_per_agent = 20     # refused calls per refused_window_secs before every call asks
+# freeze_after_refused = 100     # refused calls per refused_window_secs that freeze the agent
+# refused_window_secs = 600
+# max_response_bytes = 8388608   # one result; larger ones are withheld
+# max_export_bytes = 33554432    # results per agent, per export_window_secs
+# max_export_rows = 50000
+# export_window_secs = 600
+
+# Off by default. "shadow" scores calls and logs the result; "enforce" can also raise a verdict.
+# Laya scores every call on this computer. Unclear calls also go to a second judge at base_url:
+# their arguments, tool descriptions and recent third-party tool output, with detected secrets
+# replaced first (needs [sealed_handles] enabled = true).
+# [decider]
+# mode = "shadow"
+# laya_url = "http://127.0.0.1:8000"
+# laya_model = "<name laya-serve knows it by>"
+# base_url = "https://<second judge's provider>"
+# api_key_file = "/absolute/path/to/key"
+
+# Agents that pass work to each other: give them the same team, so what one of them reads counts
+# for all of them.
+# [agents.reader]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
+# [agents.sender]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
 
 [[rules]]
 agent = "*"
@@ -235,7 +271,8 @@ pub enum Command {
     /// Let an agent's next new session start without its old labels.
     ///
     /// icy remembers what an agent has read across all its sessions. Restart the agent first, so it
-    /// no longer holds that text, then run this. Files it wrote keep their labels.
+    /// no longer holds that text, then run this. Files it wrote keep their labels. If the agent is in
+    /// a team, the whole team is cleared, so restart every agent in it first.
     ClearLabels {
         /// The agent's id in `icy.toml`. Leave it out if you haven't set up agent tokens.
         #[arg(long)]
@@ -1055,7 +1092,8 @@ pub async fn run_up(
         .map(DiscordChannel::from_config)
         .transpose()?;
 
-    let options = GatewayOptions::new(device_keypair)
+    let decider = decider_from_settings(&bundle.config.decider)?;
+    let mut options = GatewayOptions::new(device_keypair)
         .with_cloud_verifying_key(cloud_verifying_key)
         .with_freeze_latch(freeze_latch)
         .with_upstream_timeout(DEFAULT_UPSTREAM_TIMEOUT)
@@ -1063,6 +1101,14 @@ pub async fn run_up(
         .with_telegram(telegram)
         .with_slack(slack)
         .with_discord(discord);
+    if let Some(decider) = decider {
+        options = options.with_decider(decider);
+    }
+    options.protected_paths = vec![
+        home_dir.clone(),
+        config_path.to_path_buf(),
+        db_path.to_path_buf(),
+    ];
 
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
     let server_cfg = ServerConfig::for_gateway(&gateway);
@@ -1121,7 +1167,11 @@ pub async fn run_clear_labels(
         )));
     }
     let done: AdminLabelsClearResponse = resp.json().await?;
-    let who = agent_id.as_deref().unwrap_or("agents without tokens");
+    let who = match agent_id {
+        None => "agents without tokens".to_owned(),
+        Some(_) if done.agents.len() > 1 => done.agents.join(", "),
+        Some(id) => id,
+    };
     Ok(match done.sessions_forgotten {
         0 => format!("Nothing to clear for {who}. Check the agent id if you expected something."),
         n => format!("Cleared {who}: {n} old session(s) no longer pass on their labels."),

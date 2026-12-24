@@ -31,7 +31,10 @@ use crate::crypto::{
     verify_freeze_command_frame,
 };
 use crate::fatigue::{FatigueOutcome, FatigueTracker};
-use crate::render::{build_approval_event, canonical_json_sha256, verify_approval_event_integrity};
+use crate::render::{
+    build_approval_event, canonical_json_sha256, compute_approval_body_sha256,
+    verify_approval_event_integrity,
+};
 
 const DEFAULT_MAX_RESOLVED_HISTORY: usize = 16_384;
 
@@ -231,10 +234,23 @@ pub struct PendingApprovalInfo {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Digest used to recognise a retry of the same approval: the approval body without provenance
+/// observation times, which differ on every attempt in a tainted session. Never used to verify a
+/// decision; signatures stay bound to `body_sha256`.
+fn coalesce_digest(event: &ApprovalEvent) -> Result<[u8; 32], ApproveError> {
+    let mut provenance = event.provenance.clone();
+    for entry in &mut provenance {
+        entry.observed_at = DateTime::<Utc>::UNIX_EPOCH;
+    }
+    compute_approval_body_sha256(&event.canonical_diff, &provenance, &event.taint_state)
+}
+
 struct PendingApproval {
     session_id: String,
     agent_id: String,
     coalesce_key: CoalesceKey,
+    /// [`coalesce_digest`] of `event`.
+    coalesce_digest: [u8; 32],
     event: ApprovalEvent,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
@@ -279,7 +295,7 @@ impl ControllerState {
         resolution: ApprovalResolution,
     ) -> Option<ApprovalResolution> {
         let entry = self.pending.remove(&call_id)?;
-        let lookup_key = (entry.coalesce_key, entry.event.body_sha256);
+        let lookup_key = (entry.coalesce_key, entry.coalesce_digest);
         if self.in_flight_by_key.get(&lookup_key) == Some(&call_id) {
             self.in_flight_by_key.remove(&lookup_key);
         }
@@ -481,6 +497,7 @@ impl ApprovalController {
         }
 
         verify_approval_event_integrity(&event)?;
+        let digest = coalesce_digest(&event)?;
 
         if now >= event.expires_at {
             return Err(ApproveError::Expired {
@@ -500,9 +517,10 @@ impl ApprovalController {
             return Err(ApproveError::DuplicateCallId(call_id));
         }
 
-        // Check for an active in-flight approval matching BOTH `coalesce_key` and `body_sha256`
-        // (preventing taint escalation or resolved path/URL drift from riding on a stale card).
-        let lookup_key = (coalesce_key.clone(), event.body_sha256);
+        // Check for an active in-flight approval matching BOTH `coalesce_key` and the approval
+        // body, ignoring only observation times (preventing taint escalation or resolved path/URL
+        // drift from riding on a stale card).
+        let lookup_key = (coalesce_key.clone(), digest);
         if let Some(&existing_call_id) = guard.in_flight_by_key.get(&lookup_key) {
             let existing_expired = guard
                 .pending
@@ -521,7 +539,7 @@ impl ApprovalController {
                     .expect("in-flight pending entry verified present")
                     .event
                     .clone();
-                if ct_eq_32(&existing_event.body_sha256, &event.body_sha256) {
+                if ct_eq_32(&coalesce_digest(&existing_event)?, &digest) {
                     let count_15m = guard.fatigue.count_15m(&session_id, now);
                     tracing::debug!(
                         %call_id,
@@ -553,6 +571,7 @@ impl ApprovalController {
                         session_id,
                         agent_id,
                         coalesce_key,
+                        coalesce_digest: digest,
                         event: event.clone(),
                         created_at: now,
                         expires_at,

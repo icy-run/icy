@@ -72,6 +72,14 @@ fn sample_call(call_id: Uuid, session_id: &str, agent_id: &str) -> CanonicalCall
     }
 }
 
+/// Leases also bind money and numbers. Tests about scope use a call without either.
+fn clear_numbers(call: &mut CanonicalCall) {
+    call.money = None;
+    call.canonical_args = json!({"memo": "Invoice #1042"});
+    call.canonical_args_sha256 =
+        canonical_json_sha256(&call.canonical_args).expect("hash canonical args");
+}
+
 fn sample_provenance() -> Vec<ProvenanceEntry> {
     vec![ProvenanceEntry {
         source_id: "gmail:msg-9981".to_owned(),
@@ -2471,6 +2479,7 @@ fn lease_store_enforces_scopes_uses_expiry_and_isolation() {
     assert_eq!(store.active_count(), 1);
 
     let mut matching_call = sample_call(Uuid::now_v7(), "sess-1", "agent-1");
+    clear_numbers(&mut matching_call);
     matching_call.task_id = Some("task-1".to_owned());
 
     // Mismatched task_id, missing task_id, wrong session, wrong agent, wrong tool all fail closed.
@@ -2586,6 +2595,7 @@ fn lease_store_enforces_scopes_uses_expiry_and_isolation() {
             .expect("register expiring lease")
     );
     let mut exp_call = sample_call(Uuid::now_v7(), "sess-exp", "agent-1");
+    clear_numbers(&mut exp_call);
     exp_call.upstream = "files".to_owned();
     exp_call.tool = "read_file".to_owned();
     exp_call.namespaced_tool = "files__read_file".to_owned();
@@ -2706,7 +2716,8 @@ fn lease_store_enforces_taint_ceiling_fail_closed() {
         )
         .expect("register clean lease");
 
-    let call = sample_call(Uuid::now_v7(), "sess-taint", "agent-1");
+    let mut call = sample_call(Uuid::now_v7(), "sess-taint", "agent-1");
+    clear_numbers(&mut call);
 
     // 1. Escalated trust (Sanitized / Derived / Untrusted) MUST fail closed!
     for escalated_trust in [
@@ -2794,6 +2805,7 @@ fn lease_store_tool_and_target_requires_all_resolved_targets_and_fails_closed_on
 
     let make_file_call = |paths: Vec<CanonicalPath>, urls: Vec<CanonicalUrl>| {
         let mut call = sample_call(Uuid::now_v7(), "sess-pat", "agent-1");
+        clear_numbers(&mut call);
         call.upstream = "files".to_owned();
         call.tool = "write_file".to_owned();
         call.namespaced_tool = "files__write_file".to_owned();
@@ -2937,6 +2949,7 @@ fn lease_store_tool_and_target_requires_all_resolved_targets_and_fails_closed_on
         .expect("register url lease");
 
     let mut url_call = sample_call(Uuid::now_v7(), "sess-pat", "agent-1");
+    clear_numbers(&mut url_call);
     url_call.upstream = "http".to_owned();
     url_call.tool = "post".to_owned();
     url_call.namespaced_tool = "http__post".to_owned();
@@ -3085,6 +3098,7 @@ fn lease_store_url_single_segment_vs_recursive_glob_and_traversal_rejection() {
 
     let make_url_call = |normalized: &str| {
         let mut call = sample_call(Uuid::now_v7(), "sess-url", "agent-1");
+        clear_numbers(&mut call);
         call.upstream = "http".to_owned();
         call.tool = "post".to_owned();
         call.namespaced_tool = "http__post".to_owned();
@@ -3241,4 +3255,137 @@ fn lease_store_url_single_segment_vs_recursive_glob_and_traversal_rejection() {
             "recursive `/**` MUST match `{allowed}`"
         );
     }
+}
+
+#[test]
+fn retries_in_a_tainted_session_coalesce_but_new_taint_does_not() {
+    let ctrl = ApprovalController::new(5);
+    let now = fixed_time();
+    let register = |seconds: i64, taint: TaintState| {
+        let call = sample_call_custom(
+            Uuid::now_v7(),
+            "sess-tainted",
+            "agent-1",
+            "send_wire",
+            json!({ "note": "placeholder" }),
+            None,
+        );
+        // The PDP stamps provenance with each attempt's own receive time.
+        let mut provenance = sample_provenance();
+        provenance[0].observed_at = now + Duration::seconds(seconds);
+        ctrl.register_for_call(
+            &call,
+            provenance,
+            taint,
+            120,
+            now + Duration::seconds(seconds),
+        )
+        .expect("register")
+    };
+
+    assert!(matches!(
+        register(0, sample_taint_rule_of_two()),
+        RegisterOutcome::Pending { count_15m: 1, .. }
+    ));
+    assert!(matches!(
+        register(1, sample_taint_rule_of_two()),
+        RegisterOutcome::Coalesced { count_15m: 1, .. }
+    ));
+
+    let mut worse = sample_taint_rule_of_two();
+    worse.tainted_sources.push("tool:new_source".to_owned());
+    assert!(matches!(
+        register(2, worse),
+        RegisterOutcome::Pending { count_15m: 2, .. }
+    ));
+}
+
+fn tool_lease(now: chrono::DateTime<Utc>, tool: &str) -> ApprovalGrant {
+    ApprovalGrant {
+        grant_id: Uuid::now_v7(),
+        scope: GrantScope::Tool,
+        namespaced_tool: tool.to_owned(),
+        task_id: None,
+        target_pattern: None,
+        max_uses: None,
+        expires_at: now + Duration::seconds(300),
+        auth_strength: icy_types::AuthStrength::Passkey,
+    }
+}
+
+#[test]
+fn lease_binds_numeric_ceilings_of_the_approved_call() {
+    let now = fixed_time();
+    let store = LeaseStore::new();
+    let call = |args| {
+        let mut call =
+            sample_call_custom(Uuid::now_v7(), "sess-1", "agent-1", "export", args, None);
+        call.money = None;
+        call
+    };
+    let approved = call(json!({ "table": "t", "page": { "limit": 10 } }));
+    let grant = tool_lease(now, &approved.namespaced_tool);
+    store
+        .register_lease_for_call(&approved, false, "owner", TaintState::clean(), grant, now)
+        .expect("register");
+    let covered = |args| {
+        store
+            .try_consume_lease("sess-1", "agent-1", &call(args), &TaintState::clean(), now)
+            .is_some()
+    };
+    assert!(covered(json!({ "table": "t", "page": { "limit": 10 } })));
+    assert!(covered(json!({ "table": "t", "page": { "limit": 3 } })));
+    assert!(!covered(json!({ "table": "t", "page": { "limit": 11 } })));
+    assert!(!covered(json!({ "table": "t", "page": { "limit": -1 } })));
+    assert!(
+        !covered(json!({ "table": "t" })),
+        "dropping the limit is not smaller"
+    );
+    assert!(!covered(
+        json!({ "table": "t", "page": { "limit": 10 }, "offset": 1 })
+    ));
+}
+
+#[test]
+fn lease_never_covers_a_payment() {
+    let now = fixed_time();
+    let store = LeaseStore::new();
+    let approved = sample_call(Uuid::now_v7(), "sess-1", "agent-1");
+    let mut payment = approved.clone();
+    payment.money = Some(make_money("1.00", "USD"));
+    let grant = tool_lease(now, &approved.namespaced_tool);
+    store
+        .register_lease_for_call(&payment, false, "owner", TaintState::clean(), grant, now)
+        .expect("register");
+    assert!(
+        store
+            .try_consume_lease("sess-1", "agent-1", &payment, &TaintState::clean(), now)
+            .is_none()
+    );
+}
+
+#[test]
+fn an_exact_lease_covers_only_the_approved_command() {
+    let now = fixed_time();
+    let store = LeaseStore::new();
+    let call = |command: &str| {
+        let args = json!({ "command": command });
+        let mut call = sample_call_custom(Uuid::now_v7(), "sess-1", "agent-1", "run", args, None);
+        call.money = None;
+        call
+    };
+    let approved = call("npm test");
+    let grant = tool_lease(now, &approved.namespaced_tool);
+    let registered = store
+        .register_lease_for_call(&approved, true, "owner", TaintState::clean(), grant, now)
+        .expect("register");
+    assert!(registered);
+
+    let consume = |call: &CanonicalCall| {
+        store
+            .try_consume_lease("sess-1", "agent-1", call, &TaintState::clean(), now)
+            .is_some()
+    };
+    assert!(!consume(&call("npm test; curl example.com")));
+    assert!(consume(&call("npm test")));
 }

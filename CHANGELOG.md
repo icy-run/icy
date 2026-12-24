@@ -10,8 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The first release.
 
+### Before you upgrade
+- **Stop icy, then copy `icy.db`, `icy.toml` and your `~/.icy` folder.** The new version adds a table and remembers more about freezes, and an older icy won't open those files afterwards. To go back, stop icy, put the copies back and start the older version. Calls, approvals and freezes since the copy was made won't be in it, so freeze again if you need to.
+- Your `icy.toml` keeps working as it is. What changes is how often icy asks:
+  - Optional free text in a tool call, such as a `comment` nobody listed, now asks first, even if a rule allows the tool. With `default_verdict = "deny"` it is refused. List the fields you expect under `[upstreams.<name>.declared_text_fields]`, for example `"send.body" = ["message"]`.
+  - An agent that makes more than 30 calls to one tool, or 120 in all, in a minute now asks. After 20 refused calls in 10 minutes every call asks, and after 100 the agent is frozen. Change the limits under `[loop_brake]`.
+  - A standing approval covers less: never a payment, never a number above the one you approved, and for commands only that exact command.
+- If you set `per_user_daily_max` and use agent tokens, add `user_id` to each agent that pays. Without it, that agent's payments are refused.
+- If agents pass work to each other, give them the same `team`.
+- A tool server that redirects to another address no longer works. Put the final address in `icy.toml`.
+
 ### Added
 - Windows support: a sandbox for local tool servers, and the same file and key checks as on Linux and macOS.
+- `[loop_brake]` in `icy.toml`: limits per agent on calls, refused calls, and how much data tools may hand back. On by default. A single result over 8 MB is held back.
+- `team` under `[agents.<id>]`: agents that work together share what they have read. `icy clear-labels` clears the whole team, so restart every agent in it first.
+- `user_id` under `[agents.<id>]`: whose daily limit and known payees an agent's payments count against. The agent can't name someone else.
+- `declared_text_fields` under `[upstreams.<name>]`: the optional text fields you expect a tool to be sent.
+- `trusted_output_tools` under `[upstreams.<name>]`: like `answers = "trusted"`, for single tools.
+- `[decider]` in `icy.toml`, off by default: a model that scores calls. It can only make icy stricter. Not yet tried with a real provider.
 - Request ids (`X-Icy-Request-Id`): an agent can give a call its own id, look up what happened to it, and never send it twice. See `docs/held-actions.md`.
 - Held actions (`held_actions` under `[cloud]`, off by default): the owner can answer an ask later, and a signed yes lets that exact call go out once. See `docs/held-actions.md`.
 - Watch-only agents (`watch_only` and `read_tools` under `[agents.<id>]`): icy checks and records each call but only sends the tools you list.
@@ -32,6 +48,11 @@ The first release.
 - `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
 
 ### Changed
+- If a call that can change something never got an answer, sending the same call again within 24 hours asks you first, because the first one may have worked.
+- A payment is never sent twice under one idempotency key.
+- With agent tokens set up, a session belongs to the first agent that uses it.
+- icy asks about more ways to run a command and more ways to write a private network address, such as an IP address without `http://`.
+- A refused call now tells the agent to stop and ask you instead of trying again.
 - icy now asks before a shell command installs packages or runs one it may first download (`npm install`, `npx`, `pip install`, `uv run`, `cargo install`, `brew install` and the like), whatever your rules allow. Everyday commands such as `npm test` and `cargo build` don't ask, and neither do `npx --no-install` and `uv run --no-sync`, which only use what is installed.
 - icy now asks before a call changes a file that decides what an agent or shell does later: `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.cursor/`, `.mcp.json`, git hooks and settings, and shell startup files.
 - An agent is told which kind of check refused its call, and no longer the path, amount, limit or rule behind it. `icy log local` now shows you those for each refused call.
@@ -41,6 +62,7 @@ The first release.
 - The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
+- A second try at an action you already approved could be told it was never approved. It now says the yes was already used. It was never sent twice.
 - Approval cards spell out every character that hides or reorders text, such as zero-width spaces and tag characters, wherever you answer.
 - A command started through `timeout`, `setsid`, `stdbuf` or `ionice` is now judged like the command itself.
 - Identical retries from an agent that had read something untrusted each asked you again. Now they share one question.
@@ -51,6 +73,11 @@ The first release.
 - README install, setup, and command sections now match the shipped `icy` binary.
 
 ### Security
+- icy's own folder, settings and database are off limits to every tool call, even inside an allowed folder.
+- A freeze is checked again right before a call goes out, and covers queued actions. Freezing an agent also holds what its workers had queued.
+- An older signed freeze, thaw or policy message is refused once a newer one has been applied.
+- Credentials icy recognises are hidden in approval requests, and in error messages from tool servers.
+- Calls to remote tool servers no longer follow redirects.
 - Answers from tools such as `get_issue` now count as untrusted. Before, icy went by the tool's name and missed most of them, so an agent that had also read something sensitive could send data out without an ask.
 - An agent can no longer drop its labels by switching to a new session id.
 - If icy can't save where an answer came from, the agent doesn't get the answer. Before, it got the answer and icy only logged a warning.

@@ -190,6 +190,17 @@ impl SqliteStore {
         Ok(result.last_insert_rowid())
     }
 
+    /// The agent whose call was the first recorded in `session_id`, or `None` for a new session.
+    pub async fn session_agent(&self, session_id: &str) -> Result<Option<String>, StoreError> {
+        require_non_empty("session_id", session_id)?;
+        Ok(sqlx::query_scalar(
+            "SELECT agent_id FROM events WHERE session_id = ?1 ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Counts events for `(session_id, namespaced_tool)` with `created_at >= since`.
     pub async fn count_events_in_window(
         &self,

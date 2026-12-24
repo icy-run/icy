@@ -68,8 +68,7 @@ pub enum LocalError {
         /// Failure detail.
         message: String,
     },
-    /// The tool server definitely did not carry out the call: it answered with an error, or the
-    /// call was never sent.
+    /// The upstream refused the request, or was never reached, so the call did not run.
     #[error("upstream '{upstream}' error: {message}")]
     UpstreamRejected {
         /// Configured upstream name.

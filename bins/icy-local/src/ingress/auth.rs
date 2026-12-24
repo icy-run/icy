@@ -35,6 +35,9 @@ pub const HEADER_ICY_AGENT_ID: &str = "x-icy-agent-id";
 /// Task boundary header restricted exclusively to `trusted_harness == true` callers.
 pub const HEADER_ICY_TASK: &str = "x-icy-task";
 
+/// Person a request acts for. See [`AgentAuthenticator::resolve_user_id`].
+pub const HEADER_ICY_USER_ID: &str = "x-icy-user-id";
+
 const MAX_AGENT_HEADER_LEN: usize = 256;
 
 /// Mechanism that established the authenticated agent identity.
@@ -96,10 +99,16 @@ pub enum AuthError {
     /// (or malformed) agent identity than the server-authenticated agent.
     #[error("spoofed agent identity header does not match authenticated agent")]
     SpoofedAgentHeader,
+    /// Client named a user other than the one its `[agents.<id>].user_id` sets.
+    #[error("X-Icy-User-Id does not match this agent's user_id")]
+    SpoofedUserHeader,
     /// Caller without `trusted_harness = true` attempted to set or rotate `X-Icy-Task` /
     /// `task_epoch_id`.
     #[error("untrusted agent is not permitted to set or rotate X-Icy-Task")]
     UntrustedTaskRotation,
+    /// The session id was first used by a different agent.
+    #[error("this session belongs to another agent; start a new session")]
+    SessionOwnedByOther,
     /// SQLite `agent_tokens` lookup failed; failing closed rather than falling back.
     #[error("agent token store unavailable (fail-closed): {detail}")]
     StoreUnavailable { detail: String },
@@ -116,7 +125,9 @@ impl AuthError {
             Self::PeerUidUnauthorized { .. }
             | Self::AmbiguousPeerUid { .. }
             | Self::SpoofedAgentHeader
-            | Self::UntrustedTaskRotation => StatusCode::FORBIDDEN,
+            | Self::SpoofedUserHeader
+            | Self::UntrustedTaskRotation
+            | Self::SessionOwnedByOther => StatusCode::FORBIDDEN,
             Self::StoreUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -131,7 +142,9 @@ impl AuthError {
             Self::PeerUidUnauthorized { .. } => "ICY_AUTH_UID_UNAUTHORIZED",
             Self::AmbiguousPeerUid { .. } => "ICY_AUTH_UID_AMBIGUOUS",
             Self::SpoofedAgentHeader => "ICY_AUTH_SPOOFED_AGENT",
+            Self::SpoofedUserHeader => "ICY_AUTH_SPOOFED_USER",
             Self::UntrustedTaskRotation => "ICY_AUTH_UNTRUSTED_TASK_ROTATION",
+            Self::SessionOwnedByOther => "ICY_AUTH_SESSION_OWNED",
             Self::StoreUnavailable { .. } => "ICY_AUTH_STORE_UNAVAILABLE",
         }
     }
@@ -165,6 +178,8 @@ struct ConfiguredAgent {
     token_sha256: [u8; 32],
     allowed_uid: Option<u32>,
     trusted_harness: bool,
+    user_id: Option<String>,
+    team: Option<String>,
 }
 
 /// Constant-time per-agent authenticator backed by `[agents.*]` from `icy.toml`
@@ -202,12 +217,32 @@ impl AgentAuthenticator {
                 token_sha256: digest,
                 allowed_uid: cfg.allowed_uid,
                 trusted_harness: cfg.trusted_harness,
+                user_id: cfg.user_id.clone(),
+                team: cfg.team.clone(),
             });
         }
         Ok(Self {
             agents: parsed,
             store: None,
         })
+    }
+
+    /// Every agent in `agent_id`'s team, itself included. Empty when it isn't in one.
+    #[must_use]
+    pub fn team_of(&self, agent_id: &str) -> Vec<&str> {
+        let team = self
+            .agents
+            .iter()
+            .find(|a| a.agent_id == agent_id)
+            .and_then(|a| a.team.as_deref());
+        let Some(team) = team else {
+            return Vec::new();
+        };
+        self.agents
+            .iter()
+            .filter(|a| a.team.as_deref() == Some(team))
+            .map(|a| a.agent_id.as_str())
+            .collect()
     }
 
     /// Attaches a [`SqliteStore`] so active rows in SQLite `agent_tokens` are also queried
@@ -364,6 +399,42 @@ impl AgentAuthenticator {
 
         verify_no_spoofed_agent_headers(headers, &authenticated.agent_id)?;
         Ok(authenticated)
+    }
+
+    /// Decides which user's spend cap and known payees apply to a request.
+    ///
+    /// - An agent with `[agents.<id>].user_id` always gets that user. Naming another is refused.
+    /// - Without one, only a `trusted_harness` caller may name the user. Any other agent has no
+    ///   user, so a payment fails closed when `per_user_daily_max` is set.
+    /// - Without agent tokens the agent names itself too, so the header is taken as sent.
+    pub fn resolve_user_id(
+        &self,
+        authenticated: &AuthenticatedAgent,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>, AuthError> {
+        if authenticated.method == AuthMethod::LegacyUnconfigured {
+            return Ok(extract_valid_header(headers, HEADER_ICY_USER_ID));
+        }
+        let bound = self
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == authenticated.agent_id)
+            .and_then(|agent| agent.user_id.as_deref());
+        if let Some(user_id) = bound {
+            let all_match = headers
+                .get_all(HEADER_ICY_USER_ID)
+                .iter()
+                .all(|v| v.to_str().is_ok_and(|s| s.trim() == user_id));
+            return if all_match {
+                Ok(Some(user_id.to_owned()))
+            } else {
+                Err(AuthError::SpoofedUserHeader)
+            };
+        }
+        if authenticated.trusted_harness {
+            return Ok(extract_valid_header(headers, HEADER_ICY_USER_ID));
+        }
+        Ok(None)
     }
 
     /// Scans EVERY configured `[agents.*]` entry using constant-time 32-byte digest comparison
@@ -529,6 +600,8 @@ mod tests {
                 parent: None,
                 watch_only: false,
                 read_tools: Vec::new(),
+                user_id: None,
+                team: None,
             },
         );
         map.insert(
@@ -541,6 +614,8 @@ mod tests {
                 parent: None,
                 watch_only: false,
                 read_tools: Vec::new(),
+                user_id: None,
+                team: None,
             },
         );
         map
@@ -613,6 +688,41 @@ mod tests {
             assert_eq!(err, AuthError::SpoofedAgentHeader);
             assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[test]
+    fn only_the_config_or_a_trusted_harness_names_the_user() {
+        let mut agents = sample_agents();
+        agents.get_mut("bob").unwrap().user_id = Some("owner@example.com".to_owned());
+        let mut harness = agents["alice"].clone();
+        harness.token_sha256 = sha256_token_hex("harness-token-secret-789");
+        harness.trusted_harness = true;
+        agents.insert("harness".to_owned(), harness);
+        let auth = AgentAuthenticator::from_config(&agents).expect("valid config");
+
+        let user = |token: &str, named: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            let bearer = format!("Bearer {token}");
+            headers.insert(http::header::AUTHORIZATION, bearer.parse().unwrap());
+            for name in named {
+                headers.append(HEADER_ICY_USER_ID, HeaderValue::from_static(name));
+            }
+            let agent = auth.authenticate(&headers, None, "default-agent").unwrap();
+            auth.resolve_user_id(&agent, &headers)
+        };
+        let owner = Some("owner@example.com".to_owned());
+
+        let bob = "bob-token-secret-456";
+        assert_eq!(user(bob, &[]), Ok(owner.clone()));
+        assert_eq!(user(bob, &["owner@example.com"]), Ok(owner.clone()));
+        for named in [&["fresh"][..], &[""], &["owner@example.com", "fresh"]] {
+            assert_eq!(user(bob, named), Err(AuthError::SpoofedUserHeader));
+        }
+        assert_eq!(user("alice-token-secret-123", &["fresh"]), Ok(None));
+        assert_eq!(
+            user("harness-token-secret-789", &["owner@example.com"]),
+            Ok(owner)
+        );
     }
 
     #[test]

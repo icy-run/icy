@@ -10,6 +10,9 @@
 //!    (`cedar-policy-symcc` + `cvc5`) proving `A(P_new) ⊆ A(π_0)` before returning a verified
 //!    [`CompiledPolicyBundle`] eligible for atomic swap into [`icy_pdp::PdpEngine`].
 
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use icy_approve::verify_policy_sync_frame;
 use icy_config::{
@@ -20,6 +23,34 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{LocalError, LocalResult};
+
+/// Remembers when the newest signed policy was issued, so an older one can't be applied over it.
+///
+/// Kept in memory only, like the live policies themselves: a restart goes back to `icy.toml`.
+#[derive(Debug, Default)]
+pub(crate) struct PolicySyncOrder {
+    newest: Mutex<Option<DateTime<Utc>>>,
+}
+
+impl PolicySyncOrder {
+    /// Records `issued_at`, or refuses it when a newer policy was already received.
+    ///
+    /// Call only after the frame's signature has been verified, and in the order frames arrive.
+    pub(crate) fn accept(&self, issued_at: DateTime<Utc>) -> LocalResult<()> {
+        let mut newest = self.newest.lock().map_err(|_| {
+            LocalError::Denied("PolicySync rejected: order lock poisoned".to_owned())
+        })?;
+        if let Some(previous) = *newest
+            && issued_at < previous
+        {
+            return Err(LocalError::Denied(format!(
+                "PolicySync rejected: issued_at {issued_at} is older than the last policy received ({previous})"
+            )));
+        }
+        *newest = Some(issued_at);
+        Ok(())
+    }
+}
 
 /// Strict schema for incremental `PolicySync` TOML patches (when `version` is omitted).
 #[derive(Debug, Deserialize)]
@@ -190,6 +221,7 @@ verdict = "allow"
             spend_exceeded: false,
             new_payee: false,
             temporal_triggered: false,
+            undeclared_text: false,
             agent_id: agent_id.to_owned(),
         }
     }

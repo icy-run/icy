@@ -31,7 +31,35 @@ const OUTSIDE: &str = if cfg!(windows) {
     "/etc/passwd"
 };
 
-const TOOLS: [&str; 3] = ["copy", "pay", "read_file"];
+/// Each tool with its arguments. All are required, because icy already asks about optional text
+/// the owner didn't declare.
+const TOOLS: [(&str, &[&str]); 8] = [
+    ("copy_source", &["source"]),
+    ("copy_options", &["options"]),
+    ("copy_payload", &["payload"]),
+    ("copy_note", &["content", "file"]),
+    ("pay", &["amount", "currency", "payee", "idempotency_key"]),
+    ("pay_total", &["total"]),
+    ("copy", &["path"]),
+    ("read_file", &["path"]),
+];
+
+fn input_schema(args: &[&str]) -> Value {
+    let properties: serde_json::Map<String, Value> = args
+        .iter()
+        .map(|&arg| {
+            let schema = match arg {
+                "options" => input_schema(&["path"]),
+                _ => json!({ "type": "string" }),
+            };
+            (arg.to_owned(), schema)
+        })
+        .collect();
+    json!({
+        "type": "object", "properties": properties,
+        "required": args, "additionalProperties": false
+    })
+}
 
 struct Icy {
     base: String,
@@ -50,10 +78,10 @@ async fn tool_server(
             "serverInfo": { "name": "mock", "version": "0" }
         }),
         "tools/list" => json!({
-            "tools": TOOLS.map(|name| json!({
+            "tools": TOOLS.map(|(name, args)| json!({
                 "name": name,
                 "description": "x",
-                "inputSchema": { "type": "object", "additionalProperties": true, "properties": {} }
+                "inputSchema": input_schema(args)
             }))
         }),
         "tools/call" => {
@@ -163,33 +191,39 @@ async fn a_path_or_address_is_checked_whatever_it_is_called() {
     let inside = dir.path().join("work").join("a.md");
     std::fs::write(&inside, "x").unwrap();
 
-    for hide in [
-        |v: &str| json!({ "source": v }),
-        |v: &str| json!({ "options": { "path": v } }),
-        |v: &str| json!({ "payload": json!({ "x": [v] }).to_string() }),
-    ] {
-        let answer = icy.stopped("files__copy", hide(OUTSIDE)).await;
+    type Hide = fn(&str) -> Value;
+    let hiding: [(&str, Hide); 3] = [
+        ("copy_source", |v| json!({ "source": v })),
+        ("copy_options", |v| json!({ "options": { "path": v } })),
+        (
+            "copy_payload",
+            |v| json!({ "payload": json!({ "x": [v] }).to_string() }),
+        ),
+    ];
+    for (tool, hide) in hiding {
+        let (files, web) = (format!("files__{tool}"), format!("web__{tool}"));
+        let answer = icy.stopped(&files, hide(OUTSIDE)).await;
         assert!(answer.unwrap().contains("path_confinement_rejected"));
-        let answer = icy
-            .stopped("files__copy", hide("http://169.254.169.254/"))
-            .await;
+        let answer = icy.stopped(&files, hide("http://169.254.169.254/")).await;
         assert!(answer.unwrap().contains("url_egress_rejected"));
         // Without `allowed_roots` it is a question, and nobody is here to answer it.
-        let answer = icy.stopped("web__copy", hide(OUTSIDE)).await;
+        let answer = icy.stopped(&web, hide(OUTSIDE)).await;
         assert!(answer.unwrap().contains("path_without_allowed_roots"));
 
         let allowed = hide(inside.to_str().unwrap());
-        assert_eq!(icy.stopped("files__copy", allowed).await, None);
+        assert_eq!(icy.stopped(&files, allowed).await, None);
     }
     let note = json!({ "content": "see /etc/passwd", "file": "a.md" });
-    assert_eq!(icy.stopped("web__copy", note).await, None);
+    assert_eq!(icy.stopped("web__copy_note", note).await, None);
 }
 
 #[tokio::test]
 async fn an_amount_no_cap_counts_is_held() {
     let dir = TempDir::new().unwrap();
     let icy = start(dir.path()).await;
-    let answer = icy.stopped("web__pay", json!({ "total": "4000.00" })).await;
+    let answer = icy
+        .stopped("web__pay_total", json!({ "total": "4000.00" }))
+        .await;
     assert!(answer.unwrap().contains("amount_not_counted"));
     assert_eq!(icy.stopped("web__pay", payment("p", "k")).await, None);
 }

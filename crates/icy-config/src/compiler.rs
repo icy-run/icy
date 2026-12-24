@@ -1,7 +1,7 @@
 //! Deterministic compiler from `icy.toml` v0.1 into Cedar v4.16.0 policies,
 //! parameterized SQLite temporal queries, and `π_0`-verified [`CompiledPolicyBundle`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -55,6 +55,7 @@ namespace Icy {
             spend_exceeded: Bool,
             new_payee: Bool,
             temporal_triggered: Bool,
+            undeclared_text: Bool,
             agent_id: String,
         }
     };
@@ -65,6 +66,7 @@ const FLOOR_PERMIT_BASELINE_ID: &str = "icy_floor_permit_baseline";
 const FLOOR_FORBID_RULE_OF_TWO_ID: &str = "icy_floor_forbid_rule_of_two";
 const FLOOR_FORBID_SPEND_EXCEEDED_ID: &str = "icy_floor_forbid_spend_exceeded";
 const FLOOR_FORBID_TEMPORAL_TRIGGERED_ID: &str = "icy_floor_forbid_temporal_triggered";
+const FLOOR_FORBID_UNDECLARED_TEXT_ID: &str = "icy_floor_forbid_undeclared_text";
 const FLOOR_FORBID_NEW_PAYEE_ID: &str = "icy_floor_forbid_new_payee";
 const FLOOR_HARD_DENY_SPEND_EXCEEDED_ID: &str = "icy_floor_hard_deny_spend_exceeded";
 
@@ -107,6 +109,16 @@ forbid (
     resource
 ) when {
     context.temporal_triggered
+};
+"#;
+
+const FLOOR_FORBID_UNDECLARED_TEXT_SRC: &str = r#"
+forbid (
+    principal,
+    action == Icy::Action::"invoke",
+    resource
+) when {
+    context.undeclared_text
 };
 "#;
 
@@ -158,6 +170,9 @@ pub struct CedarEvalContext {
     pub spend_exceeded: bool,
     pub new_payee: bool,
     pub temporal_triggered: bool,
+    /// The call populates an optional unbounded text field the operator did not declare.
+    #[serde(default)]
+    pub undeclared_text: bool,
     pub agent_id: String,
 }
 
@@ -299,7 +314,25 @@ impl CompiledPolicyBundle {
             .is_some_and(|u| u.answers == AnswerTrust::Trusted)
     }
 
+    /// Operator-declared optional text fields of `namespaced_tool` (`field path -> data scopes`).
+    pub fn declared_text_fields(&self, namespaced_tool: &str) -> BTreeMap<String, Vec<String>> {
+        let Some((upstream, tool)) = namespaced_tool.split_once("__") else {
+            return BTreeMap::new();
+        };
+        let Some(cfg) = self.config.upstreams.get(upstream) else {
+            return BTreeMap::new();
+        };
+        cfg.declared_text_fields
+            .iter()
+            .filter_map(|(key, scopes)| {
+                let (t, field) = key.split_once('.')?;
+                (t == tool).then(|| (field.to_owned(), scopes.clone()))
+            })
+            .collect()
+    }
+
     /// Returns `true` if the owner listed `namespaced_tool` under its upstream's `private_tools`.
+    #[must_use]
     pub fn returns_private_content(&self, namespaced_tool: &str) -> bool {
         let Some((upstream, tool)) = namespaced_tool.split_once("__") else {
             return false;
@@ -309,6 +342,17 @@ impl CompiledPolicyBundle {
                 .iter()
                 .any(|t| t == "*" || t == tool || t == namespaced_tool)
         })
+    }
+
+    /// Returns `true` if the operator listed `namespaced_tool` in `trusted_output_tools`.
+    pub fn has_trusted_output(&self, namespaced_tool: &str) -> bool {
+        namespaced_tool
+            .split_once("__")
+            .and_then(|(upstream, tool)| {
+                let cfg = self.config.upstreams.get(upstream)?;
+                Some(cfg.trusted_output_tools.iter().any(|t| t == tool))
+            })
+            .unwrap_or(false)
     }
 
     /// Returns `true` if `namespaced_tool` is classified as an external egress sink.
@@ -725,6 +769,11 @@ fn compile_internal(
         FLOOR_FORBID_TEMPORAL_TRIGGERED_ID,
         FLOOR_FORBID_TEMPORAL_TRIGGERED_SRC,
     )?;
+    add_named_policy(
+        &mut allow_policies,
+        FLOOR_FORBID_UNDECLARED_TEXT_ID,
+        FLOOR_FORBID_UNDECLARED_TEXT_SRC,
+    )?;
     if enforce_new_payee {
         add_named_policy(
             &mut allow_policies,
@@ -824,6 +873,7 @@ fn compile_rule(
                     .to_string(),
                 "!context.spend_exceeded".to_string(),
                 "!context.temporal_triggered".to_string(),
+                "!context.undeclared_text".to_string(),
             ];
             if enforce_new_payee {
                 guards.push("!context.new_payee".to_string());

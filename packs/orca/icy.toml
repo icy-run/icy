@@ -32,6 +32,8 @@ token_sha256 = "789c93c7b3d3e59e5028aeff1e54295d89798973e5a14095cbfe08fe3dcf2c41
 # Set `trusted_harness = true` ONLY if an outer verified `icy-harness` process
 # controls `X-Icy-Task` rotation outside the LLM's control.
 trusted_harness = false
+# Whose daily cap (`per_user_daily_max`) and known payees apply. The agent can't choose another.
+user_id = "owner"
 
 [spend_caps]
 currency = "USD"

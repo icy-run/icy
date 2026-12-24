@@ -785,6 +785,10 @@ impl CompiledSessionPolicy {
                 RestrictedExpression::new_bool(ctx.temporal_triggered),
             ),
             (
+                "undeclared_text".to_owned(),
+                RestrictedExpression::new_bool(ctx.undeclared_text),
+            ),
+            (
                 "agent_id".to_owned(),
                 RestrictedExpression::new_string(ctx.agent_id.clone()),
             ),
@@ -1024,6 +1028,7 @@ fn lower_validated_intent_pair(
     );
     guards.push("!context.spend_exceeded".to_owned());
     guards.push("!context.temporal_triggered".to_owned());
+    guards.push("!context.undeclared_text".to_owned());
 
     let permit_src = format!(
         "permit (\n    principal,\n    action == {CEDAR_INVOKE_ACTION},\n    resource\n) when {{\n    {}\n}};",

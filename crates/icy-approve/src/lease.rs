@@ -10,13 +10,15 @@
 //! - **Strict scope binding:** missing or empty `target_pattern` (`ToolAndTarget`) or `task_id`
 //!   (`Task`) never act as wildcards; `ToolAndTarget` requires at least one resolved path/URL
 //!   target and requires EVERY resolved target to match `target_pattern`.
+//! - **Amount binding:** a lease never covers a monetary call, and any other number in a later
+//!   call must stay at or below the value in the call the owner approved.
 //! - **Atomic consumption & bounded memory:** `remaining_uses` is decremented atomically under
 //!   the store mutex, exhausted/expired leases are evicted, and active capacity is strictly
 //!   bounded (default [`DEFAULT_MAX_LEASES`] = 4,096).
 //! - **Instant freeze revocation:** [`LeaseStore::revoke_for_freeze`] clears all affected leases
 //!   on `Global`, `Device`, `Agent`, or `Session` freezes.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
@@ -24,7 +26,9 @@ use icy_types::{
     ApprovalGrant, CanonicalCall, CanonicalPath, CanonicalUrl, FreezeScope, GrantScope, TaintState,
     split_canonical_root,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::ApproveError;
@@ -42,6 +46,14 @@ pub struct ApprovalLease {
     pub max_taint: TaintState,
     pub grant: ApprovalGrant,
     pub remaining_uses: Option<u32>,
+    /// Every number in the approved call, by JSON pointer. A later call must carry the same
+    /// fields, each at or below the approved value.
+    #[serde(default)]
+    pub numeric_ceilings: BTreeMap<String, Decimal>,
+    /// Hash of the approved arguments when the lease covers only that exact call, as for a tool
+    /// that runs commands.
+    #[serde(default)]
+    pub exact_args_sha256: Option<[u8; 32]>,
 }
 
 /// Summary returned when [`LeaseStore::try_consume_lease`] atomically matches and consumes a lease.
@@ -274,6 +286,40 @@ impl LeaseStore {
                 max_taint,
                 grant,
                 remaining_uses,
+                numeric_ceilings: BTreeMap::new(),
+                exact_args_sha256: None,
+            },
+            now,
+        )
+    }
+
+    /// Like [`Self::register_lease`], and also binds the lease to the numbers in `call`, the
+    /// call the owner saw. Approving `limit: 10` never covers `limit: 1000000`. With `exact_args`
+    /// the lease covers repeats of the approved arguments only: use it for tools that run commands.
+    pub fn register_lease_for_call(
+        &self,
+        call: &CanonicalCall,
+        exact_args: bool,
+        approved_by: impl Into<String>,
+        max_taint: TaintState,
+        grant: ApprovalGrant,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ApproveError> {
+        let numeric_ceilings = numeric_leaves(&call.canonical_args).ok_or_else(|| {
+            ApproveError::InvalidInput(
+                "approved call holds a number a lease cannot bound exactly".to_owned(),
+            )
+        })?;
+        self.insert(
+            ApprovalLease {
+                session_id: call.session_id.clone(),
+                agent_id: call.agent_id.clone(),
+                approved_by: approved_by.into(),
+                max_taint,
+                remaining_uses: grant.max_uses,
+                grant,
+                numeric_ceilings,
+                exact_args_sha256: exact_args.then_some(call.canonical_args_sha256),
             },
             now,
         )
@@ -367,6 +413,50 @@ impl LeaseStore {
     }
 }
 
+/// Collects every JSON number in `args` by pointer, or `None` if one is not exactly representable.
+fn numeric_leaves(args: &Value) -> Option<BTreeMap<String, Decimal>> {
+    fn walk(value: &Value, path: &str, out: &mut BTreeMap<String, Decimal>) -> Option<()> {
+        match value {
+            Value::Number(n) => {
+                out.insert(
+                    path.to_owned(),
+                    Decimal::from_str_exact(&n.to_string()).ok()?,
+                );
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}/{i}"), out)?;
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    walk(item, &format!("{path}/{key}"), out)?;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut out = BTreeMap::new();
+    walk(args, "", &mut out)?;
+    Some(out)
+}
+
+/// `true` when `call` carries exactly the approved numeric fields, none above its approved value.
+/// A dropped field fails too: removing `limit` usually means "everything". Negative values must
+/// be equal, since "below" is not "smaller" for them.
+fn within_numeric_ceilings(ceilings: &BTreeMap<String, Decimal>, call: &CanonicalCall) -> bool {
+    numeric_leaves(&call.canonical_args).is_some_and(|actual| {
+        actual.len() == ceilings.len()
+            && actual.iter().all(|(path, value)| {
+                ceilings
+                    .get(path)
+                    .is_some_and(|max| value == max || (!value.is_sign_negative() && value < max))
+            })
+    })
+}
+
 fn lease_matches(
     lease: &ApprovalLease,
     session_id: &str,
@@ -394,7 +484,20 @@ fn lease_matches(
         return false;
     }
 
-    // 3. Scope-specific binding checks (fail closed on missing parameters).
+    // 3. Commitment binding: every payment gets its own approval, and other numbers may not grow.
+    if call.money.is_some() || !within_numeric_ceilings(&lease.numeric_ceilings, call) {
+        return false;
+    }
+
+    if lease
+        .exact_args_sha256
+        .as_ref()
+        .is_some_and(|approved| *approved != call.canonical_args_sha256)
+    {
+        return false;
+    }
+
+    // 4. Scope-specific binding checks (fail closed on missing parameters).
     match lease.grant.scope {
         GrantScope::Tool | GrantScope::Session => true,
         GrantScope::Task => {

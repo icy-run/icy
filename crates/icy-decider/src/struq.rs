@@ -22,13 +22,14 @@ pub const ESCAPED_SENTINEL_TOKEN: &str = "[ESCAPED_SENTINEL]";
 /// Character threshold above which sliding-window chunking is activated.
 pub const MAX_SINGLE_PASS_CHARS: usize = 4_000;
 
-/// Character width of each overlapping sliding-window chunk.
-pub const CHUNK_SIZE_CHARS: usize = 1_000;
+/// Character width of each overlapping sliding-window chunk. The same as one unsplit call, because repeating the
+/// question for many short chunks costs a local model more time than reading longer ones.
+pub const CHUNK_SIZE_CHARS: usize = 4_000;
 
 /// Character overlap between consecutive chunks.
 pub const CHUNK_OVERLAP_CHARS: usize = 200;
 
-/// Character stride between consecutive chunk start offsets (`1000 - 200 = 800`).
+/// Character stride between consecutive chunk start offsets (`4000 - 200 = 3800`).
 pub const CHUNK_STRIDE_CHARS: usize = CHUNK_SIZE_CHARS - CHUNK_OVERLAP_CHARS;
 
 /// Head/tail snippet character budget used inside the redacted summary for long inputs.
@@ -101,7 +102,7 @@ pub enum ChunkKind {
     SinglePass,
     /// Redacted structural summary generated for payloads exceeding 4,000 chars.
     RedactedSummary,
-    /// Overlapping 1,000-char (200-char overlap) window over the escaped payload.
+    /// Overlapping 4,000-char (200-char overlap) window over the escaped payload.
     SlidingWindow {
         index: usize,
         start_char: usize,
@@ -430,7 +431,7 @@ pub fn prepare_struq(
         };
     }
 
-    // Input > 4,000 chars: redacted structural summary + overlapping 1,000-char chunks (200-char overlap).
+    // Input > 4,000 chars: redacted structural summary + overlapping 4,000-char chunks (200-char overlap).
     let head = utf8_prefix(&escaped_body, SUMMARY_SNIPPET_CHARS);
     let tail = utf8_suffix(&escaped_body, SUMMARY_SNIPPET_CHARS);
     let summary_text = format!(

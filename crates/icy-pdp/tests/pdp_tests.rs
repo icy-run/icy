@@ -1715,6 +1715,7 @@ verdict = "allow"
         spend_exceeded: false,
         new_payee: false,
         temporal_triggered: false,
+        undeclared_text: false,
         agent_id: "a".to_owned(),
     };
     for broken in [

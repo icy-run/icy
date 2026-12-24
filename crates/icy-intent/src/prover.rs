@@ -44,6 +44,7 @@ namespace Icy {
             spend_exceeded: Bool,
             new_payee: Bool,
             temporal_triggered: Bool,
+            undeclared_text: Bool,
             agent_id: String,
             target_path: String,
             target_domain: String,

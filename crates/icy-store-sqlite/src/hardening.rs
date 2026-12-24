@@ -261,6 +261,8 @@ impl SqliteStore {
 
     /// Transitions a [`StagedAction`] to a terminal status (`released`,
     /// `rejected_by_stale_state`, `rejected_by_user`, or `expired`).
+    ///
+    /// Only a pending action can move, so of two racing releases exactly one gets `true`.
     pub async fn update_staged_action_status(
         &self,
         stage_id: Uuid,
@@ -269,7 +271,8 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let updated_str = format_rfc3339_nanos(updated_at);
         let res = sqlx::query(
-            "UPDATE staged_actions SET status = ?1, updated_at = ?2 WHERE stage_id = ?3",
+            "UPDATE staged_actions SET status = ?1, updated_at = ?2 \
+             WHERE stage_id = ?3 AND status = 'pending'",
         )
         .bind(new_status.as_str())
         .bind(&updated_str)

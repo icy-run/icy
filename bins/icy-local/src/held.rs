@@ -177,13 +177,14 @@ pub(crate) async fn check_pass(
             "not sent: no such held action",
         )
     };
-    let record = store
-        .held_action(stage_id)
+    // The record is read second: if another call uses the yes in between, it says so.
+    let mut held = store
+        .get_staged_action(stage_id)
         .await
         .map_err(unavailable)?
         .ok_or_else(not_held)?;
-    let mut held = store
-        .get_staged_action(stage_id)
+    let record = store
+        .held_action(stage_id)
         .await
         .map_err(unavailable)?
         .ok_or_else(not_held)?;

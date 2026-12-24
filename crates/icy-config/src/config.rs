@@ -38,6 +38,21 @@ pub const DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS: u64 = 5;
 /// ensuring millisecond timestamps never overflow `i64`.
 pub const MAX_TEMPORAL_WINDOW_SECS: u64 = 365 * 86_400;
 
+/// Largest `[loop_brake].max_calls_per_tool`; higher values would amount to switching it off.
+const MAX_LOOP_BRAKE_CALLS: u32 = 1_000;
+
+/// Largest `[loop_brake].window_secs` (one hour).
+const MAX_LOOP_BRAKE_WINDOW_SECS: u64 = 3_600;
+
+/// Largest `[loop_brake].max_response_bytes`, and the most icy buffers from one upstream reply.
+pub const MAX_UPSTREAM_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest `[loop_brake].max_export_bytes` per window.
+const MAX_EXPORT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Largest `[loop_brake].max_export_rows` per window.
+const MAX_EXPORT_ROWS: u64 = 1_000_000;
+
 static UPSTREAM_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").expect("valid upstream regex"));
 
@@ -234,6 +249,12 @@ pub struct IcyConfig {
     /// Optional sliding-window temporal rules (`[[temporal_rules]]`) compiled to parameterized SQL.
     #[serde(default)]
     pub temporal_rules: Vec<TemporalRule>,
+    /// Per-tool Action Budget & Loop Brake (`[loop_brake]`), enforced even when omitted.
+    #[serde(default)]
+    pub loop_brake: LoopBrakeConfig,
+    /// Optional semantic decider (`[decider]`), off by default.
+    #[serde(default)]
+    pub decider: DeciderSettings,
     /// Optional `[sealed_handles]` secret sealing and allowlisted sink rehydration settings.
     #[serde(default)]
     pub sealed_handles: SealedHandlesConfig,
@@ -274,6 +295,14 @@ pub struct AgentAuthConfig {
     /// tools that change nothing: icy can't tell whether a tool server is honest about that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_tools: Vec<String>,
+    /// Person this agent acts for, used by `per_user_daily_max` and the known-payee check. When set,
+    /// a request naming anyone else is refused.
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// Agents with the same `team` share what they have read: once one of them holds labels, all of
+    /// them do. Set it for agents that pass work to each other.
+    #[serde(default)]
+    pub team: Option<String>,
 }
 
 impl AgentAuthConfig {
@@ -499,6 +528,15 @@ pub struct UpstreamConfig {
     /// Optional additive list of tool names on this upstream explicitly classified as mutating.
     #[serde(default)]
     pub mutating_tools: Vec<String>,
+    /// Optional text fields the operator accepts on this upstream, keyed `"tool.field"`, with the
+    /// data scopes each may carry. Populating any other optional unbounded text field asks first.
+    #[serde(default)]
+    pub declared_text_fields: BTreeMap<String, Vec<String>>,
+    /// Tools on this upstream whose output the operator trusts not to carry outside text (for
+    /// example a fixed "sent" receipt). Exact tool names only. To trust every tool on it, set
+    /// `answers` instead.
+    #[serde(default)]
+    pub trusted_output_tools: Vec<String>,
     /// Tools on this upstream whose answers hold private content, such as an inbox. `"*"` means
     /// all of them. Paths that look secret count as private without being listed.
     #[serde(default)]
@@ -518,6 +556,92 @@ pub enum AnswerTrust {
     Untrusted,
     /// Only the owner's own systems write the answer.
     Trusted,
+}
+
+/// How icy-local uses the semantic decider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeciderMode {
+    /// No model is contacted.
+    #[default]
+    Off,
+    /// Scores calls and records the result without changing any verdict.
+    Shadow,
+    /// Scores calls and may raise a verdict. It can never lower one.
+    Enforce,
+}
+
+/// `[decider]`: the semantic decider. Laya scores every call on this machine; unclear calls go to a
+/// second judge at `base_url`.
+///
+/// An unclear call sends its arguments, tool descriptions and recent untrusted tool output to
+/// `base_url`, so this needs `[sealed_handles] enabled = true` to replace secrets first. The
+/// judge's model is fixed in `icy-decider`. Read once when the gateway starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeciderSettings {
+    /// `"off"`, `"shadow"` or `"enforce"`.
+    pub mode: DeciderMode,
+    /// Address of `laya-serve` on this machine, such as `http://127.0.0.1:8000`.
+    pub laya_url: Option<String>,
+    /// Laya checkpoint to use, by the name `laya-serve` knows it.
+    pub laya_model: Option<String>,
+    /// Absolute path of the file that holds `laya-serve`'s `LAYA_API_KEY`, if it has one.
+    pub laya_key_file: Option<PathBuf>,
+    /// Second judge's address; `https://`, or `http://` on this machine only.
+    pub base_url: Option<String>,
+    /// Absolute path of the file that holds the second judge's API key. Never the key itself.
+    pub api_key_file: Option<PathBuf>,
+}
+
+/// `[loop_brake]`: per-tool Action Budget over a short sliding window, on by default.
+///
+/// Counts attempts (allowed or not) of one tool in one session. It limits actions only and has
+/// nothing to do with tokens or money.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoopBrakeConfig {
+    /// Attempts of the same tool allowed per session inside `window_secs`.
+    pub max_calls_per_tool: u32,
+    /// Sliding window in seconds.
+    pub window_secs: u64,
+    /// Verdict once the budget is exceeded (`"ask"` or `"deny"`).
+    pub verdict: Verdict,
+    /// Attempts allowed per agent inside `window_secs`, across every tool and session, so
+    /// opening new sessions or rotating tools does not reset the budget.
+    pub max_calls_per_agent: u32,
+    /// Refused attempts per agent inside `refused_window_secs` before every call escalates.
+    pub max_refused_per_agent: u32,
+    /// Refused attempts per agent inside `refused_window_secs` that freeze the agent.
+    pub freeze_after_refused: u32,
+    /// Sliding window for refused attempts, in seconds.
+    pub refused_window_secs: u64,
+    /// Largest single tool result handed to an agent, in bytes. Approval does not lift it.
+    pub max_response_bytes: u64,
+    /// Result bytes an agent may receive inside `export_window_secs` before approval is needed.
+    pub max_export_bytes: u64,
+    /// Result rows (as counted by icy) allowed inside `export_window_secs`.
+    pub max_export_rows: u64,
+    /// Sliding window for the two export ceilings, in seconds.
+    pub export_window_secs: u64,
+}
+
+impl Default for LoopBrakeConfig {
+    fn default() -> Self {
+        Self {
+            max_calls_per_tool: 30,
+            window_secs: 60,
+            verdict: Verdict::Ask,
+            max_calls_per_agent: 120,
+            max_refused_per_agent: 20,
+            freeze_after_refused: 100,
+            refused_window_secs: 600,
+            max_response_bytes: 8 * 1024 * 1024,
+            max_export_bytes: 32 * 1024 * 1024,
+            max_export_rows: 50_000,
+            export_window_secs: 600,
+        }
+    }
 }
 
 /// `[spend_caps]` configuration section with exact base-10 `Decimal` caps and ISO-4217 currency.
@@ -798,6 +922,8 @@ impl IcyConfig {
         self.validate_spend_caps()?;
         self.validate_rules()?;
         self.validate_temporal_rules()?;
+        self.validate_loop_brake()?;
+        self.validate_decider()?;
         self.validate_sealed_handles()?;
         self.validate_telemetry()?;
 
@@ -1084,6 +1210,28 @@ impl IcyConfig {
                 }
             }
 
+            for key in upstream.declared_text_fields.keys() {
+                let valid = key.split_once('.').is_some_and(|(tool, field)| {
+                    TOOL_PART_RE.is_match(tool)
+                        && !field.is_empty()
+                        && !field.contains('*')
+                        && !field.chars().any(char::is_control)
+                });
+                if !valid {
+                    return Err(ConfigError::Validation(format!(
+                        "upstreams.{name}.declared_text_fields key '{key}' must be '<tool>.<field>' without wildcards"
+                    )));
+                }
+            }
+
+            for tool in &upstream.trusted_output_tools {
+                if !TOOL_PART_RE.is_match(tool) {
+                    return Err(ConfigError::Validation(format!(
+                        "upstreams.{name}.trusted_output_tools entry '{tool}' must be an exact tool name without wildcards"
+                    )));
+                }
+            }
+
             for tool in upstream
                 .egress_tools
                 .iter()
@@ -1104,6 +1252,7 @@ impl IcyConfig {
     }
 
     fn validate_agents(&self) -> Result<(), ConfigError> {
+        let mut teams: BTreeMap<&str, u32> = BTreeMap::new();
         for (agent_id, auth) in &self.agents {
             if agent_id == "*" || agent_id.is_empty() || !AGENT_ID_RE.is_match(agent_id) {
                 return Err(ConfigError::Validation(format!(
@@ -1113,6 +1262,13 @@ impl IcyConfig {
             decode_hex32_lower(&auth.token_sha256).map_err(|msg| {
                 ConfigError::Validation(format!("agents.{agent_id}.token_sha256: {msg}"))
             })?;
+            if let Some(user_id) = &auth.user_id
+                && !AGENT_ID_RE.is_match(user_id)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "agents.{agent_id}.user_id '{user_id}' must match ^[a-zA-Z0-9][a-zA-Z0-9._:@/-]*$"
+                )));
+            }
             if let Some(upstreams) = &auth.allowed_upstreams {
                 for upstream in upstreams {
                     if !UPSTREAM_NAME_RE.is_match(upstream) {
@@ -1126,6 +1282,25 @@ impl IcyConfig {
                 self.validate_read_tool(agent_id, tool)?;
             }
             self.validate_agent_parents(agent_id)?;
+            if let Some(team) = &auth.team {
+                if !AGENT_ID_RE.is_match(team) {
+                    return Err(ConfigError::Validation(format!(
+                        "agents.{agent_id}.team '{team}' must match ^[a-zA-Z0-9][a-zA-Z0-9._:@/-]*$"
+                    )));
+                }
+                if auth.trusted_harness {
+                    return Err(ConfigError::Validation(format!(
+                        "agents.{agent_id}: a trusted_harness starts each session clean, so it can't share labels with team '{team}'"
+                    )));
+                }
+                *teams.entry(team).or_default() += 1;
+            }
+        }
+        // A team of one is most likely a misspelled name.
+        if let Some((team, _)) = teams.iter().find(|(_, members)| **members == 1) {
+            return Err(ConfigError::Validation(format!(
+                "team '{team}' has only one agent; give every agent in it the same team name"
+            )));
         }
         Ok(())
     }
@@ -1319,6 +1494,105 @@ impl IcyConfig {
         Ok(())
     }
 
+    fn validate_decider(&self) -> Result<(), ConfigError> {
+        let cfg = &self.decider;
+        if cfg.mode == DeciderMode::Off {
+            return Ok(());
+        }
+        let fail = |msg: &str| Err(ConfigError::Validation(format!("decider.{msg}")));
+        let on_this_machine = ["http://127.0.0.1:", "http://[::1]:"];
+        if !cfg.laya_url.as_ref().is_some_and(|url| {
+            on_this_machine.iter().any(|p| url.starts_with(p)) && !url.contains('@')
+        }) {
+            return fail("laya_url must be http://127.0.0.1:<port> unless mode is 'off'");
+        }
+        if cfg.laya_model.as_ref().is_none_or(|m| m.trim().is_empty()) {
+            return fail("laya_model is required unless mode is 'off'");
+        }
+        if cfg.laya_key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return fail("laya_key_file must be an absolute path");
+        }
+        let Some(url) = &cfg.base_url else {
+            return fail("base_url is required unless mode is 'off'");
+        };
+        let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
+        if url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+            || !(url.starts_with("https://") || local.iter().any(|p| url.starts_with(p)))
+        {
+            return fail("base_url must be https://, or http:// on this machine, without a login");
+        }
+        if !cfg.api_key_file.as_ref().is_some_and(|p| p.is_absolute()) {
+            return fail("api_key_file must be an absolute path unless mode is 'off'");
+        }
+        if !self.sealed_handles.enabled {
+            return fail(
+                "mode needs [sealed_handles] enabled = true, so detected secrets are replaced first",
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_loop_brake(&self) -> Result<(), ConfigError> {
+        let cfg = &self.loop_brake;
+        if cfg.max_calls_per_tool == 0 || cfg.max_calls_per_tool > MAX_LOOP_BRAKE_CALLS {
+            return Err(ConfigError::Validation(format!(
+                "loop_brake.max_calls_per_tool must be within 1..={MAX_LOOP_BRAKE_CALLS}"
+            )));
+        }
+        if cfg.window_secs == 0 || cfg.window_secs > MAX_LOOP_BRAKE_WINDOW_SECS {
+            return Err(ConfigError::Validation(format!(
+                "loop_brake.window_secs must be within 1..={MAX_LOOP_BRAKE_WINDOW_SECS}"
+            )));
+        }
+        let ranges = [
+            (
+                "max_calls_per_agent",
+                u64::from(cfg.max_calls_per_agent),
+                10_000,
+            ),
+            (
+                "max_refused_per_agent",
+                u64::from(cfg.max_refused_per_agent),
+                1_000,
+            ),
+            (
+                "freeze_after_refused",
+                u64::from(cfg.freeze_after_refused),
+                1_000,
+            ),
+            ("refused_window_secs", cfg.refused_window_secs, 86_400),
+            (
+                "max_response_bytes",
+                cfg.max_response_bytes,
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            ),
+            ("max_export_bytes", cfg.max_export_bytes, MAX_EXPORT_BYTES),
+            ("max_export_rows", cfg.max_export_rows, MAX_EXPORT_ROWS),
+            ("export_window_secs", cfg.export_window_secs, 86_400),
+        ];
+        for (name, value, max) in ranges {
+            if value == 0 || value > max {
+                return Err(ConfigError::Validation(format!(
+                    "loop_brake.{name} must be within 1..={max}"
+                )));
+            }
+        }
+        if cfg.freeze_after_refused < cfg.max_refused_per_agent {
+            return Err(ConfigError::Validation(
+                "loop_brake.freeze_after_refused must be at least max_refused_per_agent"
+                    .to_string(),
+            ));
+        }
+        if cfg.verdict == Verdict::Allow {
+            return Err(ConfigError::Validation(
+                "loop_brake.verdict must be 'ask' or 'deny', never 'allow'".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_temporal_rules(&self) -> Result<(), ConfigError> {
         let mut seen_names = BTreeSet::new();
 
@@ -1491,6 +1765,77 @@ fn validate_redact_field_spec(spec: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Program names that can start any other program, so a tool named after one runs commands.
+const COMMAND_PROGRAM_TOOLS: &[&str] = &[
+    "bun",
+    "cargo",
+    "deno",
+    "docker",
+    "git",
+    "make",
+    "node",
+    "npm",
+    "npx",
+    "osascript",
+    "perl",
+    "pip",
+    "pnpm",
+    "python",
+    "python3",
+    "ruby",
+    "ssh",
+    "uv",
+    "uvx",
+    "yarn",
+];
+
+/// Upstreams whose every tool runs commands or code.
+const COMMAND_UPSTREAMS: &[&str] = &[
+    "shell",
+    "sh",
+    "bash",
+    "zsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "exec",
+    "terminal",
+    "process",
+    "python",
+    "node",
+];
+
+/// Argument names that carry a command line or source code.
+const COMMAND_ARGUMENTS: &[&str] = &["argv", "cmd", "code", "command", "commands", "script"];
+
+/// Whether a call can run an arbitrary command: by its server, its tool name or its arguments.
+/// Two such calls to one tool can do entirely different things, so approving one says nothing
+/// about the next.
+#[must_use]
+pub fn runs_commands(namespaced_tool: &str, args: &serde_json::Value) -> bool {
+    let name = namespaced_tool.to_ascii_lowercase();
+    let (upstream, tool) = name.split_once("__").unwrap_or(("", name.as_str()));
+    is_shell_tool(&name)
+        || is_shell_tool(tool)
+        || COMMAND_UPSTREAMS.contains(&upstream)
+        || COMMAND_PROGRAM_TOOLS.contains(&tool)
+        || args.as_object().is_some_and(|args| {
+            args.keys()
+                .any(|key| COMMAND_ARGUMENTS.contains(&key.to_ascii_lowercase().as_str()))
+        })
+}
+
+/// `tool_lc` must be lowercase.
+fn is_shell_tool(tool_lc: &str) -> bool {
+    FORBIDDEN_SHELL_EXACT_TOOLS.contains(&tool_lc)
+        || FORBIDDEN_SHELL_TOOL_PREFIXES
+            .iter()
+            .any(|prefix| tool_lc.starts_with(prefix))
+        || FORBIDDEN_SHELL_TOOL_SUFFIXES
+            .iter()
+            .any(|suffix| tool_lc.ends_with(suffix))
+}
+
 fn validate_sealed_sink_tool(tool: &str) -> Result<(), ConfigError> {
     if tool.is_empty() || tool.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(ConfigError::Validation(format!(
@@ -1589,17 +1934,6 @@ pub(crate) fn validate_agent_pattern(agent: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Whether a lowercase tool name is a shell or runs commands.
-fn is_shell_tool(tool_lc: &str) -> bool {
-    FORBIDDEN_SHELL_EXACT_TOOLS.contains(&tool_lc)
-        || FORBIDDEN_SHELL_TOOL_PREFIXES
-            .iter()
-            .any(|prefix| tool_lc.starts_with(prefix))
-        || FORBIDDEN_SHELL_TOOL_SUFFIXES
-            .iter()
-            .any(|suffix| tool_lc.ends_with(suffix))
 }
 
 /// Parsed form of a validated tool pattern from `icy.toml`.

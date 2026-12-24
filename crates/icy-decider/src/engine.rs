@@ -140,6 +140,14 @@ pub struct DeciderOutcome {
     pub degraded_reason: Option<String>,
 }
 
+/// What a failed fast score or second judge means for one call.
+struct Degraded {
+    verdict: Verdict,
+    circuit_breaker_open: bool,
+    pause: bool,
+    reason: String,
+}
+
 /// Pure monotone lattice composition helper guaranteed never to downgrade `ring0` or `pdp`.
 #[inline]
 #[must_use]
@@ -279,35 +287,52 @@ impl DeciderEngine {
         )
         .await;
 
-        let cascade = match cascade_res {
-            Ok(result) => {
-                let mut breaker = self
-                    .breaker
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                breaker.record_success();
-                result
-            }
-            Err(err) => {
-                let is_budget_exceeded = matches!(err, ProviderError::BudgetExceeded { .. });
-                let (trip_info, decider_verdict) = {
-                    let mut breaker = self
-                        .breaker
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let info = breaker.record_failure();
+        // Either tier failing counts toward the circuit breaker, but a judge failure keeps the
+        // fast score.
+        let failure = match &cascade_res {
+            Ok(result) => result
+                .judge_failure
+                .as_ref()
+                .map(|f| (f.message.clone(), f.budget_exceeded)),
+            Err(err) => Some((
+                err.to_string(),
+                matches!(err, ProviderError::BudgetExceeded { .. }),
+            )),
+        };
+        let degraded = {
+            let mut breaker = self
+                .breaker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match failure {
+                None => {
+                    breaker.record_success();
+                    None
+                }
+                Some((reason, budget_exceeded)) => {
+                    let trip_info = breaker.record_failure();
                     // Budget hard-abort MUST always fail closed to at least Ask.
-                    let dv = if is_budget_exceeded {
+                    let verdict = if budget_exceeded {
                         self.config.breaker.fail_closed_verdict.max(Verdict::Ask)
                     } else {
                         breaker.config().degraded_decider_verdict()
                     };
-                    (info, dv)
-                };
+                    Some(Degraded {
+                        verdict,
+                        circuit_breaker_open: trip_info.is_open,
+                        pause: trip_info.session_pause_recommended || budget_exceeded,
+                        reason,
+                    })
+                }
+            }
+        };
 
-                let final_verdict = local_verdict.compose(decider_verdict);
+        let cascade = match (cascade_res, &degraded) {
+            (Ok(result), _) => result,
+            (Err(err), degraded) => {
+                let decider_verdict = degraded.as_ref().map_or(Verdict::Ask, |d| d.verdict);
                 return DeciderOutcome {
-                    final_verdict,
+                    final_verdict: local_verdict.compose(decider_verdict),
                     local_verdict,
                     decider_verdict,
                     jev_probs: None,
@@ -319,15 +344,17 @@ impl DeciderEngine {
                     cusum_escalated: false,
                     cusum_triggered_families: Vec::new(),
                     cusum_scores: self.session_cusum_snapshot(&input.session_id),
-                    circuit_breaker_open: trip_info.is_open,
-                    session_pause_recommended: trip_info.session_pause_recommended
-                        || is_budget_exceeded,
+                    circuit_breaker_open: degraded.as_ref().is_some_and(|d| d.circuit_breaker_open),
+                    session_pause_recommended: degraded.as_ref().is_some_and(|d| d.pause),
                     provider_name,
                     calibration_source,
                     degraded_reason: Some(err.to_string()),
                 };
             }
         };
+        let cascade_verdict = degraded
+            .as_ref()
+            .map_or(cascade.verdict, |d| cascade.verdict.compose(d.verdict));
 
         // Update per-session CUSUM drift accumulators.
         let cusum_update = {
@@ -350,7 +377,8 @@ impl DeciderEngine {
                     update.scores,
                 ),
                 Err(err) => {
-                    let decider_verdict = self.config.breaker.fail_closed_verdict.max(Verdict::Ask);
+                    let decider_verdict = cascade_verdict
+                        .compose(self.config.breaker.fail_closed_verdict.max(Verdict::Ask));
                     let final_verdict = local_verdict.compose(decider_verdict);
                     return DeciderOutcome {
                         final_verdict,
@@ -365,8 +393,10 @@ impl DeciderEngine {
                         cusum_escalated: false,
                         cusum_triggered_families: Vec::new(),
                         cusum_scores: self.session_cusum_snapshot(&input.session_id),
-                        circuit_breaker_open: false,
-                        session_pause_recommended: false,
+                        circuit_breaker_open: degraded
+                            .as_ref()
+                            .is_some_and(|d| d.circuit_breaker_open),
+                        session_pause_recommended: degraded.as_ref().is_some_and(|d| d.pause),
                         provider_name,
                         calibration_source,
                         degraded_reason: Some(format!("CUSUM observation failed closed: {err}")),
@@ -374,11 +404,11 @@ impl DeciderEngine {
                 }
             };
 
-        let decider_verdict = cascade.verdict.compose(cusum_verdict);
+        let decider_verdict = cascade_verdict.compose(cusum_verdict);
         let final_verdict = compose_monotone_verdict(
             input.ring0_verdict,
             input.pdp_verdict,
-            cascade.verdict,
+            cascade_verdict,
             cusum_verdict,
         );
         debug_assert!(final_verdict >= local_verdict);
@@ -396,11 +426,11 @@ impl DeciderEngine {
             cusum_escalated,
             cusum_triggered_families,
             cusum_scores,
-            circuit_breaker_open: false,
-            session_pause_recommended: false,
+            circuit_breaker_open: degraded.as_ref().is_some_and(|d| d.circuit_breaker_open),
+            session_pause_recommended: degraded.as_ref().is_some_and(|d| d.pause),
             provider_name,
             calibration_source,
-            degraded_reason: None,
+            degraded_reason: degraded.map(|d| d.reason),
         }
     }
 

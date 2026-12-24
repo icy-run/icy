@@ -421,6 +421,8 @@ impl StaticToolSchema {
             spend_caps: None,
             rules: Vec::new(),
             temporal_rules: Vec::new(),
+            loop_brake: Default::default(),
+            decider: Default::default(),
             sealed_handles: Default::default(),
             canary_tokens: Default::default(),
             telemetry: Default::default(),

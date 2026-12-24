@@ -815,3 +815,46 @@ fn audit_regressions_canary_wrapped_base64_after_eq_and_long_word_prefix() {
         );
     }
 }
+
+#[test]
+fn hidden_credentials_say_what_they_were_and_nothing_else_disappears() {
+    let shown = |text: &str| SealedVault::hide_credentials(text).unwrap_or_else(|| text.to_owned());
+    assert_eq!(
+        shown("pay with 4111 1111 1111 1111, ssn 123-45-6789, tell bob@example.com"),
+        "pay with [hidden credit card, 19 characters], ssn [hidden ssn, 11 characters], tell bob@example.com"
+    );
+    assert_eq!(SealedVault::hide_credentials("rm -rf /srv/data"), None);
+
+    let line = "A".repeat(64);
+    let key =
+        format!("-----BEGIN PRIVATE KEY-----\n{line}\n{line}\nQUJD=\n-----END PRIVATE KEY-----");
+    assert_eq!(
+        shown(&format!("a {key} b")),
+        format!("a [hidden private key, {} characters] b", key.len())
+    );
+    // Text that isn't part of a key stays visible between the markers.
+    let trick = "-----BEGIN PRIVATE KEY-----\nrm -rf /srv/data\n-----END PRIVATE KEY-----";
+    assert!(shown(trick).contains("rm -rf /srv/data"));
+
+    let mut args = json!({ "sk-aaaaaaaaaaaaaaaa": 1, "sk-bbbbbbbbbbbbbbbb": 2 });
+    assert!(SealedVault::hide_credentials_in_json(&mut args));
+    assert_eq!(args.as_object().expect("object").len(), 2);
+    assert!(!args.to_string().contains("sk-"));
+}
+
+#[test]
+fn sealing_covers_object_keys_and_cut_off_private_keys() {
+    let vault = SealedVault::new();
+    let key = "sk-synthetic1234567890abcdef";
+    let mut output = json!({ "keys": { key: true } });
+    assert_eq!(vault.seal_json_value("s", &mut output).len(), 1);
+    assert_eq!(
+        output,
+        json!({ "keys": { "{{ICY_REF:api_key_01}}": true } })
+    );
+
+    let line = "A".repeat(64);
+    let cut_off = format!("-----BEGIN PRIVATE KEY-----\n{line}\n{line}\nthen some notes");
+    let (sealed, _) = vault.seal_output("s", &cut_off);
+    assert_eq!(sealed, "{{ICY_REF:private_key_01}}\nthen some notes");
+}

@@ -303,9 +303,12 @@ pub async fn run_selftest_suite(output_path: Option<&Path>) -> LocalResult<Relea
     // 8. Combined `icy-canon` + `icy-pdp` hot-path latency benchmark (100 iterations).
     let mut latencies_us: Vec<u64> = Vec::with_capacity(100);
     for idx in 0..100usize {
+        // The built-in loop brake is per session and tool, so the benchmark is spread over
+        // sessions that each stay under it. The brake itself stays on.
+        let session = format!("sess-selftest-bench-{}", idx / 20);
         let start = Instant::now();
         let req = build_canon_req(
-            "sess-selftest-bench",
+            &session,
             "selftest-agent",
             "files",
             "read_file",

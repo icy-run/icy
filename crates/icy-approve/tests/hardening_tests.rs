@@ -342,6 +342,8 @@ fn lease_auth_policy_matrix_enforced_in_validator_store_and_controller() {
                 max_taint: TaintState::clean(),
                 grant: sample_grant(auth, now),
                 remaining_uses: Some(3),
+                numeric_ceilings: Default::default(),
+                exact_args_sha256: None,
             };
             let insert_res = store.insert(lease, now);
             let register_res = store.register_lease(

@@ -92,6 +92,7 @@ fn clean_ctx(agent_id: &str) -> CedarEvalContext {
         spend_exceeded: false,
         new_payee: false,
         temporal_triggered: false,
+        undeclared_text: false,
         agent_id: agent_id.to_string(),
     }
 }
@@ -2319,5 +2320,72 @@ read_tools = ["{tool}"]
     ] {
         let err = check(tool).expect_err(tool);
         assert!(err.contains(why), "{tool}: {err}");
+    }
+}
+
+#[test]
+fn command_running_tools_are_recognised_by_server_name_and_arguments() {
+    let none = serde_json::json!({});
+    for tool in [
+        "shell__exec",
+        "Bash",
+        "ci__npm",
+        "python__anything",
+        "box__run_command",
+    ] {
+        assert!(icy_config::runs_commands(tool, &none), "{tool}");
+    }
+    let command = serde_json::json!({ "Command": "ls" });
+    assert!(icy_config::runs_commands("ops__job", &command));
+    let path = serde_json::json!({ "path": "/a" });
+    for tool in ["files__read_file", "git__status", "gmail__send"] {
+        assert!(!icy_config::runs_commands(tool, &path), "{tool}");
+    }
+}
+
+#[test]
+fn an_agent_can_be_tied_to_one_user() {
+    let toml = |user: &str| {
+        format!(
+            "version = 1\n[agents.worker]\ntoken_sha256 = \"{}\"\nuser_id = \"{user}\"\n",
+            "0".repeat(64)
+        )
+    };
+    let cfg = parse_config(&toml("owner@example.com")).expect("valid user_id");
+    assert_eq!(
+        cfg.agents["worker"].user_id.as_deref(),
+        Some("owner@example.com")
+    );
+    for bad in ["", "*", " owner"] {
+        assert!(parse_config(&toml(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn agent_teams_need_two_agents_and_no_harness() {
+    let toml = |worker: &str, helper: &str| {
+        format!(
+            "version = 1\n[agents.worker]\ntoken_sha256 = \"{}\"\n{worker}\n\
+             [agents.helper]\ntoken_sha256 = \"{}\"\n{helper}\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        )
+    };
+    let team = "team = \"inbox\"";
+    let cfg = parse_config(&toml(team, team)).expect("a team of two");
+    assert_eq!(cfg.agents["helper"].team.as_deref(), Some("inbox"));
+
+    for (worker, helper, why) in [
+        (team, "team = \"inbix\"", "only one agent"),
+        (team, "", "only one agent"),
+        ("team = \"a b\"", "team = \"a b\"", "must match"),
+        (
+            team,
+            "team = \"inbox\"\ntrusted_harness = true",
+            "trusted_harness",
+        ),
+    ] {
+        let err = parse_config(&toml(worker, helper)).expect_err(why);
+        assert!(err.to_string().contains(why), "{err}");
     }
 }

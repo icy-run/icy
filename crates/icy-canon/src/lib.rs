@@ -14,6 +14,7 @@
 pub mod confinement;
 pub mod fs;
 pub mod fs_exec;
+pub mod manifest;
 pub mod mcp;
 pub mod money;
 pub mod scope;
@@ -38,6 +39,10 @@ pub use crate::confinement::{
 pub use crate::fs::{AllowedRoot, FsConfinement, ResolvedPathHandle, validate_leaf_name};
 pub use crate::fs_exec::{
     ConfinedFileExecutor, ConfinedReadFile, ConfinedWriteFile, DEFAULT_MAX_READ_BYTES,
+};
+pub use crate::manifest::{
+    MAX_BOUNDED_TEXT_CHARS, ToolManifestAnnotation, annotate_tool_manifest,
+    undeclared_optional_text,
 };
 pub use crate::mcp::{
     JsonRpcId, JsonRpcRequestEnvelope, McpCallMeta, McpToolCallParams, PinVerification,
@@ -304,6 +309,26 @@ impl Ring0Canonicalizer {
             .write()
             .map_err(|_| CanonError::InvalidConfig("tool_pins lock poisoned".to_owned()))?;
         guard.refresh_pin(def, now)
+    }
+
+    /// Lists optional unbounded text fields that `args` populates on the PINNED schema of
+    /// `namespaced_tool` without an operator declaration in `declared`.
+    ///
+    /// Returns an empty list for unpinned tools, which already escalate as `tool_unpinned`.
+    pub fn undeclared_text_fields(
+        &self,
+        namespaced_tool: &str,
+        args: &serde_json::Value,
+        declared: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<Vec<String>, CanonError> {
+        let guard = self
+            .tool_pins
+            .read()
+            .map_err(|_| CanonError::InvalidConfig("tool_pins lock poisoned".to_owned()))?;
+        Ok(guard
+            .get(namespaced_tool)
+            .map(|pin| undeclared_optional_text(&pin.definition.input_schema, args, declared))
+            .unwrap_or_default())
     }
 
     /// Marks `payee` as owner-approved in the internal [`SpendWindowTracker`].

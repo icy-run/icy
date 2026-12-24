@@ -54,7 +54,7 @@ pub struct JudgeVerdict {
 }
 
 /// Errors returned by a [`ModelProvider`] implementation (all fail closed upstream).
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ProviderError {
     #[error("provider timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },
@@ -78,6 +78,20 @@ pub trait ModelProvider: Send + Sync {
 
     /// Fast first-tier risk probability scorer.
     async fn score_fast(&self, req: &FastScoreRequest) -> Result<FastScore, ProviderError>;
+
+    /// Scores several inputs for one call, returning one score per input in the same order.
+    ///
+    /// The default asks one at a time and stops at the first failure.
+    async fn score_fast_batch(
+        &self,
+        reqs: &[FastScoreRequest],
+    ) -> Result<Vec<FastScore>, ProviderError> {
+        let mut scores = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            scores.push(self.score_fast(req).await?);
+        }
+        Ok(scores)
+    }
 
     /// Escalated second-tier judge invoked only within the uncertainty band.
     async fn judge_second(&self, req: &JudgeRequest) -> Result<JudgeVerdict, ProviderError>;

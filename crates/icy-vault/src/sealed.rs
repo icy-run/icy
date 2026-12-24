@@ -222,9 +222,19 @@ static HANDLE_RE: LazyLock<Regex> =
 
 static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+        // With no end marker, as in cut-off output, take the lines that look like the key.
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:(?:\s|\\[nr])+[A-Za-z0-9+/=]{20,})*)",
     )
     .expect("valid private_key regex")
+});
+
+/// Like [`PRIVATE_KEY_RE`], but only over lines that can be part of a key. An approval must not hide
+/// other text just because it sits between the markers.
+static SHOWN_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\s|\\[nr])+[A-Za-z0-9+/=]{40,})*(?:(?:(?:\s|\\[nr])+[A-Za-z0-9+/=]{1,76})?(?:\s|\\[nr])*-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+    )
+    .expect("valid shown private_key regex")
 });
 
 static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -363,7 +373,95 @@ impl SealedVault {
         (output, sealed_handles)
     }
 
-    /// Recursively seals all string values inside a structured JSON value (such as an MCP
+    /// Hides credentials, card numbers and SSNs in text the owner reads before deciding, and says
+    /// what was hidden. Returns `None` when there is nothing to hide.
+    ///
+    /// Email addresses stay: the owner has to see who a message goes to. Nothing is stored, so
+    /// unlike [`Self::seal_output`] this can't be turned back into the secret, and it covers every
+    /// kind whatever the vault is set to seal.
+    #[must_use]
+    pub fn hide_credentials(text: &str) -> Option<String> {
+        let mut spans: Vec<MatchSpan> = Vec::new();
+        for &kind in SecretKind::all() {
+            if kind == SecretKind::Email {
+                continue;
+            }
+            let found = if kind == SecretKind::PrivateKey {
+                SHOWN_PRIVATE_KEY_RE
+                    .find_iter(text)
+                    .map(|m| (m.start(), m.end()))
+                    .collect()
+            } else {
+                find_matches_for_kind(kind, text)
+            };
+            for (start, end) in found {
+                if !spans
+                    .iter()
+                    .any(|s| spans_overlap(start, end, s.start, s.end))
+                {
+                    spans.push(MatchSpan { start, end, kind });
+                }
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for span in spans {
+            out.push_str(&text[cursor..span.start]);
+            let length = text[span.start..span.end].chars().count();
+            let kind = span.kind.as_str().replace('_', " ");
+            out.push_str(&format!("[hidden {kind}, {length} characters]"));
+            cursor = span.end;
+        }
+        out.push_str(&text[cursor..]);
+        Some(out)
+    }
+
+    /// [`Self::hide_credentials`] for every string and object key in `value`. Returns whether
+    /// anything changed.
+    pub fn hide_credentials_in_json(value: &mut Value) -> bool {
+        match value {
+            Value::String(s) => match Self::hide_credentials(s) {
+                Some(hidden) => {
+                    *s = hidden;
+                    true
+                }
+                None => false,
+            },
+            Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= Self::hide_credentials_in_json(item);
+                }
+                changed
+            }
+            Value::Object(map) => {
+                let mut changed = false;
+                for (key, mut child) in std::mem::take(map) {
+                    changed |= Self::hide_credentials_in_json(&mut child);
+                    let mut name = match Self::hide_credentials(&key) {
+                        Some(hidden) => {
+                            changed = true;
+                            hidden
+                        }
+                        None => key,
+                    };
+                    // Two hidden names can look the same, and neither value may go missing.
+                    while map.contains_key(&name) {
+                        name.push('\'');
+                    }
+                    map.insert(name, child);
+                }
+                changed
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+
+    /// Recursively seals all string values and object keys inside a structured JSON value (such as an MCP
     /// `tool_result`), returning the distinct [`SealedHandle`]s produced in order of appearance.
     pub fn seal_json_value(&self, session_id: &str, value: &mut Value) -> Vec<SealedHandle> {
         let mut all_handles = Vec::new();
@@ -397,8 +495,15 @@ impl SealedVault {
                 }
             }
             Value::Object(map) => {
-                for v in map.values_mut() {
-                    self.seal_json_recursive(session_id, v, out, seen);
+                for (key, mut v) in std::mem::take(map) {
+                    self.seal_json_recursive(session_id, &mut v, out, seen);
+                    let (name, handles) = self.seal_output(session_id, &key);
+                    for h in handles {
+                        if seen.insert(h.handle.clone()) {
+                            out.push(h);
+                        }
+                    }
+                    map.insert(name, v);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}

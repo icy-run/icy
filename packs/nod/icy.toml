@@ -31,6 +31,8 @@ enabled = false
 token_sha256 = "305fddac8d299caaff6c399076ec8aaffe2d6a00486a3be6828da7a61ba5bd53"
 # Fail-closed: untrusted automation caller cannot rotate `X-Icy-Task`.
 trusted_harness = false
+# Whose daily cap (`per_user_daily_max`) and known payees apply. The agent can't choose another.
+user_id = "owner"
 
 [spend_caps]
 currency = "USD"

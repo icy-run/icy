@@ -30,6 +30,8 @@ enabled = false
 token_sha256 = "724b13697fee83d541abe2106fc736815d7c562b742fdf4b1fd6eb8ffa22fa12"
 # Fail-closed: autonomous agents must not self-rotate `X-Icy-Task` to clear taint.
 trusted_harness = false
+# Whose daily cap (`per_user_daily_max`) and known payees apply. The agent can't choose another.
+user_id = "owner"
 
 [spend_caps]
 currency = "USD"

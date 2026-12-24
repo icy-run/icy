@@ -28,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - You may be asked more often. A tool server's answers now count as untrusted unless you set `answers = "trusted"`, and labels follow an agent into its new sessions. An approval that covers several calls ends when the agent first reads something untrusted, as before, so that happens sooner too.
+- icy now finds paths, web addresses and amounts in a tool's arguments by what they look like, at any depth, and not only under names such as `path` and `url`. A path outside a server's `allowed_roots` is refused whatever it is called. A path sent to a server without `allowed_roots`, or an amount the spend caps can't count, is a question for you.
+- A payment is counted before it is sent, so one whose result is unknown still counts after a restart. A payment icy can't count isn't sent.
+- The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
 - Identical retries from an agent that had read something untrusted each asked you again. Now they share one question.

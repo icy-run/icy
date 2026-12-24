@@ -1854,6 +1854,21 @@ impl Gateway {
         self.upstreams.list_pinned_tools()
     }
 
+    /// See [`ExtractedCallMetadata::settle_found`]. An agent's own tools have no server, and are
+    /// held to every allowed folder there is.
+    fn settle_found(
+        &self,
+        extracted: &mut ExtractedCallMetadata,
+        upstream: &str,
+        namespaced_tool: &str,
+    ) -> Vec<String> {
+        let checks_paths = self.upstreams.upstream_fs_confinement(upstream).is_some()
+            || (is_agent_builtin(namespaced_tool)
+                && self.upstreams.upstream_transport(upstream).is_none());
+        let has_spend_caps = self.pdp.bundle().config.spend_caps.is_some();
+        extracted.settle_found(checks_paths, has_spend_caps)
+    }
+
     /// Returns whether `agent_id` is permitted to invoke `upstream` under its configured
     /// `[agents.<agent_id>].allowed_upstreams` allowlist. Unconfigured agents have no restriction.
     #[must_use]
@@ -2204,7 +2219,8 @@ impl Gateway {
                 .await;
         }
 
-        let extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
+        let mut extracted = extract_call_metadata(raw_tool_name, &tool_call.arguments);
+        let owner_asks = self.settle_found(&mut extracted, upstream_name, &namespaced_tool);
         let discovered = self.upstreams.get_tool(&namespaced_tool);
 
         // Enforce per-upstream allowed_roots isolation before combined Ring-0 canonicalization.
@@ -2266,6 +2282,10 @@ impl Gateway {
         if let Some(fs_err) = upstream_fs_violation {
             ring0_verdict = ring0_verdict.compose(Verdict::Deny);
             reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+        for ask in owner_asks {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:{ask}"));
         }
 
         if ring0_verdict == Verdict::Deny {
@@ -3952,7 +3972,8 @@ impl Gateway {
             };
         }
 
-        let extracted = extract_call_metadata(raw_tool_name, args_map);
+        let mut extracted = extract_call_metadata(raw_tool_name, args_map);
+        let owner_asks = self.settle_found(&mut extracted, upstream_name, &req.namespaced_tool);
         let discovered = self.upstreams.get_tool(&req.namespaced_tool);
 
         let mut upstream_fs_violation: Option<String> = None;
@@ -4014,6 +4035,10 @@ impl Gateway {
         if let Some(fs_err) = upstream_fs_violation {
             ring0_verdict = ring0_verdict.compose(Verdict::Deny);
             reasons.push(format!("ring0:upstream_fs_confinement:{fs_err}"));
+        }
+        for ask in owner_asks {
+            ring0_verdict = ring0_verdict.compose(Verdict::Ask);
+            reasons.push(format!("ring0:{ask}"));
         }
 
         if ring0_verdict == Verdict::Deny {
@@ -4962,6 +4987,40 @@ async fn execute_upstream_and_record(
         ));
     }
 
+    // Count a payment before it is sent, like the started row above. If the answer never comes or
+    // icy stops, the money may be gone, and the caps have to remember it.
+    if let Some(money) = &call.money {
+        let spend_record = SpendRecord {
+            idempotency_key: extracted
+                .spend_idempotency_key
+                .clone()
+                .unwrap_or_else(|| spend_call_id.to_string()),
+            call_id: spend_call_id,
+            session_id: call.session_id.clone(),
+            agent_id: call.agent_id.clone(),
+            user_id: user_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| call.agent_id.clone()),
+            payee: extracted
+                .spend_payee
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            amount: money.clone(),
+            created_at: Utc::now(),
+        };
+        if let Err(err) = store.record_spend(&spend_record).await {
+            tracing::error!(call_id = %spend_call_id, error = %err, "payment not sent: it can't be counted");
+            let detail = format!("payment not sent, icy can't count it: {err}");
+            if let Err(err) = store
+                .record_call_result(call.call_id, CallOutcome::Failed, Some(&detail))
+                .await
+            {
+                tracing::error!(call_id = %call.call_id, error = %err, "failed to record call result");
+            }
+            return CoalescedExecOutcome::Err(detail);
+        }
+    }
+
     let response = upstreams
         .call_tool(&call.upstream, &call.tool, upstream_args)
         .await;
@@ -5028,35 +5087,6 @@ async fn execute_upstream_and_record(
             // Again after the call, for a tool that writes what it fetched, such as a download.
             if let Err(err) = label_written_artifacts(pdp, call, extracted).await {
                 label_error.get_or_insert(err);
-            }
-
-            // Record cumulative spend in SQLite strictly once when the allowed call involved money.
-            if let Some(money) = &call.money {
-                let spend_record = SpendRecord {
-                    idempotency_key: extracted
-                        .spend_idempotency_key
-                        .clone()
-                        .unwrap_or_else(|| spend_call_id.to_string()),
-                    call_id: spend_call_id,
-                    session_id: call.session_id.clone(),
-                    agent_id: call.agent_id.clone(),
-                    user_id: user_id
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| call.agent_id.clone()),
-                    payee: extracted
-                        .spend_payee
-                        .clone()
-                        .unwrap_or_else(|| "unknown".to_owned()),
-                    amount: money.clone(),
-                    created_at: Utc::now(),
-                };
-                if let Err(err) = store.record_spend(&spend_record).await {
-                    tracing::warn!(
-                        call_id = %spend_call_id,
-                        error = %err,
-                        "failed to persist spend_ledger entry"
-                    );
-                }
             }
 
             if let Some(err) = label_error {

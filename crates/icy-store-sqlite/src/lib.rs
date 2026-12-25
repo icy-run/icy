@@ -73,6 +73,7 @@ fn distrust_file(options: SqliteConnectOptions) -> SqliteConnectOptions {
 pub struct SqliteStore {
     pool: SqlitePool,
     receipts: Option<receipts::ReceiptLog>,
+    answers: held::Answers,
 }
 
 impl SqliteStore {
@@ -108,6 +109,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             receipts: None,
+            answers: held::Answers::default(),
         })
     }
 
@@ -136,6 +138,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             receipts: None,
+            answers: held::Answers::default(),
         })
     }
 
@@ -157,6 +160,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             receipts: None,
+            answers: held::Answers::default(),
         })
     }
 
@@ -198,6 +202,7 @@ impl SqliteStore {
         Self {
             pool,
             receipts: None,
+            answers: held::Answers::default(),
         }
     }
 

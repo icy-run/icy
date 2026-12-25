@@ -19,7 +19,7 @@ use clap::Subcommand;
 use icy_config::{ReceiptsConfig, parse_config};
 use icy_receipt::{Head, ReceiptSigner, VerifyingKey};
 use icy_store_sqlite::{ReceiptReport, SqliteStore, StoreError};
-use icy_types::CloudToDevice;
+use icy_types::{CloudToDevice, FreezeScope};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::error::{LocalError, LocalResult};
-use crate::freeze::FreezeLatch;
+use crate::freeze::{FreezeLatch, FreezeSource};
 use crate::keys::{
     DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, create_private_dir,
     default_icy_home_dir, parse_verifying_key_hex,
@@ -155,6 +155,16 @@ pub(crate) async fn start(
         .transpose()?
         .map(Arc::new);
     let mut changes = freezes.subscribe();
+    let logged = store.logged_freezes().await?;
+    for entry in freezes.restore(&logged, device.device_id())? {
+        tracing::error!(
+            scope = ?entry.scope,
+            since = %entry.issued_at,
+            "icy starts FROZEN: the log says this freeze never ended, but the saved freezes in {} \
+             don't have it. To end it, run icy unfreeze while icy is running",
+            freezes.state_file().unwrap_or(Path::new("memory")).display()
+        );
+    }
     let frozen = freezes.check(device.device_id(), "", "").is_some();
     let store = store
         .with_receipts(ReceiptSigner::new(device.signing_key().clone()), frozen)
@@ -165,6 +175,29 @@ pub(crate) async fn start(
             "the log has lost receipts that icy signed. Someone changed it, or put back an older \
              file. Run icy audit verify"
         );
+    }
+    // Freezes that started or ended while icy was off aren't in the log yet.
+    let now_frozen = freezes.active_entries();
+    for entry in &now_frozen {
+        let known = |(scope, frozen, _): &(FreezeScope, bool, _)| *frozen && *scope == entry.scope;
+        if !logged.iter().any(known) {
+            store
+                .record_freeze(&entry.scope, true, &source(entry.source), entry.issued_at)
+                .await?;
+        }
+    }
+    for (scope, frozen, at) in &logged {
+        if *frozen && !now_frozen.iter().any(|entry| entry.scope == *scope) {
+            let ended = freezes.scope_change(scope).unwrap_or(*at);
+            let by = if ended > *at {
+                FreezeSource::LocalCli
+            } else {
+                FreezeSource::Log
+            };
+            store
+                .record_freeze(scope, false, &source(by), ended)
+                .await?;
+        }
     }
     let record = Arc::new(Mutex::new(record));
 
@@ -179,10 +212,9 @@ pub(crate) async fn start(
                 }
                 Err(RecvError::Closed) => return,
             };
-            let source = serde_json::to_value(change.source).unwrap_or_default();
-            let source = source.as_str().unwrap_or("unknown");
+            let source = source(change.source);
             if let Err(err) = log
-                .record_freeze(&change.scope, change.active, source, change.issued_at)
+                .record_freeze(&change.scope, change.active, &source, change.issued_at)
                 .await
             {
                 tracing::error!(error = %err, "no receipt for a freeze");
@@ -220,6 +252,13 @@ pub(crate) async fn start(
         copy,
     };
     Ok((store, tasks))
+}
+
+fn source(source: FreezeSource) -> String {
+    match serde_json::to_value(source) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "unknown".to_owned(),
+    }
 }
 
 /// Keeps an answer that icy accepted, with the service's signature.
@@ -1134,6 +1173,83 @@ mod tests {
             sqlx::query(*sql).execute(store.pool()).await.expect(sql);
         }
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_freeze_outlives_its_file() {
+        let mut icy = Setup::new();
+        let file = icy.dir.path().join("freeze_state.json");
+        let frozen = |icy: &Setup| {
+            let device = icy.device.device_id();
+            ["one", "two"].map(|agent| {
+                let found = icy.latch.check(device, agent, "s");
+                found.map(|freeze| freeze.source)
+            })
+        };
+        let set = |scope: FreezeScope, active| {
+            FreezeLatch::with_state_file(&file)
+                .expect("latch")
+                .apply_local(scope, active, FreezeSource::LocalCli, Utc::now())
+                .expect("change");
+        };
+        let one = FreezeScope::Agent {
+            agent_id: "one".to_owned(),
+        };
+        let old_device = FreezeScope::Device {
+            device_id: "before-the-key-was-lost".to_owned(),
+        };
+        // Each step happens while icy is off. Then icy starts and stops.
+        let lost = None;
+        for (step, change, expected) in [
+            ("a new install", None, [None, None]),
+            (
+                "frozen",
+                Some((&one, true)),
+                [Some(FreezeSource::LocalCli), None],
+            ),
+            ("lost", lost, [Some(FreezeSource::Log), None]),
+            // Ends it, though this file never knew about it.
+            ("ended", Some((&one, false)), [None, None]),
+            ("lost", lost, [None, None]),
+            ("device frozen", Some((&old_device, true)), [None, None]),
+            ("lost", lost, [Some(FreezeSource::Log); 2]),
+        ] {
+            if change.is_none() {
+                let _ = std::fs::remove_file(&file);
+            }
+            if step == "ended" {
+                std::fs::remove_file(&file).expect("lost again");
+            }
+            if let Some((scope, active)) = change {
+                set(scope.clone(), active);
+            }
+            // The second start shows that the first one saved it.
+            for _ in 0..2 {
+                icy.latch = Arc::new(FreezeLatch::with_state_file(&file).expect("latch"));
+                let running = icy.start().await;
+                let found = frozen(&icy);
+                icy.stop(running).await;
+                assert_eq!(found, expected, "{step}");
+            }
+        }
+
+        // It ends like any other, and stays ended.
+        set(
+            FreezeScope::Device {
+                device_id: icy.device.device_id().to_owned(),
+            },
+            false,
+        );
+        for _ in 0..2 {
+            icy.latch = Arc::new(FreezeLatch::with_state_file(&file).expect("latch"));
+            let running = icy.start().await;
+            let found = frozen(&icy);
+            icy.stop(running).await;
+            assert_eq!(found, [None, None]);
+            let _ = std::fs::remove_file(&file);
+        }
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 0, "{text}");
     }
 
     #[tokio::test]

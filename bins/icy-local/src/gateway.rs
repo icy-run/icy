@@ -490,6 +490,7 @@ struct GatewayRelayHandler {
     agent_parents: Arc<BTreeMap<String, String>>,
     /// Set when `[cloud] held_actions` is on.
     held_reports: Option<mpsc::UnboundedSender<Uuid>>,
+    used_yeses: Arc<held::UsedYeses>,
 }
 
 impl GatewayRelayHandler {
@@ -700,37 +701,22 @@ impl RelayHandler for GatewayRelayHandler {
     }
 
     fn on_held_action_decision(&self, decision: HeldActionDecision) {
-        let (Some(cloud_vk), Some(reports)) = (self.cloud_verifying_key, self.held_reports.clone())
-        else {
+        let Some(reports) = self.held_reports.clone() else {
             tracing::warn!("ignoring an answer to a held action: not set up for them");
             return;
         };
         let store = self.store.clone();
-        let freeze_latch = Arc::clone(&self.freeze_latch);
-        let agent_parents = Arc::clone(&self.agent_parents);
-        let device_id = self.device_keypair.device_id().to_owned();
+        let guard = held::PassGuard {
+            cloud: self.cloud_verifying_key,
+            device: self.device_keypair.args_hash_key(),
+            device_id: self.device_keypair.device_id().to_owned(),
+            freezes: Arc::clone(&self.freeze_latch),
+            agent_parents: Arc::clone(&self.agent_parents),
+            used: Arc::clone(&self.used_yeses),
+        };
         tokio::spawn(async move {
             let stage_id = decision.stage_id;
-            let held = store.get_staged_action(stage_id).await.ok().flatten();
-            let freeze = || {
-                held.as_ref().and_then(|held| {
-                    frozen(
-                        &freeze_latch,
-                        &agent_parents,
-                        &device_id,
-                        &held.canonical_call.agent_id,
-                        &held.canonical_call.session_id,
-                    )
-                })
-            };
-            // The owner may have answered before the freeze, so a yes doesn't outlive it. icy asks
-            // again.
-            if decision.approved && freeze().is_some() {
-                tracing::warn!(%stage_id, "refused a yes to a held action during a freeze");
-                let _ = reports.send(stage_id);
-                return;
-            }
-            match held::apply_decision(&cloud_vk, &store, &decision, Utc::now()).await {
+            match held::apply_decision(&guard, &store, &decision, Utc::now()).await {
                 Ok(()) => tracing::info!(
                     %stage_id,
                     approved = decision.approved,
@@ -740,18 +726,6 @@ impl RelayHandler for GatewayRelayHandler {
                 Err(err) => {
                     tracing::warn!(%stage_id, error = %err, "refused an answer to a held action");
                 }
-            }
-            // A freeze that started meanwhile may have missed this yes.
-            if let Some(freeze) = freeze() {
-                let scopes = with_workers(&agent_parents, &freeze.scope);
-                cancel_passes(
-                    &store,
-                    Some(&reports),
-                    &device_id,
-                    &scopes,
-                    freeze.issued_at,
-                )
-                .await;
             }
             let _ = reports.send(stage_id);
         });
@@ -1071,6 +1045,7 @@ pub struct Gateway {
     approval_timeout_secs: u64,
     cloud_verifying_key: Option<VerifyingKey>,
     freeze_latch: Arc<FreezeLatch>,
+    used_yeses: Arc<held::UsedYeses>,
     canon: Arc<Ring0Canonicalizer>,
     pdp: Arc<PdpEngine>,
     policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1237,6 +1212,7 @@ impl Gateway {
             ));
         }
 
+        let used_yeses = Arc::new(held::UsedYeses::beside(freeze_latch.state_file())?);
         let mut held_reports = None;
         let (relay, relay_task) = match cloud_cfg {
             Some(cfg) if cfg.enabled => {
@@ -1273,6 +1249,7 @@ impl Gateway {
                     asks_directly: telegram.is_some() || slack.is_some() || discord.is_some(),
                     agent_parents: Arc::clone(&agent_parents),
                     held_reports: held_reports.clone(),
+                    used_yeses: Arc::clone(&used_yeses),
                 });
                 let (handle, task) = RelayHandle::spawn(relay_cfg, handler)?;
                 if let Some((_, changed)) = held_channel {
@@ -1309,6 +1286,7 @@ impl Gateway {
             approval_timeout_secs,
             cloud_verifying_key: options.cloud_verifying_key,
             freeze_latch,
+            used_yeses,
             canon,
             pdp,
             policy_sync_lock,
@@ -2878,7 +2856,9 @@ impl Gateway {
             // nobody is asked again. A denial above still wins and leaves the yes unused.
             Verdict::Allow | Verdict::Ask if input.stage_id.is_some() => {
                 let stage_id = input.stage_id.unwrap_or_default();
-                let checked = held::check_pass(&self.store, stage_id, &call, Utc::now()).await;
+                let checked =
+                    held::check_pass(&self.store, &self.pass_guard(), stage_id, &call, Utc::now())
+                        .await;
                 final_verdict = Verdict::Deny;
                 if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     reasons.push("freeze_latch_active".to_owned());
@@ -3521,8 +3501,9 @@ impl Gateway {
                         let exec_user_id = input.user_id.clone();
                         let initial_taint = taint_state.clone();
                         let policy_sha256 = self.policy_sha256();
+                        let guard = self.pass_guard();
                         let sent = tokio::spawn(async move {
-                            held::use_pass(&store, stage_id, &exec_call).await?;
+                            held::use_pass(&store, &guard, stage_id, &exec_call).await?;
                             let outcome = execute_upstream_and_record(
                                 &policy_sha256,
                                 &upstreams,
@@ -3714,7 +3695,17 @@ impl Gateway {
         };
         self.store.insert_staged_action(&action).await?;
         if let (Some(held), Some(reports)) = (held, &self.held_reports) {
-            self.store.insert_held_action(&held, staged_at).await?;
+            let precondition = action.state_precondition.as_ref();
+            let seal = held::seal(
+                &self.args_hash_key,
+                &held,
+                call,
+                &call.session_id,
+                precondition,
+            )?;
+            self.store
+                .insert_held_action(&held, &seal, staged_at)
+                .await?;
             let _ = reports.send(stage_id);
         }
 
@@ -3752,6 +3743,17 @@ impl Gateway {
         Ok(held::status(&self.store, stage_id, Utc::now())
             .await?
             .filter(|(record, _)| record.request.agent_id == agent_id))
+    }
+
+    fn pass_guard(&self) -> held::PassGuard {
+        held::PassGuard {
+            cloud: self.cloud_verifying_key,
+            device: self.args_hash_key.clone(),
+            device_id: self.device_id.clone(),
+            freezes: Arc::clone(&self.freeze_latch),
+            agent_parents: Arc::clone(&self.agent_parents),
+            used: Arc::clone(&self.used_yeses),
+        }
     }
 
     /// Tells the paired service that a held action changed.
@@ -5291,7 +5293,10 @@ impl Drop for UnsentPayment {
 
 /// Agents above `agent_id`, nearest first. Settings are checked for loops when they load; the
 /// length limit is a second guard.
-fn ancestors_in<'a>(parents: &'a BTreeMap<String, String>, agent_id: &str) -> Vec<&'a str> {
+pub(crate) fn ancestors_in<'a>(
+    parents: &'a BTreeMap<String, String>,
+    agent_id: &str,
+) -> Vec<&'a str> {
     let mut chain = Vec::new();
     let mut current = agent_id;
     while let Some(parent) = parents.get(current)
@@ -6534,6 +6539,170 @@ url = "http://{mcp_addr}/mcp"
         );
         assert!(!call("rm", Some(second)).await.allowed);
 
+        runtime.shutdown().await;
+        mcp_handle.abort();
+    }
+
+    /// Someone who can write `icy.db`, and nothing else, can't get a held action sent.
+    #[tokio::test]
+    async fn a_changed_database_cannot_release_a_held_action() {
+        let (mcp_addr, mcp_handle) = spawn_mock_http_mcp_server().await;
+        let cloud_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let device_kp = DeviceKeyPair::generate("dev-held");
+        let (push, push_rx) = mpsc::channel(8);
+        let (ws_addr, mut got) = spawn_fake_service(device_kp.verifying_key(), push_rx).await;
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 1
+on_ask_timeout = "stage"
+
+[cloud]
+enabled = true
+relay_url = "ws://{ws_addr}/v1/relay"
+held_actions = true
+
+[sealed_handles]
+redact_fields = ["mock__exec.cmd"]
+
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+"#
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let db = dir.path().join("icy.db");
+        let store = SqliteStore::open(&db).await.expect("open");
+        let options =
+            GatewayOptions::new(device_kp).with_cloud_verifying_key(Some(cloud_sk.verifying_key()));
+        let bundle = compile_and_verify(&cfg, None).await.expect("config");
+        let (gw, mut runtime) = Gateway::start(bundle, store, options)
+            .await
+            .expect("start gateway");
+        assert!(gw.relay().wait_connected(Duration::from_secs(3)).await);
+        let other = SqliteStore::open(&db).await.expect("another program");
+        let change = async |sql: &'static str, stage_id: Uuid| {
+            let done = sqlx::query(sql)
+                .bind(stage_id.to_string())
+                .execute(other.pool())
+                .await
+                .expect(sql);
+            assert_eq!(done.rows_affected(), 1, "{sql}");
+        };
+        let call = async |cmd: &str, stage_id: Option<Uuid>| {
+            let mut input =
+                make_tool_input("sess-held", "agent-1", "mock__exec", json!({ "cmd": cmd }));
+            input.stage_id = stage_id;
+            gw.handle_tool_call(input).await
+        };
+        // The next question, or the news that the owner's yes to `approved` arrived.
+        let mut next = async |approved: Option<Uuid>| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match (got.recv().await.expect("frame"), approved) {
+                        (DeviceToCloud::HeldAction(held), None) => return Some(held),
+                        (DeviceToCloud::HeldActionResult(result), Some(stage_id))
+                            if result.stage_id == stage_id
+                                && result.status == HeldActionStatus::Approved =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("frame in time")
+        };
+        let yes = |held: &icy_types::HeldAction| {
+            CloudToDevice::HeldActionDecision(sign_held_action_decision(
+                &cloud_sk,
+                HeldActionDecision {
+                    stage_id: held.stage_id,
+                    body_sha256: held.body_sha256,
+                    approved: true,
+                    auth_strength: icy_types::AuthStrength::Passkey,
+                    decided_by: "owner".to_owned(),
+                    decided_at: Utc::now(),
+                    expires_at: Utc::now() + chrono::Duration::minutes(5),
+                    cloud_sig: [0; 64],
+                },
+            ))
+        };
+        let guards: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'held_actions'",
+        )
+        .fetch_all(other.pool())
+        .await
+        .expect("triggers");
+        for guard in guards {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {guard}")))
+                .execute(other.pool())
+                .await
+                .expect("drop");
+        }
+        let mut sent = Vec::new();
+
+        // Nobody answered.
+        let faked = call("one", None).await.stage_id.expect("held");
+        next(None).await.expect("question");
+        change(
+            "UPDATE held_actions SET approved = 1, decided_by = 'owner', \
+             pass_expires_at = '2999-01-01T00:00:00.000000000Z' WHERE stage_id = ?1",
+            faked,
+        )
+        .await;
+        if call("one", Some(faked)).await.allowed {
+            sent.push("without an answer");
+        }
+
+        // The owner said yes to another command. They can't see that, because it is hidden.
+        let swapped = call("two", None).await.stage_id.expect("held");
+        let held = next(None).await.expect("question");
+        let evil = call("evil", None).await.stage_id.expect("held");
+        next(None).await.expect("question");
+        push.send(yes(&held)).await.expect("push");
+        next(Some(swapped)).await;
+        let copied = sqlx::query(
+            "UPDATE staged_actions SET canonical_call_json = \
+             (SELECT canonical_call_json FROM staged_actions WHERE stage_id = ?2) \
+             WHERE stage_id = ?1",
+        )
+        .bind(swapped.to_string())
+        .bind(evil.to_string())
+        .execute(other.pool())
+        .await
+        .expect("swap");
+        assert_eq!(copied.rows_affected(), 1);
+        if call("evil", Some(swapped)).await.allowed {
+            sent.push("with another command");
+        }
+
+        // A yes counts once.
+        let once = call("three", None).await.stage_id.expect("held");
+        let held = next(None).await.expect("question");
+        push.send(yes(&held)).await.expect("push");
+        next(Some(once)).await;
+        assert!(call("three", Some(once)).await.allowed, "the real yes");
+        change(
+            "UPDATE held_actions SET used_at = NULL, used_call_id = NULL WHERE stage_id = ?1",
+            once,
+        )
+        .await;
+        change(
+            "UPDATE staged_actions SET status = 'pending' WHERE stage_id = ?1",
+            once,
+        )
+        .await;
+        if call("three", Some(once)).await.allowed {
+            sent.push("twice");
+        }
+
+        assert_eq!(sent, [""; 0], "sent though the owner didn't agree");
         runtime.shutdown().await;
         mcp_handle.abort();
     }

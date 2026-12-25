@@ -44,6 +44,8 @@ pub enum FreezeSource {
     /// The service hasn't been heard from for `[cloud] max_offline_secs`. Never saved: it ends by
     /// itself when the service answers.
     Offline,
+    /// The log says this freeze never ended, but the saved freezes don't have it.
+    Log,
 }
 
 /// Recorded active freeze entry for a specific scope.
@@ -76,7 +78,7 @@ impl FreezeMatch {
         if self.source == FreezeSource::Offline {
             return "blocked: this computer is offline, so a stop couldn't reach it".to_owned();
         }
-        match &self.scope {
+        let mut reason = match &self.scope {
             FreezeScope::Global => "blocked by active global FREEZE".to_owned(),
             FreezeScope::Device { device_id } => {
                 format!("blocked by active device FREEZE ({device_id})")
@@ -87,7 +89,13 @@ impl FreezeMatch {
             FreezeScope::Session { session_id } => {
                 format!("blocked by active session FREEZE ({session_id})")
             }
+        };
+        if self.source == FreezeSource::Log {
+            reason.push_str(
+                ", which the log says never ended, though the saved freezes don't have it",
+            );
         }
+        reason
     }
 }
 
@@ -116,6 +124,10 @@ struct PersistedFreezeState {
     /// Absent in files written before this field existed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_cloud_ts: BTreeMap<String, DateTime<Utc>>,
+    /// When each scope's latest freeze started or, if it has, ended. An owner's yes from before
+    /// then doesn't count. Absent in files written before this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_change: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +138,8 @@ struct FreezeStateInner {
     sessions: BTreeMap<String, FreezeEntry>,
     /// Tracks the latest cloud `issued_at` per canonical scope key to reject stale replays.
     last_cloud_ts: BTreeMap<String, DateTime<Utc>>,
+    /// See [`PersistedFreezeState::last_change`].
+    last_change: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl FreezeStateInner {
@@ -137,6 +151,7 @@ impl FreezeStateInner {
             agents: self.agents.clone(),
             sessions: self.sessions.clone(),
             last_cloud_ts: self.last_cloud_ts.clone(),
+            last_change: self.last_change.clone(),
         }
     }
 
@@ -147,13 +162,21 @@ impl FreezeStateInner {
                 state.version
             )));
         }
-        Ok(Self {
+        let mut inner = Self {
             global: state.global,
             devices: state.devices,
             agents: state.agents,
             sessions: state.sessions,
             last_cloud_ts: state.last_cloud_ts,
-        })
+            last_change: state.last_change,
+        };
+        let entries = inner.global.iter().chain(inner.devices.values());
+        let entries = entries.chain(inner.agents.values());
+        for entry in entries.chain(inner.sessions.values()) {
+            let key = canonical_scope_key(&entry.scope);
+            inner.last_change.entry(key).or_insert(entry.issued_at);
+        }
+        Ok(inner)
     }
 
     fn entry(&self, scope: &FreezeScope) -> Option<&FreezeEntry> {
@@ -163,6 +186,28 @@ impl FreezeStateInner {
             FreezeScope::Agent { agent_id } => self.agents.get(agent_id),
             FreezeScope::Session { session_id } => self.sessions.get(session_id),
         }
+    }
+
+    fn insert(&mut self, entry: FreezeEntry) {
+        match &entry.scope {
+            FreezeScope::Global => self.global = Some(entry),
+            FreezeScope::Device { device_id } => {
+                self.devices.insert(device_id.clone(), entry);
+            }
+            FreezeScope::Agent { agent_id } => {
+                self.agents.insert(agent_id.clone(), entry);
+            }
+            FreezeScope::Session { session_id } => {
+                self.sessions.insert(session_id.clone(), entry);
+            }
+        }
+    }
+
+    /// Notes that a freeze started or ended at `at`. Commands can arrive late, so the later time
+    /// counts, unless it's still to come: then the clock was ahead, and `now` counts instead.
+    fn note_change(&mut self, scope_key: String, at: DateTime<Utc>, now: DateTime<Utc>) {
+        let last = self.last_change.entry(scope_key).or_insert(at);
+        *last = at.max(if *last > now { now } else { *last });
     }
 
     fn has_scoped_freezes(&self) -> bool {
@@ -298,6 +343,44 @@ impl FreezeLatch {
         None
     }
 
+    /// The latest freeze that covers this, and when it started or, if it has, ended. `None` if
+    /// there never was one.
+    #[must_use]
+    pub fn last_change(
+        &self,
+        device_id: &str,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Option<(FreezeScope, DateTime<Utc>)> {
+        let Ok(guard) = self.inner.read() else {
+            return Some((FreezeScope::Global, DateTime::<Utc>::MAX_UTC));
+        };
+        [
+            FreezeScope::Global,
+            FreezeScope::Device {
+                device_id: device_id.to_owned(),
+            },
+            FreezeScope::Agent {
+                agent_id: agent_id.to_owned(),
+            },
+            FreezeScope::Session {
+                session_id: session_id.to_owned(),
+            },
+        ]
+        .into_iter()
+        .filter_map(|scope| {
+            let at = *guard.last_change.get(&canonical_scope_key(&scope))?;
+            Some((scope, at))
+        })
+        .max_by_key(|(_, at)| *at)
+    }
+
+    /// When the latest freeze of exactly `scope` started or, if it has, ended.
+    pub(crate) fn scope_change(&self, scope: &FreezeScope) -> Option<DateTime<Utc>> {
+        let guard = self.inner.read().ok()?;
+        guard.last_change.get(&canonical_scope_key(scope)).copied()
+    }
+
     /// Returns `true` if a global freeze is active.
     #[must_use]
     pub fn is_global_frozen(&self) -> bool {
@@ -357,6 +440,59 @@ impl FreezeLatch {
         self.apply_inner(scope, active, FreezeSource::CloudRelay, issued_at, true)
     }
 
+    /// Starts every freeze that `log` says never ended, unless the saved state knows of a later
+    /// change. That is the case when the state file is missing or an older one was put back. Returns
+    /// the freezes it started.
+    ///
+    /// `log` holds the latest change of each scope and whether it started a freeze. A missing file
+    /// often means a missing device key too, so an unknown device in the log counts as this one.
+    pub fn restore(
+        &self,
+        log: &[(FreezeScope, bool, DateTime<Utc>)],
+        device_id: &str,
+    ) -> LocalResult<Vec<FreezeEntry>> {
+        let mut restored = Vec::new();
+        let snapshot = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| LocalError::Gateway("freeze latch lock poisoned".to_owned()))?;
+            for (scope, frozen, at) in log {
+                let key = canonical_scope_key(scope);
+                if guard.last_change.get(&key).is_some_and(|last| last >= at) {
+                    continue;
+                }
+                guard.last_change.insert(key, *at);
+                if !frozen || guard.entry(scope).is_some() {
+                    continue;
+                }
+                let scope = match scope {
+                    FreezeScope::Device { .. } => FreezeScope::Device {
+                        device_id: device_id.to_owned(),
+                    },
+                    other => other.clone(),
+                };
+                guard.note_change(canonical_scope_key(&scope), *at, Utc::now());
+                let entry = FreezeEntry {
+                    scope,
+                    issued_at: *at,
+                    source: FreezeSource::Log,
+                };
+                guard.insert(entry.clone());
+                restored.push(entry);
+            }
+            self.global_active
+                .store(guard.global.is_some(), Ordering::Release);
+            self.scoped_active
+                .store(guard.has_scoped_freezes(), Ordering::Release);
+            guard.to_persisted()
+        };
+        if let (Some(path), false) = (&self.state_file, restored.is_empty()) {
+            write_private_json(path, &snapshot)?;
+        }
+        Ok(restored)
+    }
+
     /// Reloads persisted freeze state from disk if a state file is configured.
     pub fn reload_from_disk(&self) -> LocalResult<()> {
         let Some(path) = &self.state_file else {
@@ -374,9 +510,13 @@ impl FreezeLatch {
             .write()
             .map_err(|_| LocalError::Gateway("freeze latch lock poisoned".to_owned()))?;
         // Keep the later time per scope, so a reload can never make an old command acceptable.
-        let in_memory = std::mem::replace(&mut *guard, loaded).last_cloud_ts;
-        for (scope_key, seen) in in_memory {
+        let in_memory = std::mem::replace(&mut *guard, loaded);
+        for (scope_key, seen) in in_memory.last_cloud_ts {
             let latest = guard.last_cloud_ts.entry(scope_key).or_insert(seen);
+            *latest = (*latest).max(seen);
+        }
+        for (scope_key, seen) in in_memory.last_change {
+            let latest = guard.last_change.entry(scope_key).or_insert(seen);
             *latest = (*latest).max(seen);
         }
         self.global_active
@@ -422,7 +562,14 @@ impl FreezeLatch {
                         )));
                     }
                 }
-                guard.last_cloud_ts.insert(scope_key, issued_at);
+                guard.last_cloud_ts.insert(scope_key.clone(), issued_at);
+            }
+            // Ending a freeze that isn't there changes nothing, unless `icy unfreeze` ends one that
+            // only the log knows about. See `restore`.
+            let only_in_log =
+                source == FreezeSource::LocalCli && !guard.last_change.contains_key(&scope_key);
+            if active || guard.entry(&scope).is_some() || only_in_log {
+                guard.note_change(scope_key, issued_at, Utc::now());
             }
 
             let entry = FreezeEntry {
@@ -432,29 +579,16 @@ impl FreezeLatch {
             };
 
             match &scope {
-                FreezeScope::Global => {
-                    guard.global = if active { Some(entry) } else { None };
-                }
+                _ if active => guard.insert(entry),
+                FreezeScope::Global => guard.global = None,
                 FreezeScope::Device { device_id } => {
-                    if active {
-                        guard.devices.insert(device_id.clone(), entry);
-                    } else {
-                        guard.devices.remove(device_id);
-                    }
+                    guard.devices.remove(device_id);
                 }
                 FreezeScope::Agent { agent_id } => {
-                    if active {
-                        guard.agents.insert(agent_id.clone(), entry);
-                    } else {
-                        guard.agents.remove(agent_id);
-                    }
+                    guard.agents.remove(agent_id);
                 }
                 FreezeScope::Session { session_id } => {
-                    if active {
-                        guard.sessions.insert(session_id.clone(), entry);
-                    } else {
-                        guard.sessions.remove(session_id);
-                    }
+                    guard.sessions.remove(session_id);
                 }
             }
 
@@ -471,7 +605,7 @@ impl FreezeLatch {
         };
 
         if let (Some(path), Some(snapshot)) = (&self.state_file, persisted_snapshot) {
-            persist_freeze_state(path, &snapshot)?;
+            write_private_json(path, &snapshot)?;
         }
 
         let notification = FreezeNotification {
@@ -528,15 +662,16 @@ fn canonical_scope_key(scope: &FreezeScope) -> String {
     }
 }
 
-fn persist_freeze_state(path: &Path, snapshot: &PersistedFreezeState) -> LocalResult<()> {
+/// Replaces `path` in one step with a file that only this user can read.
+pub(crate) fn write_private_json(path: &Path, value: &impl Serialize) -> LocalResult<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let tmp_path = parent.join(format!(".freeze_state.{}.tmp", uuid::Uuid::now_v7()));
-    let json = serde_json::to_string_pretty(snapshot)?;
+    let tmp_path = parent.join(format!(".icy-state.{}.tmp", uuid::Uuid::now_v7()));
+    let json = serde_json::to_string_pretty(value)?;
 
     let mut file = crate::keys::create_private_file(&tmp_path)?;
     file.write_all(json.as_bytes())?;
@@ -708,5 +843,36 @@ mod tests {
                 .expect("newer thaw");
             assert!(!frozen(&latch));
         }
+    }
+
+    #[test]
+    fn a_late_cloud_command_does_not_hide_a_newer_change() {
+        let latch = FreezeLatch::new();
+        let now = Utc::now();
+        let ago = |minutes| now - Duration::minutes(minutes);
+        let last = || {
+            latch
+                .last_change("dev", "agent", "session")
+                .map(|(_, at)| at)
+        };
+        for (active, at) in [(true, ago(3)), (false, ago(2))] {
+            latch
+                .apply_local(FreezeScope::Global, active, FreezeSource::LocalAdminApi, at)
+                .expect("local");
+        }
+        for (active, at) in [(true, ago(9)), (false, ago(8))] {
+            latch
+                .apply_verified_cloud_command(FreezeScope::Global, active, at)
+                .expect("late");
+            assert_eq!(last(), Some(ago(2)));
+        }
+
+        // Dated ahead by a wrong clock. The next change puts it right.
+        for (active, at) in [(true, now + Duration::days(9)), (false, now)] {
+            latch
+                .apply_local(FreezeScope::Global, active, FreezeSource::LocalAdminApi, at)
+                .expect("local");
+        }
+        assert!(last().is_some_and(|at| at >= now && at <= Utc::now()));
     }
 }

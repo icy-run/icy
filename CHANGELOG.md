@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Before you upgrade
-- **Stop icy, then copy `icy.db`.** The new version adds two tables, and an older icy won't open the file afterwards.
+- **Stop icy, then copy `icy.db`.** The new version adds two tables, and an older icy won't open the file afterwards. Copy your `~/.icy` folder too: it remembers more about freezes. To go back, stop icy, put both copies back and start the older version. Freezes since the copy was made won't be in it, so if a freeze was on, run `icy freeze` again before `icy up`.
 
 ### Added
 - Signed receipts for every decision, call, result, answer and freeze, and `icy audit verify` to check that nobody changed the log. If icy can't write a call's receipt, it doesn't send the call. See `docs/receipts.md`.
@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `[receipts]` in `icy.toml`, off by default: copies the newest receipt's number and hash to a private GitHub repository, so a cut or rewritten log shows.
 
 ### Changed
+- icy checks the owner's signature again when a held action's yes is used, against the exact call and its session, and a freeze always ends it. A restart ends an unused yes, and so does upgrading for actions that were held before it.
+- icy starts frozen, and says why, if the log shows a freeze that never ended but `~/.icy/freeze_state.json` is missing or older. End it with `icy unfreeze` while icy is running.
 - icy now stops cleanly when systemd or launchd stops its service, as with Ctrl-C. It waits up to 10 seconds for open connections.
 
 ## [0.1.0]

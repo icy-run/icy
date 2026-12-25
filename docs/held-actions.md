@@ -45,15 +45,20 @@ GET /v1/actions/<stage_id>
 - **Fifteen minutes** from when the owner answered, or less if the service sets an earlier `expires_at`.
 - **Nothing else.** Your rules, freezes, paused sessions and watch-only mode are all checked again and still win. If one of them stops the call, the yes stays unused until it runs out.
 - **A freeze ends it.** Every unused yes the freeze covers is cancelled (`not_sent`) and stays cancelled after the freeze. A yes that was given before the freeze ended isn't accepted, whenever it arrives, and icy asks again.
+- **icy keeps running.** A restart ends an unused yes (`expired`), and the agent has to ask again. A question that is still waiting stays open.
+
+icy checks the owner's signature when the answer arrives and again when the yes is used, against the exact call it held. It takes when a freeze started or ended, and which yeses were used, from `~/.icy`. It doesn't take the database's word for any of this.
+
+If the clock was far ahead during a freeze, every yes is refused until that date, also after a restart. The error says so. To fix it, correct the clock, then run `icy freeze` and `icy unfreeze` with the scope it names.
 
 A yes is marked as used before the call is sent. If icy stops in between, the status is `unknown` and the yes can't be used again.
 
 | Error code | Meaning |
 | --- | --- |
 | `ICY_PASS_NOT_APPROVED` | There is no yes for this action. |
-| `ICY_PASS_EXPIRED` | The yes is too old. |
-| `ICY_PASS_USED` | The yes was already used. |
-| `ICY_PASS_MISMATCH` | This isn't the call that was held. |
+| `ICY_PASS_EXPIRED` | The yes is too old, or icy restarted after it. |
+| `ICY_PASS_USED` | The yes was already used or cancelled. |
+| `ICY_PASS_MISMATCH` | This isn't exactly the call that the owner said yes to. |
 | `ICY_REJECTED_BY_STALE_STATE` | A file or repository changed. |
 
 ## If the agent never read the answer

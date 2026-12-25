@@ -16,7 +16,7 @@ use icy_receipt::{
     VerifyingKey,
 };
 use icy_types::{CloudToDevice, FreezeScope, HeldActionDecision};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 use tokio::sync::Notify;
@@ -652,6 +652,59 @@ impl SqliteStore {
         ]);
         let details = serde_json::to_string(&json!({"issued_at": issued_at, "scope": scope}))?;
         self.write_event("freeze", None, facts, &details).await
+    }
+
+    /// The latest change of each scope in the log: when it was, and whether it started a freeze.
+    ///
+    /// Someone else may be able to write the log, so this can add a freeze but never show that one
+    /// ended. Skips entries that were erased or can't be read.
+    pub async fn logged_freezes(
+        &self,
+    ) -> Result<Vec<(FreezeScope, bool, DateTime<Utc>)>, StoreError> {
+        #[derive(Deserialize)]
+        struct Details {
+            issued_at: DateTime<Utc>,
+            scope: FreezeScope,
+        }
+        let mut latest: Vec<(FreezeScope, bool, DateTime<Utc>)> = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let rows = sqlx::query(
+                "SELECT r.seq, r.body, d.content FROM receipt_details d \
+                 JOIN receipts r ON r.seq = d.seq \
+                 WHERE d.seq > ?1 AND d.content IS NOT NULL ORDER BY d.seq LIMIT ?2",
+            )
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last) = rows.last() else {
+                return Ok(latest);
+            };
+            after = last.try_get("seq")?;
+            for row in &rows {
+                let (Ok(body), Ok(content)) = (
+                    row.try_get::<String, _>("body"),
+                    row.try_get::<String, _>("content"),
+                ) else {
+                    continue;
+                };
+                let Ok(body) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                if body["kind"] != "freeze" {
+                    continue;
+                }
+                let (Some(frozen), Ok(change)) = (
+                    body["facts"]["frozen"].as_bool(),
+                    serde_json::from_str::<Details>(&content),
+                ) else {
+                    continue;
+                };
+                latest.retain(|(scope, ..)| *scope != change.scope);
+                latest.push((change.scope, frozen, change.issued_at));
+            }
+        }
     }
 
     async fn write_event(

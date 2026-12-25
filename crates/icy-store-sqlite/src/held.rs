@@ -1,5 +1,8 @@
 //! Held actions, the owner's signed answer to each, and the single use of a yes.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use chrono::{DateTime, Utc};
 use icy_types::{HeldAction, HeldActionDecision};
 use sqlx::Row;
@@ -7,6 +10,35 @@ use uuid::Uuid;
 
 use crate::codec::{format_rfc3339_nanos, parse_rfc3339_utc, parse_uuid};
 use crate::{SqliteStore, StoreError};
+
+/// Yeses from the owner that this process checked, by held action.
+///
+/// The database only reports what was answered. Someone else may be able to write it, so a yes counts
+/// only while it is here, and only once. A restart ends the unused ones.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Answers(Arc<Mutex<HashMap<Uuid, Answer>>>);
+
+#[derive(Clone, Debug)]
+struct Answer {
+    decision: HeldActionDecision,
+    agent_id: String,
+    session_id: String,
+    ends: DateTime<Utc>,
+    spent: bool,
+}
+
+impl Answers {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Answer>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks a yes as spent. Returns whether it could still be used at `now`.
+    pub(crate) fn spend(&self, stage_id: Uuid, now: DateTime<Utc>) -> bool {
+        self.lock()
+            .get_mut(&stage_id)
+            .is_some_and(|answer| !std::mem::replace(&mut answer.spent, true) && answer.ends > now)
+    }
+}
 
 /// A held action with its answer, if there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +53,12 @@ pub struct HeldActionRecord {
     pub pass_expires_at: Option<DateTime<Utc>>,
     /// The call that used the yes.
     pub used_call_id: Option<Uuid>,
+    /// The owner's signed yes, if this process accepted it and it wasn't used or cancelled.
+    pub usable_yes: Option<HeldActionDecision>,
+    /// Whether this process saw a yes that was then used or cancelled.
+    pub yes_spent: bool,
+    /// Ties the request to the exact call. Made and checked by the caller.
+    pub seal: Option<String>,
 }
 
 /// A held action that can still go out, and whose call it is.
@@ -41,16 +79,18 @@ impl SqliteStore {
     pub async fn insert_held_action(
         &self,
         request: &HeldAction,
+        seal: &str,
         created_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO held_actions (stage_id, request_json, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO held_actions (stage_id, request_json, created_at, expires_at, seal) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(request.stage_id.to_string())
         .bind(serde_json::to_string(request)?)
         .bind(format_rfc3339_nanos(created_at))
         .bind(format_rfc3339_nanos(request.expires_at))
+        .bind(seal)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -62,7 +102,7 @@ impl SqliteStore {
         stage_id: Uuid,
     ) -> Result<Option<HeldActionRecord>, StoreError> {
         let Some(row) = sqlx::query(
-            "SELECT request_json, approved, decided_by, pass_expires_at, used_call_id \
+            "SELECT request_json, approved, decided_by, pass_expires_at, used_call_id, seal \
              FROM held_actions WHERE stage_id = ?1",
         )
         .bind(stage_id.to_string())
@@ -74,6 +114,7 @@ impl SqliteStore {
         let request: String = row.try_get("request_json")?;
         let pass_expires_at: Option<String> = row.try_get("pass_expires_at")?;
         let used_call_id: Option<String> = row.try_get("used_call_id")?;
+        let answer = self.answers.lock().get(&stage_id).cloned();
         Ok(Some(HeldActionRecord {
             request: serde_json::from_str(&request)?,
             approved: row.try_get("approved")?,
@@ -83,17 +124,26 @@ impl SqliteStore {
                 .map(parse_rfc3339_utc)
                 .transpose()?,
             used_call_id: used_call_id.as_deref().map(parse_uuid).transpose()?,
+            yes_spent: answer.as_ref().is_some_and(|answer| answer.spent),
+            usable_yes: answer
+                .filter(|answer| !answer.spent)
+                .map(|answer| answer.decision),
+            seal: row.try_get("seal")?,
         }))
     }
 
-    /// Stores a verified answer. Returns `false`, changing nothing, if the action isn't waiting for
-    /// one any more. `pass_expires_at` is ignored for a no.
+    /// Stores a verified answer about a call that `agent_id` made in `session_id`. Returns `false`,
+    /// changing nothing, if the action isn't waiting for one any more. `pass_expires_at` is ignored
+    /// for a no.
     pub async fn answer_held_action(
         &self,
         decision: &HeldActionDecision,
+        agent_id: &str,
+        session_id: &str,
         pass_expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        let at = now;
         let now = format_rfc3339_nanos(now);
         let mut tx = self.pool.begin().await?;
         let answered = sqlx::query(
@@ -136,6 +186,19 @@ impl SqliteStore {
             None
         };
         tx.commit().await?;
+        if answered && decision.approved {
+            let mut answers = self.answers.lock();
+            answers.retain(|_, answer| answer.ends > at);
+            let answer = Answer {
+                decision: decision.clone(),
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.to_owned(),
+                ends: pass_expires_at,
+                spent: false,
+            };
+            // Never a second time, whatever the database says.
+            answers.entry(decision.stage_id).or_insert(answer);
+        }
         self.receipt_written(receipt, answered);
         Ok(answered)
     }
@@ -148,6 +211,10 @@ impl SqliteStore {
         call_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        // First, so that nothing written to the database can bring it back.
+        if !self.answers.spend(stage_id, now) {
+            return Ok(false);
+        }
         let now = format_rfc3339_nanos(now);
         let mut tx = self.pool.begin().await?;
         let used = sqlx::query(
@@ -210,14 +277,36 @@ impl SqliteStore {
         at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE held_actions SET frozen_at = MAX(COALESCE(frozen_at, ''), ?2) \
+            // A time that is still to come was noted while the clock was ahead.
+            "UPDATE held_actions \
+             SET frozen_at = MAX(MIN(COALESCE(frozen_at, ''), ?3), ?2) \
              WHERE stage_id = ?1 AND used_at IS NULL",
         )
         .bind(stage_id.to_string())
         .bind(format_rfc3339_nanos(at))
+        .bind(format_rfc3339_nanos(Utc::now()))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Spends every unused yes to a call whose agent and session `covers`. Doesn't look at the
+    /// database, which may say something else. Returns those that could still be used at `now`.
+    pub fn spend_yeses(
+        &self,
+        now: DateTime<Utc>,
+        covers: impl Fn(&str, &str) -> bool,
+    ) -> Vec<Uuid> {
+        let mut spent = Vec::new();
+        for (stage_id, answer) in self.answers.lock().iter_mut() {
+            if !answer.spent && covers(&answer.agent_id, &answer.session_id) {
+                answer.spent = true;
+                if answer.ends > now {
+                    spent.push(*stage_id);
+                }
+            }
+        }
+        spent
     }
 
     /// Closes a held action whose yes hasn't been used. Returns `false` if it was used first.
@@ -226,6 +315,7 @@ impl SqliteStore {
         stage_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        let usable = self.answers.spend(stage_id, now);
         let closed = sqlx::query(
             "UPDATE staged_actions SET status = 'rejected_by_user', updated_at = ?2 \
              WHERE stage_id = ?1 AND status = 'pending' \
@@ -236,7 +326,7 @@ impl SqliteStore {
         .bind(format_rfc3339_nanos(now))
         .execute(&self.pool)
         .await?;
-        Ok(closed.rows_affected() == 1)
+        Ok(closed.rows_affected() == 1 || usable)
     }
 
     /// Held actions created after `since`, oldest first.

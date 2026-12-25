@@ -64,6 +64,14 @@ impl ArgsHashKey {
     pub fn hide(&self, args_sha256: &[u8; 32]) -> [u8; 32] {
         hmac_sha256(&self.0, args_sha256)
     }
+
+    /// Returns a seal for a held action whose content hashes to `digest`. Only this device's key
+    /// makes it.
+    #[must_use]
+    pub fn seal_held_action(&self, digest: &[u8; 32]) -> [u8; 32] {
+        let key = hmac_sha256(&self.0, b"icy held action v1");
+        hmac_sha256(&key, digest)
+    }
 }
 
 fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {

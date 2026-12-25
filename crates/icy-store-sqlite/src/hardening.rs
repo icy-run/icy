@@ -270,6 +270,8 @@ impl SqliteStore {
         updated_at: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let updated_str = format_rfc3339_nanos(updated_at);
+        // A closed action's yes is over too.
+        self.answers.spend(stage_id, updated_at);
         let res = sqlx::query(
             "UPDATE staged_actions SET status = ?1, updated_at = ?2 \
              WHERE stage_id = ?3 AND status = 'pending'",

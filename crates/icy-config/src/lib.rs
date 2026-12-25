@@ -11,6 +11,7 @@
 pub mod compiler;
 pub mod config;
 pub mod error;
+mod receipts;
 pub mod symcc;
 
 pub use compiler::{
@@ -34,4 +35,5 @@ pub use error::{ConfigError, FloorViolation};
 pub use icy_types::{
     AgentAuthMode, AskMode, AskTimeoutBehavior, AuthStrength, MoneyAmount, RuleOfTwoMode, Verdict,
 };
+pub use receipts::ReceiptsConfig;
 pub use symcc::{SymccProofReport, verify_bounded_by_floor};

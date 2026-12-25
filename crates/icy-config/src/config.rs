@@ -15,6 +15,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
+use crate::receipts::ReceiptsConfig;
 
 /// Supported `icy.toml` schema version.
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
@@ -65,7 +66,7 @@ static AGENT_ID_RE: LazyLock<Regex> =
 static RULE_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9_-]*$").expect("valid rule name regex"));
 
-static ENV_VAR_NAME_RE: LazyLock<Regex> =
+pub(crate) static ENV_VAR_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid env var regex"));
 
 static HTTP_HEADER_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -234,6 +235,9 @@ pub struct IcyConfig {
     /// Optional approvals through the owner's own Discord bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discord: Option<DiscordConfig>,
+    /// Optional copies of the newest receipt outside this computer (`[receipts]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<ReceiptsConfig>,
     /// Named upstream MCP servers (`[upstreams.<name>]`).
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -926,6 +930,9 @@ impl IcyConfig {
         self.validate_telegram()?;
         self.validate_slack()?;
         self.validate_discord()?;
+        if let Some(receipts) = &self.receipts {
+            receipts.validate()?;
+        }
         self.validate_upstreams()?;
         self.validate_agents()?;
         self.validate_spend_caps()?;
@@ -1167,6 +1174,7 @@ impl IcyConfig {
         let mut own: Vec<&str> = Vec::new();
         own.extend(self.telegram.iter().map(|c| c.token_env.as_str()));
         own.extend(self.discord.iter().map(|c| c.token_env.as_str()));
+        own.extend(self.receipts.iter().map(|c| c.token_env.as_str()));
         if let Some(slack) = &self.slack {
             own.extend([slack.bot_token_env.as_str(), slack.app_token_env.as_str()]);
         }

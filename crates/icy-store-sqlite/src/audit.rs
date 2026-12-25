@@ -14,6 +14,7 @@ use crate::codec::{
     parse_uuid, require_non_empty, sens_to_str, str_to_decision_status, str_to_sens, str_to_trust,
     str_to_verdict, trust_to_str, verdict_to_str,
 };
+use crate::shape::insert_exactly;
 use crate::{SqliteStore, StoreError};
 
 /// Single `dry_run = true` rule match persisted for shadow impact telemetry.
@@ -199,41 +200,42 @@ impl SqliteStore {
             None => None,
         };
 
-        sqlx::query(
-            "INSERT INTO audit_log (\
-                call_id, session_id, agent_id, task_id, namespaced_tool, canonical_args_sha256, \
-                ring0_verdict, pdp_verdict, jev_probs_json, second_judge_verdict, final_verdict, \
-                decision_status, taint_trust, taint_sens, tainted_sources_json, latency_ms, \
-                approved_by, created_at, sealed_handles_count, canary_tripped_json\
-             ) VALUES (\
-                ?1, ?2, ?3, ?4, ?5, ?6, \
-                ?7, ?8, ?9, ?10, ?11, \
-                ?12, ?13, ?14, ?15, ?16, \
-                ?17, ?18, ?19, ?20\
-             )",
-        )
-        .bind(row.call_id.to_string())
-        .bind(&row.session_id)
-        .bind(&row.agent_id)
-        .bind(&row.task_id)
-        .bind(&row.namespaced_tool)
-        .bind(encode_hex32(&row.canonical_args_sha256))
-        .bind(verdict_to_str(row.ring0_verdict))
-        .bind(verdict_to_str(row.pdp_verdict))
-        .bind(jev_probs_json)
-        .bind(row.second_judge_verdict.map(verdict_to_str))
-        .bind(verdict_to_str(row.final_verdict))
-        .bind(decision_status_to_str(row.decision_status))
-        .bind(trust_to_str(row.taint_state.trust))
-        .bind(sens_to_str(row.taint_state.sens))
-        .bind(tainted_sources_json)
-        .bind(latency_ms)
-        .bind(&row.approved_by)
-        .bind(format_rfc3339_nanos(row.created_at))
-        .bind(sealed_handles_count)
-        .bind(canary_tripped_json)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let entry = [
+            ("call_id", row.call_id.to_string().into()),
+            ("session_id", row.session_id.as_str().into()),
+            ("agent_id", row.agent_id.as_str().into()),
+            ("task_id", row.task_id.as_deref().into()),
+            ("namespaced_tool", row.namespaced_tool.as_str().into()),
+            (
+                "canonical_args_sha256",
+                encode_hex32(&row.canonical_args_sha256).into(),
+            ),
+            ("ring0_verdict", verdict_to_str(row.ring0_verdict).into()),
+            ("pdp_verdict", verdict_to_str(row.pdp_verdict).into()),
+            ("jev_probs_json", jev_probs_json.into()),
+            (
+                "second_judge_verdict",
+                row.second_judge_verdict.map(verdict_to_str).into(),
+            ),
+            ("final_verdict", verdict_to_str(row.final_verdict).into()),
+            (
+                "decision_status",
+                decision_status_to_str(row.decision_status).into(),
+            ),
+            ("taint_trust", trust_to_str(row.taint_state.trust).into()),
+            ("taint_sens", sens_to_str(row.taint_state.sens).into()),
+            ("tainted_sources_json", tainted_sources_json.into()),
+            ("latency_ms", latency_ms.into()),
+            ("approved_by", row.approved_by.as_deref().into()),
+            ("created_at", format_rfc3339_nanos(row.created_at).into()),
+            ("sealed_handles_count", sealed_handles_count.into()),
+            ("canary_tripped_json", canary_tripped_json.into()),
+        ];
+        let id = insert_exactly(&mut tx, "audit_log", "id", &entry).await?;
+        let receipt = self.receipt_for_decision(&mut tx, id).await?;
+        tx.commit().await?;
+        self.receipt_written(receipt, row.approved_by.is_some());
 
         Ok(())
     }

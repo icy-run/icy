@@ -46,6 +46,7 @@ use icy_local::{
     GatewayOptions, STARTER_ICY_TOML, ServerConfig, Verdict, execute_cli, run_freeze_command,
     run_init, run_log_local, run_login, serve_on_listener,
 };
+use icy_receipt::ReceiptSigner;
 use icy_store_sqlite::SqliteStore;
 use icy_types::{ApprovalEvent, AuditRow, CloudToDevice, DeviceToCloud, RelayFrame};
 use serde_json::{Value, json};
@@ -571,6 +572,7 @@ async fn handle_mock_cloud_ws(socket: WebSocket, state: MockCloudState) {
 struct E2eHarness {
     _tmp: TempDir,
     db_path: PathBuf,
+    device_key: VerifyingKey,
     stdio: MockStdioServer,
     http_mcp: MockHttpMcpHandle,
     cloud: MockCloudRelay,
@@ -632,7 +634,8 @@ impl E2eHarness {
         let http_mcp = MockHttpMcpHandle::start().await;
 
         let device_kp = DeviceKeyPair::generate("dev-e2e-1");
-        let cloud = MockCloudRelay::start(device_kp.verifying_key()).await;
+        let device_key = device_kp.verifying_key();
+        let cloud = MockCloudRelay::start(device_key).await;
 
         let config_toml = format!(
             r#"
@@ -687,7 +690,12 @@ verdict = "deny"
         let bundle = compile_and_verify(&config_toml, None)
             .await
             .expect("compile & SymCC-verify e2e icy.toml");
-        let store = SqliteStore::open(&db_path).await.expect("open SQLite");
+        let store = SqliteStore::open(&db_path)
+            .await
+            .expect("open SQLite")
+            .with_receipts(ReceiptSigner::new(device_kp.signing_key().clone()), false)
+            .await
+            .expect("sign receipts");
 
         let mut options = GatewayOptions::new(device_kp)
             .with_cloud_verifying_key(Some(cloud.verifying_key()))
@@ -738,6 +746,7 @@ verdict = "deny"
         Self {
             _tmp: tmp,
             db_path,
+            device_key,
             stdio,
             http_mcp,
             cloud,
@@ -1050,6 +1059,28 @@ async fn e2e_ask_approved_and_ask_denied() {
     assert!(deny_row.verify_monotonicity());
     assert_eq!(deny_row.final_verdict, Verdict::Deny);
     assert!(deny_row.approved_by.is_none());
+
+    // --- Receipts: both decisions, both signed answers, and the one call that went out ---
+    // An answer's receipt is written beside the call, so the last one can come a moment later.
+    let store = h.gateway.store();
+    let mut report;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        report = store
+            .check_receipts(vec![h.device_key], Vec::new(), &[])
+            .await
+            .expect("check receipts");
+        if report.kinds.get("answer") == Some(&2) || tokio::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let count = |kind: &str| report.kinds.get(kind).copied().unwrap_or(0);
+    assert_eq!(count("decision"), 2, "{:?}", report.kinds);
+    assert_eq!(count("answer"), 2, "{:?}", report.kinds);
+    assert_eq!(count("sent"), 1, "{:?}", report.kinds);
+    assert_eq!(count("result"), 1, "{:?}", report.kinds);
 
     h.shutdown().await;
 }

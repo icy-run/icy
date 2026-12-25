@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::shape::{Cell, insert_exactly};
 use crate::{SqliteStore, StoreError};
 
 /// Longest `detail` kept for a failed or unknown result.
@@ -58,15 +59,24 @@ impl SqliteStore {
         call_id: Uuid,
         policy_sha256: &str,
     ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO call_outcomes (call_id, phase, policy_sha256, created_at) \
-             VALUES (?1, 'started', ?2, ?3)",
-        )
-        .bind(call_id.to_string())
-        .bind(policy_sha256)
-        .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let entry = [
+            ("call_id", call_id.to_string().into()),
+            ("phase", "started".into()),
+            ("policy_sha256", policy_sha256.into()),
+            ("outcome", Cell::Empty),
+            ("detail", Cell::Empty),
+            (
+                "created_at",
+                Utc::now()
+                    .to_rfc3339_opts(SecondsFormat::Millis, true)
+                    .into(),
+            ),
+        ];
+        let id = insert_exactly(&mut tx, "call_outcomes", "id", &entry).await?;
+        let receipt = self.receipt_for_sent(&mut tx, id).await?;
+        tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(())
     }
 
@@ -78,16 +88,24 @@ impl SqliteStore {
         detail: Option<&str>,
     ) -> Result<(), StoreError> {
         let detail = detail.map(|d| d.chars().take(MAX_DETAIL_CHARS).collect::<String>());
-        sqlx::query(
-            "INSERT INTO call_outcomes (call_id, phase, outcome, detail, created_at) \
-             VALUES (?1, 'result', ?2, ?3, ?4)",
-        )
-        .bind(call_id.to_string())
-        .bind(outcome.as_str())
-        .bind(detail)
-        .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let entry = [
+            ("call_id", call_id.to_string().into()),
+            ("phase", "result".into()),
+            ("policy_sha256", Cell::Empty),
+            ("outcome", outcome.as_str().into()),
+            ("detail", detail.into()),
+            (
+                "created_at",
+                Utc::now()
+                    .to_rfc3339_opts(SecondsFormat::Millis, true)
+                    .into(),
+            ),
+        ];
+        let id = insert_exactly(&mut tx, "call_outcomes", "id", &entry).await?;
+        let receipt = self.receipt_for_result(&mut tx, id).await?;
+        tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(())
     }
 

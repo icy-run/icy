@@ -73,10 +73,8 @@ loop_window_seconds = 60
 repeat_after_deny = "ask"     # after a block, same tool aimed at a different target
 repeat_after_deny_seconds = 120
 
-# Audit head anchoring: publish the chain head to somewhere the agent can't write.
-# [audit]
-# anchor = "optional"           # "off" (default), "optional" or "required" (refuse to serve if it fails)
-# anchor_file = "/path/outside/the/agents/reach/icy-anchors.txt"
-# anchor_url = "https://example.invalid/icy-anchor"   # must be https; may be signed with anchor_secret_env
-# anchor_secret_env = "ICY_ANCHOR_SECRET"
-# anchor_interval_seconds = 300
+# Copy the newest signed receipt's number and hash to a private GitHub repository, so a cut or
+# rewritten log shows in `icy audit verify`. See docs/receipts.md.
+# [receipts]
+# github_repo = "your-name/icy-receipts"
+# token_env = "ICY_RECEIPTS_TOKEN"   # the variable's name, never the token

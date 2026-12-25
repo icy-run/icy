@@ -2006,6 +2006,7 @@ name = "icy-local"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "ed25519-dalek",
@@ -2022,6 +2023,7 @@ dependencies = [
  "icy-local-stack",
  "icy-ml-types",
  "icy-pdp",
+ "icy-receipt",
  "icy-sandbox",
  "icy-store-sqlite",
  "icy-types",
@@ -2179,6 +2181,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "icy-receipt"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "icy-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -2198,6 +2214,7 @@ name = "icy-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "icy-receipt",
  "icy-types",
  "iso_currency",
  "rust_decimal",

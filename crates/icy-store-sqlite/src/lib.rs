@@ -8,6 +8,8 @@
 //! - `spend_ledger` (exact `rust_decimal::Decimal` aggregation + fail-closed idempotency)
 //! - `tool_schema_pins` (MCP tool SHA-256 pinning & rug-pull detection)
 //! - `audit_log` (append-only via SQLite triggers + fail-closed verdict monotonicity)
+//! - `receipts` (signed and linked: one for each `audit_log` and `call_outcomes` entry, answer and
+//!   freeze, checked by `icy audit verify`. The other tables have none)
 //! - `canary_tokens` (planted decoy token SHA-256 digests and trip timestamps; zero plaintext)
 
 mod audit;
@@ -20,7 +22,9 @@ mod held;
 mod open_calls;
 mod outcomes;
 mod pins;
+mod receipts;
 mod requests;
+mod shape;
 mod spend;
 mod taint;
 mod telemetry;
@@ -45,6 +49,7 @@ pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
+pub use crate::receipts::{ErasableReceipt, Followed, ReceiptReport};
 pub use crate::requests::CallRequest;
 pub use crate::spend::{SpendOutcome, SpendRecord};
 pub use crate::taint::ArtifactKind;
@@ -55,10 +60,19 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_POOL_MAX_CONNECTIONS: u32 = 8;
 
+/// Settings SQLite recommends for a file someone else may have written: definitions in it can't call
+/// functions with side effects, and damaged pages are noticed earlier.
+fn distrust_file(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .pragma("trusted_schema", "OFF")
+        .pragma("cell_size_check", "ON")
+}
+
 /// Handle to the embedded SQLite (WAL) database pool.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    receipts: Option<receipts::ReceiptLog>,
 }
 
 impl SqliteStore {
@@ -82,6 +96,7 @@ impl SqliteStore {
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(FILE_POOL_MAX_CONNECTIONS)
@@ -90,7 +105,10 @@ impl SqliteStore {
 
         MIGRATOR.run(&pool).await?;
         tracing::debug!(path = %path.display(), "opened SQLite WAL store");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Opens an ephemeral in-memory SQLite database on a single pinned connection with
@@ -115,7 +133,10 @@ impl SqliteStore {
 
         MIGRATOR.run(&pool).await?;
         tracing::debug!("opened in-memory SQLite store");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Opens an existing SQLite database strictly read-only without creating files or running
@@ -126,13 +147,17 @@ impl SqliteStore {
             .create_if_missing(false)
             .read_only(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(options)
             .await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Runs read-only `PRAGMA journal_mode` and `PRAGMA integrity_check` diagnostics.
@@ -170,7 +195,10 @@ impl SqliteStore {
     /// Wraps an already-initialized [`SqlitePool`].
     #[must_use]
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            receipts: None,
+        }
     }
 
     /// Returns a reference to the underlying [`SqlitePool`].

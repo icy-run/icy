@@ -293,6 +293,12 @@ pub enum Command {
         #[command(subcommand)]
         command: LogCommand,
     },
+    /// Check that nobody changed the log.
+    Audit {
+        /// Audit subcommand.
+        #[command(subcommand)]
+        command: crate::receipts::AuditCommand,
+    },
     /// Manage upstream MCP tool schema SHA-256 pins.
     Pin {
         /// Pin subcommand.
@@ -691,6 +697,7 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
         Command::Log { command } => match command {
             LogCommand::Local { db, limit, json } => run_log_local(&db, limit, json).await,
         },
+        Command::Audit { command } => crate::receipts::run(command).await,
         Command::Pin { command } => match command {
             PinCommand::Refresh {
                 config,
@@ -1032,7 +1039,26 @@ fn saved_admin_token(given: Option<String>, key_dir: Option<&Path>) -> LocalResu
     }
 }
 
-/// Starts the full local MCP gateway (`icy up`) until `Ctrl-C`.
+/// How long icy waits for open connections before it stops anyway.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Waits for Ctrl-C, or for the signal that systemd and launchd stop a service with.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Starts the full local MCP gateway (`icy up`) until it is asked to stop.
 pub async fn run_up(
     config_path: &Path,
     db_path: &Path,
@@ -1070,6 +1096,15 @@ pub async fn run_up(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home_dir.join(FREEZE_STATE_FILENAME));
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
+
+    let (store, mut receipts) = crate::receipts::start(
+        store,
+        &device_keypair,
+        &freeze_latch,
+        bundle.config.receipts.as_ref(),
+        crate::receipt_record::ReceiptRecord::new(&home_dir, db_path)?,
+    )
+    .await?;
 
     let telegram = bundle
         .config
@@ -1117,13 +1152,24 @@ pub async fn run_up(
         None => server_cfg.with_admin_token(admin_token),
     };
 
-    let serve_result = bind_and_serve(&listen_addr, Arc::clone(&gateway), server_cfg, async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("received Ctrl-C; shutting down icy-local gateway");
-    })
-    .await;
+    let (stopping, stop_began) = tokio::sync::oneshot::channel();
+    let serve = bind_and_serve(&listen_addr, Arc::clone(&gateway), server_cfg, async {
+        stop_requested().await;
+        tracing::info!("asked to stop; shutting down icy-local gateway");
+        let _ = stopping.send(());
+    });
+    // An agent that keeps its connection open must not hold up the last receipts.
+    let serve_result = tokio::select! {
+        result = serve => result,
+        Ok(()) = async {
+            let began = stop_began.await;
+            tokio::time::sleep(STOP_GRACE).await;
+            began
+        } => Ok(()),
+    };
 
     runtime_handle.shutdown().await;
+    receipts.finish().await;
     serve_result
 }
 

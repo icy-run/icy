@@ -130,7 +130,13 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?;
         }
+        let receipt = if answered {
+            self.receipt_for_held_answer(&mut tx, decision).await?
+        } else {
+            None
+        };
         tx.commit().await?;
+        self.receipt_written(receipt, answered);
         Ok(answered)
     }
 

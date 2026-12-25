@@ -23,6 +23,7 @@ members = [
     "crates/icy-ml-bench",
     "crates/icy-local-stack",
     "crates/icy-sandbox",
+    "crates/icy-receipt",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ icy-config = { version = "0.1.0", path = "crates/icy-config" }
 icy-decider = { version = "0.1.0", path = "crates/icy-decider" }
 icy-intent = { version = "0.1.0", path = "crates/icy-intent" }
 icy-pdp = { version = "0.1.0", path = "crates/icy-pdp" }
+icy-receipt = { version = "0.1.0", path = "crates/icy-receipt" }
 icy-sandbox = { version = "0.1.0", path = "crates/icy-sandbox" }
 icy-store-sqlite = { version = "0.1.0", path = "crates/icy-store-sqlite" }
 icy-types = { version = "0.1.0", path = "crates/icy-types" }

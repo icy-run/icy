@@ -759,8 +759,15 @@ async fn connect_single_upstream(
                 message: "stdio upstream missing command".to_owned(),
             })?;
             UpstreamClient::Stdio(Box::new(
-                StdioUpstreamClient::spawn(name, cmd, &cfg.args, &cfg.allowed_roots, timeout)
-                    .await?,
+                StdioUpstreamClient::spawn(
+                    name,
+                    cmd,
+                    &cfg.args,
+                    &cfg.allowed_roots,
+                    &cfg.env_allow,
+                    timeout,
+                )
+                .await?,
             ))
         }
         UpstreamTransport::Http => {

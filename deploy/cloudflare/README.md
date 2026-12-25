@@ -68,6 +68,8 @@ icy connects out to the inbox, so you don't open a port on your computer.
   it closes, and the agent, tool and verdict of the last 1,000 calls. It is all in your Cloudflare
   account, and none of it goes to icy.run.
 - **Freeze** stops every connected computer. One that is offline freezes when it reconnects.
+  To stop it sooner, set `max_offline_secs = 300` under `[cloud]` in its `icy.toml`: icy then refuses
+  every call once it has been offline for five minutes.
 
 ## Work on it
 

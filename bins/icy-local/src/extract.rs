@@ -13,6 +13,7 @@ use icy_canon::check_forbidden_ip;
 use icy_pdp::taint_observation;
 use icy_types::{CanonicalPath, SensitivityLevel, TaintState, TrustLevel};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 /// Deterministic security metadata extracted from an MCP `tools/call` argument map.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,7 +55,12 @@ impl ExtractedCallMetadata {
     /// With `checks_paths`, a found path has to be inside the allowed folders like any other. A
     /// server without `allowed_roots` may well use `/v1/users` for something else, so there it is
     /// a question and not a refusal.
-    pub fn settle_found(&mut self, checks_paths: bool, has_spend_caps: bool) -> Vec<String> {
+    pub fn settle_found(
+        &mut self,
+        checks_paths: bool,
+        has_spend_caps: bool,
+        moves_money: bool,
+    ) -> Vec<String> {
         let mut asks: Vec<String> = self.unchecked.iter().map(|&r| r.to_owned()).collect();
         let found = std::mem::take(&mut self.found_paths);
         if checks_paths {
@@ -70,8 +76,32 @@ impl ExtractedCallMetadata {
         }
         if has_spend_caps && self.uncounted_amount {
             asks.push("amount_not_counted".to_owned());
+        } else if has_spend_caps && moves_money && !self.has_counted_amount() {
+            asks.push("payment_without_amount".to_owned());
         }
         asks
+    }
+
+    /// Whether the spend caps get an amount above zero. Some tools take zero as "all of it".
+    fn has_counted_amount(&self) -> bool {
+        self.raw_money_json.as_deref().is_some_and(|raw| {
+            // An amount that can't be read is refused later on, so it isn't missing.
+            icy_canon::parse_money_amount_json(raw).map_or(true, |money| !money.amount.is_zero())
+        })
+    }
+
+    /// Fills in what the spend caps need when a payment doesn't say it, so that each such call is
+    /// a payment of its own to an unknown payee. Returns the key if it was made up here.
+    pub fn complete_payment(&mut self, call_id: Uuid) -> Option<String> {
+        self.raw_money_json.as_ref()?;
+        self.spend_payee
+            .get_or_insert_with(|| format!("no payee named ({call_id})"));
+        if self.spend_idempotency_key.is_some() {
+            return None;
+        }
+        let key = format!("icy:{call_id}");
+        self.spend_idempotency_key = Some(key.clone());
+        Some(key)
     }
 }
 
@@ -300,18 +330,27 @@ pub fn extract_call_metadata(tool_name: &str, args: &Map<String, Value>) -> Extr
         }
     }
 
-    // Strict monetary payload extraction: preserve raw JSON value types verbatim so icy-canon
-    // rejects non-string numbers (e.g. floats) or unknown fields fail-closed.
+    // icy-canon wants the amount as text, and refuses anything it can't read exactly.
     if let Some(money_val) = args.get("money") {
-        if let Ok(serialized) = serde_json::to_string(money_val) {
+        let mut money_val = money_val.clone();
+        if let Some(money) = money_val.as_object_mut() {
+            for (key, val) in money {
+                match key.as_str() {
+                    "amount" => *val = exact_amount(val),
+                    "currency" => *val = upper_currency(val),
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(serialized) = serde_json::to_string(&money_val) {
             meta.raw_money_json = Some(serialized);
         }
     } else if let (Some(amount_val), Some(currency_val)) =
         (args.get("amount"), args.get("currency"))
     {
         let mut money_obj = Map::new();
-        money_obj.insert("amount".to_owned(), amount_val.clone());
-        money_obj.insert("currency".to_owned(), currency_val.clone());
+        money_obj.insert("amount".to_owned(), exact_amount(amount_val));
+        money_obj.insert("currency".to_owned(), upper_currency(currency_val));
         if let Ok(serialized) = serde_json::to_string(&Value::Object(money_obj)) {
             meta.raw_money_json = Some(serialized);
         }
@@ -590,6 +629,29 @@ fn looks_like_path(text: &str) -> bool {
         || text.split(['/', '\\']).any(|part| part == "..")
 }
 
+/// A plain JSON number as the same number in text: `10.5` as `"10.5"`. Up to 15 digits that is
+/// exact. Anything else stays as it is, and icy-canon refuses it.
+fn exact_amount(val: &Value) -> Value {
+    let Value::Number(number) = val else {
+        return val.clone();
+    };
+    let text = number.to_string();
+    let digits = text.chars().filter(char::is_ascii_digit).count();
+    if digits <= 15 && text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        Value::String(text)
+    } else {
+        val.clone()
+    }
+}
+
+/// `usd` as `USD`.
+fn upper_currency(val: &Value) -> Value {
+    match val.as_str() {
+        Some(text) if text.len() == 3 => Value::String(text.to_ascii_uppercase()),
+        _ => val.clone(),
+    }
+}
+
 /// A number written as text, with or without a currency: `48.00`, `$1,200` or `48 USD`.
 fn looks_like_amount(text: &str) -> bool {
     text.len() <= 40
@@ -762,13 +824,13 @@ mod tests {
             json!({ "target": " FILE:/etc/passwd " }),
         ] {
             let mut meta = found("copy", args.clone());
-            assert!(meta.settle_found(true, false).is_empty(), "{args}");
+            assert!(meta.settle_found(true, false, false).is_empty(), "{args}");
             assert_eq!(meta.candidate_paths, ["/etc/passwd"], "{args}");
             assert_eq!(meta.primary_target.as_deref(), Some("/etc/passwd"));
 
             let mut meta = found("copy", args.clone());
             assert_eq!(
-                meta.settle_found(false, false),
+                meta.settle_found(false, false, false),
                 ["path_without_allowed_roots"],
                 "{args}"
             );
@@ -802,7 +864,10 @@ mod tests {
             }
         }
         let mut meta = found("load", json!({ "target": "gopher://127.0.0.1:6379/x" }));
-        assert_eq!(meta.settle_found(true, false), ["address_not_checked"]);
+        assert_eq!(
+            meta.settle_found(true, false, false),
+            ["address_not_checked"]
+        );
     }
 
     #[test]
@@ -826,7 +891,7 @@ mod tests {
         ] {
             let mut meta = found("connect", args.clone());
             assert_eq!(
-                meta.settle_found(true, true),
+                meta.settle_found(true, true, false),
                 ["address_not_checked"],
                 "{args}"
             );
@@ -839,7 +904,7 @@ mod tests {
         ] {
             assert!(
                 found("connect", args.clone())
-                    .settle_found(true, true)
+                    .settle_found(true, true, false)
                     .is_empty(),
                 "{args}"
             );
@@ -849,7 +914,10 @@ mod tests {
     #[test]
     fn a_private_address_does_not_hide_a_path() {
         let mut meta = found("copy", json!({ "from": "127.0.0.1/../../etc/passwd" }));
-        assert_eq!(meta.settle_found(true, false), ["address_not_checked"]);
+        assert_eq!(
+            meta.settle_found(true, false, false),
+            ["address_not_checked"]
+        );
         assert_eq!(meta.candidate_paths, ["127.0.0.1/../../etc/passwd"]);
     }
 
@@ -882,13 +950,49 @@ mod tests {
                 "file": "notes/a.md"
             }),
         );
-        assert!(meta.settle_found(true, true).is_empty());
+        assert!(meta.settle_found(true, true, false).is_empty());
         assert_eq!(meta.candidate_paths, Vec::<String>::new());
         assert_eq!(meta.candidate_urls, Vec::<String>::new());
         assert_eq!(
             found("search_files", json!({ "pattern": "/etc/*" })).found_paths,
             ["/etc/*"]
         );
+    }
+
+    #[test]
+    fn asks_about_a_payment_without_an_amount() {
+        for (args, asks) in [
+            (json!({ "order_id": "A-1" }), true),
+            (json!({ "amount": null, "currency": "USD" }), false),
+            (json!({ "amount": "0.00", "currency": "USD" }), true),
+            (json!({ "amount": 10, "currency": "usd" }), false),
+        ] {
+            let mut meta = found("refund", args.clone());
+            let expected: &[&str] = if asks {
+                &["payment_without_amount"]
+            } else {
+                &[]
+            };
+            assert_eq!(meta.settle_found(true, true, true), expected, "{args}");
+            assert!(meta.settle_found(true, false, true).is_empty(), "{args}");
+        }
+    }
+
+    #[test]
+    fn reads_a_plain_number_as_an_amount() {
+        let money = |amount: Value| {
+            found("pay", json!({ "amount": amount, "currency": "usd" }))
+                .raw_money_json
+                .unwrap()
+        };
+        assert_eq!(money(json!(10.5)), r#"{"amount":"10.5","currency":"USD"}"#);
+        assert_eq!(money(json!(1000)), r#"{"amount":"1000","currency":"USD"}"#);
+        for unclear in [json!(-5), json!(1e30), json!(0.1 + 0.2), json!(true)] {
+            assert!(
+                icy_canon::parse_money_amount_json(&money(unclear.clone())).is_err(),
+                "{unclear}"
+            );
+        }
     }
 
     #[test]
@@ -905,11 +1009,15 @@ mod tests {
         ] {
             let mut meta = found("pay", args.clone());
             assert_eq!(
-                meta.settle_found(true, true),
+                meta.settle_found(true, true, false),
                 ["amount_not_counted"],
                 "{args}"
             );
-            assert!(found("pay", args).settle_found(true, false).is_empty());
+            assert!(
+                found("pay", args)
+                    .settle_found(true, false, false)
+                    .is_empty()
+            );
         }
         for args in [
             json!({ "amount": "48.00", "currency": "USD" }),
@@ -919,7 +1027,7 @@ mod tests {
         ] {
             assert!(
                 found("pay", args.clone())
-                    .settle_found(true, true)
+                    .settle_found(true, true, false)
                     .is_empty(),
                 "{args}"
             );
@@ -935,7 +1043,7 @@ mod tests {
         let many: Vec<String> = (0..100).map(|i| format!("/tmp/{i}")).collect();
         for args in [json!({ "x": deep }), json!({ "x": many })] {
             let mut meta = found("copy", args);
-            assert_eq!(meta.settle_found(true, false), [TOO_MUCH_TO_CHECK]);
+            assert_eq!(meta.settle_found(true, false, false), [TOO_MUCH_TO_CHECK]);
         }
     }
 }

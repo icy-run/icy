@@ -16,7 +16,8 @@ is wrong, and 2 if the log is fine but the outside copy couldn't be read.
 
 icy also notes the newest receipt in `~/.icy/receipts`, every few seconds and when it stops. So someone
 who can change `icy.db` but not `~/.icy` can't delete all receipts, cut the log or put back an older one
-and have icy start again as if nothing happened: verify compares the log with the note.
+and have icy start again as if nothing happened. Once icy has noted that a receipt went missing, verify
+goes on saying so, even if the log looks right again.
 
 ## Keep a copy outside your computer
 
@@ -60,23 +61,36 @@ it. Your private key isn't in it, but the log is, so keep the folder private. It
 Don't copy `icy.db` by itself while icy runs. The newest entries can still be in `icy.db-wal`, and
 verify would report them as missing.
 
-## After a change you made yourself
+## Back up and restore
 
-- **You deleted `icy.db` or started a new one.** icy's note and the outside copy still know the old log, so verify reports it
-  as missing. Pass the ID it prints with `--earlier-log`.
-- **You made a new device key.** Pass the earlier public key with `--trust-key`.
+Back up with `icy audit copy`, or stop icy first and copy `icy.db`. A plain copy made while icy runs can
+miss entries.
 
-- **You put back an older `icy.db`.** Verify can't tell that from tampering and keeps reporting it. If you
-  restore a backup, restore `~/.icy/receipts` from the same moment too. With an outside copy, the report
-  stays. To start clean, move `icy.db` away and use `--earlier-log`.
+If you put back a backup, or delete or replace `icy.db`, verify can't tell that from tampering and reports
+it. Tell icy that it was you:
+
+```sh
+icy audit accept-restore        # shows what was lost
+icy audit accept-restore --yes  # accepts it
+```
+
+This signs a record in `~/.icy/receipts`. Verify passes again, and always shows when a loss was accepted.
+A later loss needs its own yes. Nobody can do this with access to `icy.db` alone.
+
+The outside copy still reports the loss, because someone who can use your key could have accepted it. If
+the date is yours, add `--accepted-restore` and the ID that verify prints. For a log you deleted, there is
+also `--earlier-log`.
+
+If you made a new device key, pass the earlier public key with `--trust-key`.
 
 ## What it doesn't show
 
 - **Anything before the first receipt.** Entries from an older icy are counted. Verify
   notices if one is removed, but not if one is edited.
-- **The last moments.** Entries from the seconds since icy's last note can be cut off unseen. Against
-  someone who can use `~/.icy`, that is everything since the last outside copy, or everything if you
-  haven't set one up.
+- **The last seconds before a crash.** If icy is killed or the power fails, entries since its last note can
+  be cut off unseen.
+- **Changes by someone who can use `~/.icy`**, since the last outside copy. Without an outside copy, any
+  change they make.
 - **What icy didn't get to write.** If icy is killed or the power fails, the log can miss a decision,
   answer or freeze from that moment. A call that was sent is always in it.
 - **Other tables.** The reasons for a refusal that `icy log local` shows have no receipts.

@@ -85,7 +85,7 @@ pub struct Receipt {
 }
 
 /// The newest receipt of a chain. A copy kept elsewhere shows if the log was rewritten or cut.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Head {
     /// The chain it belongs to.
     pub chain: Uuid,

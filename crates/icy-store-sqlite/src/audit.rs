@@ -235,10 +235,11 @@ impl SqliteStore {
         .bind(canary_tripped_json)
         .execute(&mut *tx)
         .await?;
-        self.receipt_for_decision(&mut tx, entry.last_insert_rowid())
+        let receipt = self
+            .receipt_for_decision(&mut tx, entry.last_insert_rowid())
             .await?;
         tx.commit().await?;
-        self.receipt_written(row.approved_by.is_some());
+        self.receipt_written(receipt, row.approved_by.is_some());
 
         Ok(())
     }

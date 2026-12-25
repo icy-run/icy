@@ -33,10 +33,12 @@ use crate::keys::{
     DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, create_private_dir,
     default_icy_home_dir, parse_verifying_key_hex,
 };
-use crate::receipt_record::{self, ReceiptRecord};
+use crate::receipt_record::{self, AcceptedRestore, ReceiptRecord};
 
 const GITHUB_API: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Name of the log in a folder made by `icy audit copy`.
+const COPIED_LOG: &str = "icy.db";
 /// Time between notes in `~/.icy`.
 const NOTE_INTERVAL: Duration = Duration::from_secs(5);
 /// Wait after an answer or a freeze, so several at once make one copy.
@@ -65,9 +67,26 @@ pub enum AuditCommand {
         /// An earlier log that you deleted or replaced yourself.
         #[arg(long)]
         earlier_log: Vec<Uuid>,
+        /// A restore you accepted, by its ID, to accept it for the outside copy too.
+        #[arg(long)]
+        accepted_restore: Vec<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Accept that the log lost receipts, because you put back a backup, or deleted or replaced
+    /// `icy.db` yourself. Signs a record that `verify` goes on showing. Without `--yes`, only lists
+    /// what is lost.
+    AcceptRestore {
+        /// Path to the local SQLite database.
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Directory that holds this device's key, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Accept it.
+        #[arg(long)]
+        yes: bool,
     },
     /// Copy the log to a new folder, with what another computer needs to check it. Works while icy
     /// runs. The private key isn't copied.
@@ -91,6 +110,7 @@ pub struct ReceiptTasks {
     tasks: Vec<JoinHandle<()>>,
     store: SqliteStore,
     record: Arc<Mutex<ReceiptRecord>>,
+    key: VerifyingKey,
     copy: Option<Arc<GitHubCopy>>,
 }
 
@@ -108,7 +128,7 @@ impl ReceiptTasks {
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        if let Err(err) = self.record.lock().await.save(&self.store).await {
+        if let Err(err) = self.record.lock().await.save(&self.store, &self.key).await {
             tracing::error!(error = %err, "the last receipt was not noted");
         }
         if let Some(copy) = self.copy.take() {
@@ -135,7 +155,8 @@ pub(crate) async fn start(
     let store = store
         .with_receipts(ReceiptSigner::new(device.signing_key().clone()), frozen)
         .await?;
-    if record.save(&store).await? > 0 {
+    let key = device.verifying_key();
+    if record.save(&store, &key).await? > 0 {
         tracing::error!(
             "the log has lost receipts that icy signed. Someone changed it, or put back an older \
              file. Run icy audit verify"
@@ -168,7 +189,7 @@ pub(crate) async fn start(
     tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(NOTE_INTERVAL).await;
-            if let Err(err) = notes.lock().await.save(&log).await {
+            if let Err(err) = notes.lock().await.save(&log, &key).await {
                 tracing::error!(error = %err, "the newest receipt was not noted; icy will try again");
             }
         }
@@ -191,6 +212,7 @@ pub(crate) async fn start(
         tasks,
         store: store.clone(),
         record,
+        key,
         copy,
     };
     Ok((store, tasks))
@@ -444,6 +466,7 @@ pub(crate) async fn run(command: AuditCommand) -> LocalResult<String> {
             key_dir,
             trust_key,
             earlier_log,
+            accepted_restore,
             json,
         } => {
             let home = home(key_dir);
@@ -452,7 +475,14 @@ pub(crate) async fn run(command: AuditCommand) -> LocalResult<String> {
                 Some(config) => Some(read_copies(&config, &keys).await),
                 None => None,
             };
-            verify(&db, &home, keys, copy, &earlier_log, json).await
+            let owned = Owned {
+                earlier_logs: earlier_log,
+                restores: accepted_restore,
+            };
+            verify(&db, &home, keys, copy, &owned, json).await
+        }
+        AuditCommand::AcceptRestore { db, key_dir, yes } => {
+            accept_restore(&db, &home(key_dir), yes).await
         }
         AuditCommand::Copy { to, db, key_dir } => copy_log(&db, &home(key_dir), &to).await,
     }
@@ -486,14 +516,55 @@ async fn copy_log(db: &Path, home: &Path, to: &Path) -> LocalResult<String> {
         to.join(DEVICE_META_FILENAME),
     )?;
     // The notes first: a log may be ahead of them, never behind.
-    receipt_record::copy_notes(home, db, chain_of(&store).await, to)?;
-    let copied = store.copy_to(&to.join("icy.db")).await;
+    receipt_record::copy_notes(home, db, chain_of(&store).await, to, COPIED_LOG)?;
+    let copied = store.copy_to(&to.join(COPIED_LOG)).await;
     store.close().await;
     copied?;
     let to = to.display();
     Ok(format!(
-        "Copied to {to}. Check it with:\nicy audit verify --db {to}/icy.db --key-dir {to}"
+        "Copied to {to}. Check it with:\nicy audit verify --db {to}/{COPIED_LOG} --key-dir {to}"
     ))
+}
+
+/// Lists the losses icy noted, and accepts them if the owner says `yes`.
+async fn accept_restore(db: &Path, home: &Path, yes: bool) -> LocalResult<String> {
+    let device = DeviceKeyPair::load_from_dir(home)?;
+    let store = open_log(db).await?;
+    let signer = yes.then(|| ReceiptSigner::new(device.signing_key().clone()));
+    let losses = ReceiptRecord::new(home, db)?
+        .accept(&store, &device.verifying_key(), signer.as_ref())
+        .await;
+    store.close().await;
+    let losses = losses?;
+    if losses.is_empty() {
+        return Ok("icy hasn't noted any lost receipts, so there is nothing to accept.".to_owned());
+    }
+    let mut lines =
+        vec!["The log no longer has these receipts, or what led up to them:".to_owned()];
+    lines.extend(
+        losses
+            .iter()
+            .map(|lost| format!("- number {} of log {}", lost.seq, lost.chain)),
+    );
+    lines.push(
+        if yes {
+            "Accepted. icy audit verify goes on showing this."
+        } else {
+            "If you put back a backup, or deleted or replaced the log yourself, run this again with \
+             --yes. If you didn't, someone changed the log: don't accept it."
+        }
+        .to_owned(),
+    );
+    Ok(lines.join("\n"))
+}
+
+/// Changes the owner says they made.
+#[derive(Default)]
+struct Owned {
+    /// Logs they deleted or replaced.
+    earlier_logs: Vec<Uuid>,
+    /// IDs of restores they accepted, to apply to the outside copy.
+    restores: Vec<String>,
 }
 
 /// What the log was compared with.
@@ -505,6 +576,8 @@ struct Compared {
     copied: Option<u64>,
     /// Why the outside copy couldn't be read.
     unread: Option<String>,
+    /// Restores the owner accepted on this computer.
+    accepted: Vec<AcceptedRestore>,
 }
 
 /// Checks the log in `db`. `copy` is what the outside copy holds, or why it couldn't be read.
@@ -513,7 +586,7 @@ async fn verify(
     home: &Path,
     keys: Vec<VerifyingKey>,
     copy: Option<LocalResult<Vec<Head>>>,
-    earlier_logs: &[Uuid],
+    owned: &Owned,
     json: bool,
 ) -> LocalResult<String> {
     let store = open_log(db).await?;
@@ -527,9 +600,26 @@ async fn verify(
         }
         None => None,
     };
+    let mut copied = copied;
+    for id in &owned.restores {
+        let Some(restore) = noted.accepted.iter().find(|restore| restore.id == *id) else {
+            return Err(LocalError::Cli(format!(
+                "there is no accepted restore {id}"
+            )));
+        };
+        if let Some(copied) = &mut copied {
+            *copied = without_lost(&store, std::mem::take(copied), restore).await?;
+        }
+    }
+    let mut back = Vec::new();
+    for lost in &noted.lost {
+        if store.has_receipt(lost.seq, &lost.hash).await? {
+            back.push(lost.seq);
+        }
+    }
     let outside = noted.heads.iter().chain(copied.iter().flatten());
     let checked = store
-        .check_receipts(keys, outside.cloned().collect(), earlier_logs)
+        .check_receipts(keys, outside.cloned().collect(), &owned.earlier_logs)
         .await;
     store.close().await;
     let mut report = match checked {
@@ -550,6 +640,12 @@ async fn verify(
     if report.chain.receipts == 0 && report.problems.is_empty() {
         report.problems.add("There are no receipts.".to_owned());
     }
+    for seq in back {
+        report.problems.add(format!(
+            "The log was changed while icy ran: receipt {seq} or what followed it was missing for a \
+             time. It seems to be back."
+        ));
+    }
     if noted.unsigned > 0 {
         report.problems.add(format!(
             "icy's note of how far the log reaches, in {}, was changed or signed with a key you \
@@ -563,12 +659,14 @@ async fn verify(
         let ours = heads.iter().filter(|head| Some(head.chain) == chain);
         ours.map(|head| head.seq).max()
     };
+    compared.accepted = noted.accepted;
     compared.noted = reach(&noted.heads);
     compared.copied = copied.map(|heads| reach(&heads).unwrap_or(0));
     let text = if json {
         let mut value = serde_json::to_value(&report)?;
         value["noted_up_to"] = json!(compared.noted);
         value["copied_up_to"] = json!(compared.copied);
+        value["accepted_restores"] = json!(compared.accepted);
         value["copy_error"] = json!(compared.unread);
         value["not_shown"] = json!(not_shown(&report, &compared));
         serde_json::to_string_pretty(&value)?
@@ -589,6 +687,25 @@ async fn verify(
         });
     }
     Err(LocalError::Exit { code, stderr: text })
+}
+
+/// Drops the outside copies of receipts that `restore` lost.
+async fn without_lost(
+    store: &SqliteStore,
+    copied: Vec<Head>,
+    restore: &AcceptedRestore,
+) -> LocalResult<Vec<Head>> {
+    let mut kept = Vec::new();
+    for copy in copied {
+        let covered = restore
+            .lost
+            .iter()
+            .any(|lost| lost.chain == copy.chain && copy.seq <= lost.seq);
+        if !covered || store.has_receipt(copy.seq, &copy.hash).await? {
+            kept.push(copy);
+        }
+    }
+    Ok(kept)
 }
 
 /// What could have happened without this check noticing.
@@ -615,8 +732,8 @@ fn not_shown(report: &ReceiptReport, compared: &Compared) -> Vec<String> {
         ));
     }
     list.push(
-        "Entries cut off in the seconds after icy's newest note, and a decision, answer or freeze \
-         that icy didn't get to write because it was killed or lost power."
+        "If icy was killed or lost power: entries cut off from its last few seconds, and a decision, \
+         answer or freeze that it didn't get to write."
             .to_owned(),
     );
     list.push(
@@ -657,6 +774,27 @@ fn describe(report: &ReceiptReport, compared: &Compared) -> String {
         (None, Some(copied)) => format!("Outside copy: reaches receipt {copied} of {last}."),
         (None, None) => "No outside copy is set up.".to_owned(),
     });
+    for restore in &compared.accepted {
+        let numbers: Vec<String> = restore
+            .lost
+            .iter()
+            .map(|lost| lost.seq.to_string())
+            .collect();
+        lines.push(format!(
+            "At {}, someone with this computer's key accepted that the log lost receipts up to \
+             number {} (restore {}). If that wasn't you, the log was changed.",
+            restore.at,
+            numbers.join(" and "),
+            restore.id
+        ));
+    }
+    if !report.problems.is_empty() && compared.copied.is_some() && !compared.accepted.is_empty() {
+        lines.push(
+            "If the outside copy differs because of a restore you accepted, add \
+             --accepted-restore and its ID."
+                .to_owned(),
+        );
+    }
     if report.without_result > 0 {
         lines.push(format!(
             "Sent without a result: {}. They may be running, or icy stopped first.",
@@ -943,8 +1081,16 @@ mod tests {
         }
 
         async fn verify(&self, copy: Option<LocalResult<Vec<Head>>>) -> (i32, String) {
+            self.verify_with(copy, &Owned::default()).await
+        }
+
+        async fn verify_with(
+            &self,
+            copy: Option<LocalResult<Vec<Head>>>,
+            owned: &Owned,
+        ) -> (i32, String) {
             let keys = vec![self.device.verifying_key()];
-            exit(verify(&self.db(), self.dir.path(), keys, copy, &[], false).await)
+            exit(verify(&self.db(), self.dir.path(), keys, copy, owned, false).await)
         }
     }
 
@@ -1027,7 +1173,15 @@ mod tests {
         );
         assert_eq!(icy.verify(Some(Err(copy_error("offline")))).await.0, 2);
         let stranger = vec![DeviceKeyPair::generate("x").verifying_key()];
-        let result = verify(&icy.db(), icy.dir.path(), stranger, None, &[], false).await;
+        let result = verify(
+            &icy.db(),
+            icy.dir.path(),
+            stranger,
+            None,
+            &Owned::default(),
+            false,
+        )
+        .await;
         assert_eq!(exit(result).0, 1);
         drop(tasks);
     }
@@ -1120,7 +1274,15 @@ mod tests {
         );
 
         let keys = trusted_keys(&to, &[]).expect("public key");
-        let result = verify(&to.join("icy.db"), &to, keys, None, &[], false).await;
+        let result = verify(
+            &to.join("icy.db"),
+            &to,
+            keys,
+            None,
+            &Owned::default(),
+            false,
+        )
+        .await;
         let (code, text) = exit(result);
         assert_eq!(code, 0, "{text}");
         assert!(
@@ -1128,5 +1290,218 @@ mod tests {
             "{text}"
         );
         drop(tasks);
+    }
+
+    async fn log_with(icy: &Setup, freezes: usize) -> Head {
+        let running = icy.start().await;
+        for _ in 0..freezes {
+            freeze(&running.0).await;
+        }
+        let head = running.0.last_receipt().await.expect("last");
+        icy.stop(running).await;
+        head.expect("head")
+    }
+
+    #[tokio::test]
+    async fn a_lost_receipt_stays_lost_when_its_hash_comes_back() {
+        let icy = Setup::new();
+        let lost = log_with(&icy, 5).await;
+        change(
+            &icy.db(),
+            &["DELETE FROM receipt_details", "DELETE FROM receipts"],
+        )
+        .await;
+        // The new log grows past the lost number, and its receipt there borrows the old hash.
+        let running = icy.start().await;
+        for _ in 0..8 {
+            freeze(&running.0).await;
+        }
+        let (store, mut tasks) = running;
+        let real: String = sqlx::query_scalar("SELECT hash FROM receipts WHERE seq = ?1")
+            .bind(lost.seq.cast_signed())
+            .fetch_one(store.pool())
+            .await
+            .expect("hash");
+        sqlx::query("DROP TRIGGER trg_receipts_no_update")
+            .execute(store.pool())
+            .await
+            .expect("drop");
+        for hash in [&lost.hash, &real] {
+            sqlx::query("UPDATE receipts SET hash = ?1 WHERE seq = ?2")
+                .bind(hash)
+                .bind(lost.seq.cast_signed())
+                .execute(store.pool())
+                .await
+                .expect("swap");
+            freeze(&store).await;
+            let key = icy.device.verifying_key();
+            let lost = tasks.record.lock().await.save(&store, &key).await;
+            assert!(lost.expect("save") >= 1);
+        }
+        tasks.finish().await;
+        store.close().await;
+        for _ in 0..2 {
+            let (code, text) = icy.verify(None).await;
+            assert_eq!(code, 1, "{text}");
+            icy.stop(icy.start().await).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_shows_even_if_the_hash_is_borrowed_before_icy_looks() {
+        let icy = Setup::new();
+        let (store, mut tasks) = icy.start().await;
+        for _ in 0..3 {
+            freeze(&store).await;
+        }
+        let key = icy.device.verifying_key();
+        tasks
+            .record
+            .lock()
+            .await
+            .save(&store, &key)
+            .await
+            .expect("noted");
+        let noted = store.last_receipt().await.expect("last").expect("head");
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "DROP TRIGGER trg_receipts_no_delete",
+            "DROP TRIGGER trg_receipts_no_update",
+            "DELETE FROM receipt_details",
+            "DELETE FROM receipts",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.expect(sql);
+        }
+        for _ in 0..6 {
+            freeze(&store).await;
+        }
+        sqlx::query("UPDATE receipts SET hash = ?1 WHERE seq = ?2")
+            .bind(&noted.hash)
+            .bind(noted.seq.cast_signed())
+            .execute(store.pool())
+            .await
+            .expect("borrow");
+        let lost = tasks.record.lock().await.save(&store, &key).await;
+        assert!(lost.expect("save") >= 1);
+        tasks.finish().await;
+        store.close().await;
+        assert_eq!(icy.verify(None).await.0, 1);
+    }
+
+    #[tokio::test]
+    async fn a_middle_that_cannot_be_read_does_not_stop_the_notes() {
+        let icy = Setup::new();
+        let (store, mut tasks) = icy.start().await;
+        for _ in 0..3 {
+            freeze(&store).await;
+        }
+        for sql in [
+            "DROP TRIGGER trg_receipts_no_update",
+            "UPDATE receipts SET body = X'FF' WHERE seq = 3",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.expect(sql);
+        }
+        let key = icy.device.verifying_key();
+        let lost = tasks.record.lock().await.save(&store, &key).await;
+        assert!(
+            lost.expect("save") >= 1,
+            "the first receipt no longer leads on"
+        );
+        tasks.finish().await;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_restored_backup_can_be_accepted_once() {
+        let icy = Setup::new();
+        log_with(&icy, 1).await;
+        let backup = std::fs::read(icy.db()).expect("backup");
+        let copied = log_with(&icy, 3).await;
+        std::fs::write(icy.db(), &backup).expect("restore");
+        let after = log_with(&icy, 2).await;
+        assert_eq!(icy.verify(None).await.0, 1);
+
+        let home = icy.dir.path();
+        let text = accept_restore(&icy.db(), home, false).await.expect("list");
+        assert!(text.contains("number 6 of log"), "{text}");
+        assert_eq!(icy.verify(None).await.0, 1, "listing accepts nothing");
+        accept_restore(&icy.db(), home, true).await.expect("accept");
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("accepted that the log lost receipts up to number 6"));
+        let text = accept_restore(&icy.db(), home, true).await.expect("again");
+        assert!(text.contains("nothing to accept"));
+
+        // The outside copy isn't silenced by a file on this computer.
+        let copies = || Some(Ok(vec![copied.clone(), after.clone()]));
+        let (code, text) = icy.verify(copies()).await;
+        assert_eq!(code, 1, "{text}");
+        let id = text.split("(restore ").nth(1).expect("id")[..16].to_owned();
+        let owned = Owned {
+            restores: vec![id],
+            ..Owned::default()
+        };
+        let (code, text) = icy.verify_with(copies(), &owned).await;
+        assert_eq!(code, 0, "{text}");
+
+        // A second loss needs its own yes.
+        std::fs::write(icy.db(), &backup).expect("restore");
+        log_with(&icy, 0).await;
+        assert_eq!(icy.verify(None).await.0, 1);
+    }
+
+    #[tokio::test]
+    async fn entries_removed_before_the_next_note_show() {
+        let icy = Setup::new();
+        let (store, mut tasks) = icy.start().await;
+        freeze(&store).await;
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "DROP TRIGGER trg_receipts_no_delete",
+            "DELETE FROM receipt_details WHERE seq = 2",
+            "DELETE FROM receipts WHERE seq = 2",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.expect(sql);
+        }
+        // Another one takes its number, and the chain has no gap.
+        freeze(&store).await;
+        tasks.finish().await;
+        store.close().await;
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(text.contains("Receipt 2 differs from a copy"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_log_put_back_as_it_was_still_shows() {
+        let icy = Setup::new();
+        let (store, mut tasks) = icy.start().await;
+        freeze(&store).await;
+        let key = icy.device.verifying_key();
+        tasks
+            .record
+            .lock()
+            .await
+            .save(&store, &key)
+            .await
+            .expect("noted");
+        for sql in [
+            "ALTER TABLE receipts RENAME COLUMN sig TO other",
+            "ALTER TABLE receipts RENAME COLUMN other TO sig",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.expect(sql);
+            tasks
+                .record
+                .lock()
+                .await
+                .save(&store, &key)
+                .await
+                .expect("save");
+        }
+        tasks.finish().await;
+        store.close().await;
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(text.contains("missing for a time"), "{text}");
     }
 }

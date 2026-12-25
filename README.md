@@ -314,7 +314,8 @@ Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older 
 | `icy hook` | Check a built-in tool call from Claude Code, Cursor or Hermes |
 | `icy log local` | Show recent decisions and results, and why each refused call was refused |
 | `icy audit verify` | Check that nobody changed the log. See [signed receipts](docs/receipts.md) |
-| `icy audit copy` | Copy the log to a folder, to check it on another computer |
+| `icy audit copy` | Copy the log to a folder, to back it up or check it on another computer |
+| `icy audit accept-restore` | Tell icy that you put back a backup of the log |
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
 | `icy pin refresh` | Accept changed tool descriptions |

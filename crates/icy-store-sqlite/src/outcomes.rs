@@ -68,9 +68,11 @@ impl SqliteStore {
         .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
         .execute(&mut *tx)
         .await?;
-        self.receipt_for_sent(&mut tx, entry.last_insert_rowid())
+        let receipt = self
+            .receipt_for_sent(&mut tx, entry.last_insert_rowid())
             .await?;
         tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(())
     }
 
@@ -93,9 +95,11 @@ impl SqliteStore {
         .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
         .execute(&mut *tx)
         .await?;
-        self.receipt_for_result(&mut tx, entry.last_insert_rowid())
+        let receipt = self
+            .receipt_for_result(&mut tx, entry.last_insert_rowid())
             .await?;
         tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(())
     }
 

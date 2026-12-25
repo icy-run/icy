@@ -167,6 +167,10 @@ async fn every_change_to_the_logs_shows() {
             "number 2 in call_outcomes, was changed",
         ),
         (
+            "UPDATE call_outcomes SET detail = 'sent to eve' WHERE id = 1",
+            "number 1 in call_outcomes, was changed",
+        ),
+        (
             "UPDATE call_outcomes SET detail = NULL WHERE id = 2",
             "the details it is about were changed",
         ),
@@ -275,13 +279,9 @@ async fn erased_details_leave_the_chain_whole() {
     )
     .await;
     assert_eq!(problems(&store).await.len(), 1, "it looks like an edit");
-    assert_eq!(
-        store
-            .erase_receipt_details(&[erase], &[])
-            .await
-            .expect("erase"),
-        2
-    );
+    let found = store.erasable_receipts(&[erase], &[]).await.expect("find");
+    let seqs: Vec<u64> = found.iter().map(|receipt| receipt.seq).collect();
+    assert_eq!(store.erase_receipt_details(&seqs).await.expect("erase"), 2);
 
     let report = check(&store).await;
     assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -295,13 +295,7 @@ async fn erased_details_leave_the_chain_whole() {
     assert_eq!(problems(&store).await.len(), 1);
 
     // Erasing twice changes nothing.
-    assert_eq!(
-        store
-            .erase_receipt_details(&[erase], &[])
-            .await
-            .expect("erase"),
-        0
-    );
+    assert_eq!(store.erase_receipt_details(&seqs).await.expect("erase"), 0);
     store.close().await;
     for file in ["icy.db", "icy.db-wal"] {
         let bytes = std::fs::read(dir.path().join(file)).unwrap_or_default();
@@ -361,8 +355,9 @@ async fn erasing_a_name_reaches_freezes_and_late_answers() {
     let store = signed_store().await;
     let other = Uuid::new_v4();
     for (agent, by) in [
-        ("Ana-laptop", "ben@example.com"),
+        ("Ana", "ben@example.com"),
         ("bot", "ANA@example.com"),
+        ("joana-bot", "diana@example.com"),
     ] {
         let scope = FreezeScope::Agent {
             agent_id: agent.to_owned(),
@@ -385,17 +380,28 @@ async fn erasing_a_name_reaches_freezes_and_late_answers() {
             .await
             .expect("answer");
     }
-    assert!(store.erase_receipt_details(&[], &[" "]).await.is_err());
-    let erased = store.erase_receipt_details(&[], &["ana"]).await;
-    assert_eq!(erased.expect("erase"), 2);
+    assert!(store.erasable_receipts(&[], &[" "]).await.is_err());
+    let found = store
+        .erasable_receipts(&[], &["ana", "ana@example.com"])
+        .await
+        .expect("find");
+    let names: Vec<_> = found.iter().flat_map(|receipt| &receipt.names).collect();
+    assert_eq!(
+        names,
+        [
+            &("agent_id".to_owned(), "Ana".to_owned()),
+            &("decided_by".to_owned(), "ANA@example.com".to_owned())
+        ]
+    );
+    let seqs: Vec<u64> = found.iter().map(|receipt| receipt.seq).collect();
+    assert_eq!(store.erase_receipt_details(&seqs).await.expect("erase"), 2);
     let report = check(&store).await;
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     let left: Vec<String> = sqlx::query_scalar("SELECT content FROM receipt_details")
         .fetch_all(store.pool())
         .await
         .expect("left");
-    assert_eq!(left.len(), 2);
-    assert!(!left.concat().to_lowercase().contains("ana"));
+    assert_eq!(left.len(), 4, "others keep theirs");
 }
 
 #[tokio::test]
@@ -415,4 +421,25 @@ async fn a_copy_made_while_icy_writes_is_whole() {
     let report = check(&copy).await;
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.chain.receipts, 4);
+}
+
+#[tokio::test]
+async fn a_planted_trigger_cannot_get_a_false_entry_signed() {
+    let store = signed_store().await;
+    call(&store).await;
+    // It would make a refused call look allowed before icy reads it back to sign it.
+    sqlx::query(
+        "CREATE TRIGGER planted AFTER INSERT ON audit_log BEGIN \
+         UPDATE audit_log SET final_verdict = 'allow' WHERE id = NEW.id; END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("trigger");
+    sqlx::query("DROP TRIGGER trg_audit_log_no_update")
+        .execute(store.pool())
+        .await
+        .expect("drop");
+    let err = store.append_audit(&decision()).await.expect_err("refused");
+    assert!(err.to_string().contains("planted"), "{err}");
+    assert_eq!(store.list_audit_recent(10).await.expect("read").len(), 1);
 }

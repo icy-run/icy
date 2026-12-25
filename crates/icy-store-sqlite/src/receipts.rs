@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use icy_receipt::{
@@ -35,6 +35,10 @@ const ERASED: &str = "erased";
 pub(crate) struct ReceiptLog {
     signer: ReceiptSigner,
     important: Arc<Notify>,
+    /// Receipts written since the last [`SqliteStore::forget_written`].
+    written: Arc<Mutex<Vec<Receipt>>>,
+    /// The triggers this version of icy creates.
+    triggers: Arc<Vec<(String, String)>>,
 }
 
 /// A log whose entries get receipts.
@@ -78,14 +82,26 @@ const DECISION: Source = Source {
 const SENT: Source = Source {
     kind: "sent",
     table: "call_outcomes",
-    facts: &[("policy", "policy_sha256"), ("logged_at", "created_at")],
+    // The empty columns too, or a result could be written into them.
+    facts: &[
+        ("phase", "phase"),
+        ("policy", "policy_sha256"),
+        ("outcome", "outcome"),
+        ("detail", "detail"),
+        ("logged_at", "created_at"),
+    ],
     details: &[],
 };
 
 const RESULT: Source = Source {
     kind: "result",
     table: "call_outcomes",
-    facts: &[("outcome", "outcome"), ("logged_at", "created_at")],
+    facts: &[
+        ("phase", "phase"),
+        ("policy", "policy_sha256"),
+        ("outcome", "outcome"),
+        ("logged_at", "created_at"),
+    ],
     details: &["detail"],
 };
 
@@ -190,6 +206,26 @@ async fn last_receipt(conn: &mut SqliteConnection) -> Result<Option<Head>, Store
     }))
 }
 
+/// `None` for something that isn't what icy stores there, such as a damaged page or a table of
+/// another shape. A file that is busy or can't be read now stays an error, to try again.
+fn readable<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(StoreError::Sqlx(sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_))) => {
+            Ok(None)
+        }
+        Err(StoreError::Sqlx(sqlx::Error::Database(err))) => {
+            // SQLite's plain codes: error, corrupt, mismatch and not a database.
+            let code = err.code().and_then(|code| code.parse::<i64>().ok());
+            match code.map(|code| code & 0xff) {
+                Some(1 | 11 | 20 | 26) => Ok(None),
+                _ => Err(StoreError::Sqlx(sqlx::Error::Database(err))),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn to_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<Receipt, StoreError> {
     Ok(Receipt {
         body: row.try_get("body")?,
@@ -198,17 +234,67 @@ fn to_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<Receipt, StoreError> {
     })
 }
 
-/// Whether any text in `value` contains one of `texts`, which are in lower case.
-fn holds(value: &Value, texts: &[String]) -> bool {
+/// Fields of a kept answer or freeze that can name a person, or something named after one.
+const NAME_FIELDS: [&str; 6] = [
+    "decided_by",
+    "agent_id",
+    "session_id",
+    "device_id",
+    "task_id",
+    "target_pattern",
+];
+
+/// Collects the name fields in `value` that are one of `names`, which are in lower case.
+fn find_names(value: &Value, names: &[String], found: &mut Vec<(String, String)>) {
     match value {
-        Value::String(found) => {
-            let found = found.to_lowercase();
-            texts.iter().any(|text| found.contains(text))
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                match value {
+                    Value::String(text) if NAME_FIELDS.contains(&field.as_str()) => {
+                        if names.contains(&text.trim().to_lowercase()) {
+                            found.push((field.clone(), text.clone()));
+                        }
+                    }
+                    _ => find_names(value, names, found),
+                }
+            }
         }
-        Value::Array(items) => items.iter().any(|item| holds(item, texts)),
-        Value::Object(fields) => fields.values().any(|field| holds(field, texts)),
-        _ => false,
+        Value::Array(items) => items.iter().for_each(|item| find_names(item, names, found)),
+        _ => {}
     }
+}
+
+/// A receipt whose details can be erased.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ErasableReceipt {
+    /// Its number.
+    pub seq: u64,
+    /// What kind of event it is about.
+    pub kind: String,
+    /// When it was written.
+    pub at: String,
+    /// The call it was found by, if any.
+    pub call_id: Option<Uuid>,
+    /// The fields and texts it was found by.
+    pub names: Vec<(String, String)>,
+}
+
+/// How a log goes on from a receipt.
+#[derive(Clone, Debug)]
+pub struct Followed {
+    /// Whether signed, linked receipts lead from that receipt to the end of the log.
+    pub whole: bool,
+    /// The receipt at the end, if a trusted key signed it.
+    pub newest: Option<Receipt>,
+}
+
+/// Triggers in the database, as `(name, definition)`.
+async fn triggers(conn: &mut SqliteConnection) -> Result<Vec<(String, String)>, StoreError> {
+    Ok(
+        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(conn)
+            .await?,
+    )
 }
 
 /// Rows in `table` up to its newest one, and that one's id.
@@ -225,9 +311,14 @@ impl SqliteStore {
         signer: ReceiptSigner,
         frozen: bool,
     ) -> Result<Self, StoreError> {
+        let plain = Self::open_in_memory().await?;
+        let expected = triggers(&mut *plain.pool.acquire().await?).await?;
+        plain.close().await;
         self.receipts = Some(ReceiptLog {
             signer,
+            triggers: Arc::new(expected),
             important: Arc::new(Notify::new()),
+            written: Arc::default(),
         });
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut facts = BTreeMap::from([
@@ -241,9 +332,11 @@ impl SqliteStore {
                 facts.insert(format!("{table}_last_before"), json!(last));
             }
         }
-        self.write_receipt(&mut tx, OPENED, None, facts, None, None)
+        let receipt = self
+            .write_receipt(&mut tx, OPENED, None, facts, None, None)
             .await?;
         tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(self)
     }
 
@@ -257,7 +350,7 @@ impl SqliteStore {
         newest_receipt(&mut *self.pool.acquire().await?).await
     }
 
-    /// Whether receipt `seq` is still in the log with this `hash`.
+    /// Whether receipt `seq` is in the log with this `hash`. Doesn't check what it says.
     pub async fn has_receipt(&self, seq: u64, hash: &str) -> Result<bool, StoreError> {
         let found: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM receipts WHERE seq = ?1 AND hash = ?2")
@@ -266,6 +359,77 @@ impl SqliteStore {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(found > 0)
+    }
+
+    /// Checks every receipt from `from` to the end of the log: content, signature and link.
+    pub async fn follow_receipts(
+        &self,
+        from: Option<&Receipt>,
+        trusted: &[VerifyingKey],
+    ) -> Result<Followed, StoreError> {
+        // One view of the database, so nothing can change halfway through.
+        let mut tx = self.pool.begin().await?;
+        let end = async {
+            let end = newest_receipt(&mut tx).await?;
+            Ok::<_, StoreError>(end.filter(|end| end.verified_by(trusted).is_some()))
+        };
+        let end = readable(end.await)?.flatten();
+        let Some(from) = from else {
+            return Ok(Followed {
+                whole: true,
+                newest: end,
+            });
+        };
+        let broken = Followed {
+            whole: false,
+            newest: end,
+        };
+        let Some(mut last) = from.verified_by(trusted) else {
+            return Ok(broken);
+        };
+        let mut newest = from.clone();
+        let mut after = last.seq.cast_signed() - 1;
+        let mut met = false;
+        loop {
+            let rows = sqlx::query(
+                "SELECT seq, body, hash, sig FROM receipts WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+            )
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&mut *tx)
+            .await;
+            let Some(rows) = readable(rows.map_err(StoreError::from))? else {
+                return Ok(broken);
+            };
+            if rows.is_empty() {
+                return Ok(if met {
+                    Followed {
+                        whole: true,
+                        newest: Some(newest),
+                    }
+                } else {
+                    broken
+                });
+            }
+            for row in &rows {
+                let Some(receipt) = readable(to_receipt(row))? else {
+                    return Ok(broken);
+                };
+                let Some(body) = receipt.verified_by(trusted) else {
+                    return Ok(broken);
+                };
+                let follows = if met {
+                    body.chain == last.chain && body.seq == last.seq + 1 && body.prev == newest.hash
+                } else {
+                    receipt == *from
+                };
+                after = row.try_get("seq")?;
+                if !follows || after.cast_unsigned() != body.seq {
+                    return Ok(broken);
+                }
+                (met, last, newest) = (true, body, receipt);
+            }
+        }
     }
 
     /// Writes a whole copy of the database to a new file at `path`, also while icy uses it.
@@ -291,12 +455,47 @@ impl SqliteStore {
     }
 
     /// Call after the transaction that wrote a receipt has committed.
-    pub(crate) fn receipt_written(&self, important: bool) {
-        if let Some(log) = &self.receipts
-            && important
-        {
+    pub(crate) fn receipt_written(&self, receipt: Option<Receipt>, important: bool) {
+        let Some(log) = &self.receipts else { return };
+        let mut written = log.written.lock().unwrap_or_else(PoisonError::into_inner);
+        written.extend(receipt);
+        drop(written);
+        if important {
             log.important.notify_one();
         }
+    }
+
+    /// Receipts this process wrote since [`Self::forget_written`], in no exact order. The log
+    /// should still have every one of them.
+    #[must_use]
+    pub fn written_receipts(&self) -> Vec<Receipt> {
+        self.receipts.as_ref().map_or_else(Vec::new, |log| {
+            let written = log.written.lock().unwrap_or_else(PoisonError::into_inner);
+            written.clone()
+        })
+    }
+
+    /// Drops the first `count` of [`Self::written_receipts`], once they are noted elsewhere.
+    pub fn forget_written(&self, count: usize) {
+        if let Some(log) = &self.receipts {
+            let mut written = log.written.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = count.min(written.len());
+            written.drain(..count);
+        }
+    }
+
+    /// Whether the log has exactly this receipt.
+    pub async fn holds_receipt(&self, receipt: &Receipt) -> Result<bool, StoreError> {
+        let Ok(body) = receipt.read() else {
+            return Ok(false);
+        };
+        let found = sqlx::query("SELECT body, hash, sig FROM receipts WHERE seq = ?1")
+            .bind(body.seq.cast_signed())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(StoreError::from)
+            .and_then(|row| row.map(|row| to_receipt(&row)).transpose());
+        Ok(readable(found)?.flatten().as_ref() == Some(receipt))
     }
 
     /// Adds a receipt inside the caller's transaction, which must already hold the write lock.
@@ -309,10 +508,19 @@ impl SqliteStore {
         facts: BTreeMap<String, Value>,
         covered: Option<&str>,
         kept: Option<&str>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         let Some(log) = &self.receipts else {
-            return Ok(());
+            return Ok(None);
         };
+        // A planted trigger could change an entry before icy signs it.
+        for trigger in triggers(conn).await? {
+            if !log.triggers.contains(&trigger) {
+                return Err(StoreError::CorruptData(format!(
+                    "the database has a trigger that icy didn't make: {}",
+                    trigger.0
+                )));
+            }
+        }
         let last = last_receipt(conn).await?;
         let salted = covered.map(|text| (Details::new(), text));
         let entry = Entry {
@@ -343,7 +551,7 @@ impl SqliteStore {
                 .execute(&mut *conn)
                 .await?;
         }
-        Ok(())
+        Ok(Some(receipt))
     }
 
     async fn receipt_for(
@@ -351,9 +559,9 @@ impl SqliteStore {
         conn: &mut SqliteConnection,
         source: &Source,
         id: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         if self.receipts.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let covered = source.read(conn, id).await?.ok_or_else(|| {
             StoreError::CorruptData(format!("{} has no entry {id}", source.table))
@@ -374,7 +582,7 @@ impl SqliteStore {
         &self,
         conn: &mut SqliteConnection,
         id: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         self.receipt_for(conn, &DECISION, id).await
     }
 
@@ -382,7 +590,7 @@ impl SqliteStore {
         &self,
         conn: &mut SqliteConnection,
         id: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         self.receipt_for(conn, &SENT, id).await
     }
 
@@ -390,7 +598,7 @@ impl SqliteStore {
         &self,
         conn: &mut SqliteConnection,
         id: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         self.receipt_for(conn, &RESULT, id).await
     }
 
@@ -399,7 +607,7 @@ impl SqliteStore {
         &self,
         conn: &mut SqliteConnection,
         decision: &HeldActionDecision,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<Receipt>, StoreError> {
         let facts = BTreeMap::from([
             ("approved".to_owned(), json!(decision.approved)),
             ("held_action".to_owned(), json!(decision.stage_id)),
@@ -461,27 +669,78 @@ impl SqliteStore {
         details: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        self.write_receipt(&mut tx, kind, call_id, facts, Some(details), Some(details))
+        let receipt = self
+            .write_receipt(&mut tx, kind, call_id, facts, Some(details), Some(details))
             .await?;
         tx.commit().await?;
-        self.receipt_written(true);
+        self.receipt_written(receipt, true);
         Ok(())
     }
 
-    /// Erases the details of every receipt about `call_ids`, and of every answer and freeze that
-    /// holds one of `texts`, such as a person's address or an agent's name, in any letter case.
-    /// Adds a receipt that says so without naming anyone. Returns how many were erased.
+    /// Finds receipts with details left to erase: those about `call_ids`, and answers and freezes
+    /// that name one of `names`.
     ///
-    /// Freezes and late answers aren't filed under a call, so only `texts` finds them.
+    /// Freezes and late answers aren't filed under a call, so only `names` finds them. A name must
+    /// be the whole text of a name field, in any letter case: "ana" doesn't find "diana". Show the
+    /// result to someone before erasing, because erasing can't be undone.
+    pub async fn erasable_receipts(
+        &self,
+        call_ids: &[Uuid],
+        names: &[&str],
+    ) -> Result<Vec<ErasableReceipt>, StoreError> {
+        let names: Vec<String> = names
+            .iter()
+            .map(|name| name.trim().to_lowercase())
+            .collect();
+        if names.iter().any(String::is_empty) {
+            return Err(StoreError::InvalidInput(
+                "a name to find is empty".to_owned(),
+            ));
+        }
+        let calls: HashSet<&Uuid> = call_ids.iter().collect();
+        let mut found = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let rows = sqlx::query(
+                "SELECT r.seq, r.body, r.hash, r.sig, d.content FROM receipt_details d \
+                 JOIN receipts r ON r.seq = d.seq WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2",
+            )
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last) = rows.last() else { break };
+            after = last.try_get("seq")?;
+            for row in &rows {
+                let body = to_receipt(row)?
+                    .read()
+                    .map_err(|err| StoreError::CorruptData(err.to_string()))?;
+                let mut named = Vec::new();
+                if let Some(content) = row.try_get::<Option<String>, _>("content")? {
+                    find_names(&serde_json::from_str(&content)?, &names, &mut named);
+                }
+                let call_id = body.call_id.filter(|id| calls.contains(id));
+                if call_id.is_some() || !named.is_empty() {
+                    found.push(ErasableReceipt {
+                        seq: body.seq,
+                        kind: body.kind,
+                        at: body.at,
+                        call_id,
+                        names: named,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Erases the details of the receipts numbered `seqs`, found with [`Self::erasable_receipts`],
+    /// and adds one that says so without naming anyone. Returns how many were erased.
     ///
     /// This covers receipts only. Mask or delete the log entries themselves first: until then the
     /// person is still in the log, and afterwards an edit to them can't be told from the erasure.
     /// Backups keep what they had.
-    pub async fn erase_receipt_details(
-        &self,
-        call_ids: &[Uuid],
-        texts: &[&str],
-    ) -> Result<u64, StoreError> {
+    pub async fn erase_receipt_details(&self, seqs: &[u64]) -> Result<u64, StoreError> {
         if self.receipts.is_none() {
             return Err(StoreError::InvalidInput(
                 "details can only be erased where receipts are signed".to_owned(),
@@ -495,7 +754,7 @@ impl SqliteStore {
         sqlx::query("PRAGMA secure_delete = ON")
             .execute(&mut *conn)
             .await?;
-        let erased = self.erase_in(&mut conn, call_ids, texts).await;
+        let erased = self.erase_in(&mut conn, seqs).await;
         if before == 0 {
             sqlx::query("PRAGMA secure_delete = OFF")
                 .execute(&mut *conn)
@@ -509,56 +768,28 @@ impl SqliteStore {
         Ok(erased)
     }
 
-    async fn erase_in(
-        &self,
-        conn: &mut SqliteConnection,
-        call_ids: &[Uuid],
-        texts: &[&str],
-    ) -> Result<u64, StoreError> {
+    async fn erase_in(&self, conn: &mut SqliteConnection, seqs: &[u64]) -> Result<u64, StoreError> {
         use sqlx::Connection;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let mut erased = BTreeSet::new();
-        for call_id in call_ids {
-            let seqs: Vec<i64> = sqlx::query_scalar(
-                "DELETE FROM receipt_details WHERE seq IN \
-                 (SELECT seq FROM receipts WHERE call_id = ?1) RETURNING seq",
-            )
-            .bind(call_id.to_string())
-            .fetch_all(&mut *tx)
-            .await?;
-            erased.extend(seqs);
-        }
-        let texts: Vec<String> = texts
-            .iter()
-            .map(|text| text.trim().to_lowercase())
-            .collect();
-        if texts.iter().any(String::is_empty) {
-            return Err(StoreError::InvalidInput(
-                "a text to erase is empty".to_owned(),
-            ));
-        }
-        if !texts.is_empty() {
-            let kept: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT seq, content FROM receipt_details WHERE content IS NOT NULL",
-            )
-            .fetch_all(&mut *tx)
-            .await?;
-            for (seq, content) in kept {
-                if holds(&serde_json::from_str(&content)?, &texts) {
-                    sqlx::query("DELETE FROM receipt_details WHERE seq = ?1")
-                        .bind(seq)
-                        .execute(&mut *tx)
-                        .await?;
-                    erased.insert(seq);
-                }
+        for seq in seqs {
+            let done = sqlx::query("DELETE FROM receipt_details WHERE seq = ?1")
+                .bind(seq.cast_signed())
+                .execute(&mut *tx)
+                .await?;
+            if done.rows_affected() > 0 {
+                erased.insert(*seq);
             }
         }
+        let mut receipt = None;
         if !erased.is_empty() {
             let facts = BTreeMap::from([("receipts".to_owned(), json!(erased))]);
-            self.write_receipt(&mut tx, ERASED, None, facts, None, None)
+            receipt = self
+                .write_receipt(&mut tx, ERASED, None, facts, None, None)
                 .await?;
         }
         tx.commit().await?;
+        self.receipt_written(receipt, false);
         Ok(erased.len() as u64)
     }
 

@@ -48,7 +48,7 @@ pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
-pub use crate::receipts::ReceiptReport;
+pub use crate::receipts::{ErasableReceipt, Followed, ReceiptReport};
 pub use crate::requests::CallRequest;
 pub use crate::spend::{SpendOutcome, SpendRecord};
 pub use crate::taint::ArtifactKind;

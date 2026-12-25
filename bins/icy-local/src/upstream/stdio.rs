@@ -3,6 +3,7 @@
 //! Spawns local stdio MCP servers with OS-level confinement via [`icy_sandbox::apply_pre_exec`]
 //! derived from each upstream's `allowed_roots` in `icy.toml` (`allow_network = false` by default).
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -119,6 +120,62 @@ pub(crate) fn build_stdio_sandbox_profile(
     profile
 }
 
+/// Stops other programs of the same user from reading this process's environment and memory through
+/// `/proc`. On a kernel without Landlock the sandbox still shows a tool server `/proc`.
+fn hide_from_other_processes() {
+    #[cfg(target_os = "linux")]
+    if let Err(err) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(error = %err, "icy couldn't hide its environment from other programs");
+    }
+}
+
+/// Environment variables every tool server gets, if they are set. None of them holds a secret.
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    // Lets Node start inside the Linux sandbox; see the README.
+    "OPENSSL_CONF",
+    // Windows programs often don't start without these.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Whether a tool server gets the environment variable `name`.
+fn passes_env(name: &OsStr, env_allow: &[String]) -> bool {
+    // Windows ignores case in these names.
+    let same = |a: &str, b: &str| a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b));
+    name.to_str().is_some_and(|name| {
+        name.starts_with("LC_")
+            || BASE_ENV.iter().any(|base| same(name, base))
+            || env_allow.iter().any(|allowed| same(name, allowed))
+    })
+}
+
 struct StdioSession {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -129,6 +186,7 @@ pub(crate) struct StdioUpstreamClient {
     command: String,
     args: Vec<String>,
     allowed_roots: Vec<PathBuf>,
+    env_allow: Vec<String>,
     /// Kept apart from `session`, because a stuck call holds `session` until it times out.
     /// `None` after a hard freeze.
     child: Mutex<Option<Child>>,
@@ -188,14 +246,25 @@ impl StdioUpstreamClient {
         command: &str,
         args: &[String],
         allowed_roots: &[PathBuf],
+        env_allow: &[String],
         timeout: Duration,
     ) -> LocalResult<Self> {
-        let (child, session) = Self::launch(upstream, command, args, allowed_roots)?;
+        for name in env_allow {
+            if std::env::var_os(name).is_none() {
+                tracing::warn!(
+                    upstream,
+                    name,
+                    "env_allow names a variable that isn't set for icy"
+                );
+            }
+        }
+        let (child, session) = Self::launch(upstream, command, args, allowed_roots, env_allow)?;
         let client = Self {
             upstream: upstream.to_owned(),
             command: command.to_owned(),
             args: args.to_vec(),
             allowed_roots: allowed_roots.to_vec(),
+            env_allow: env_allow.to_vec(),
             child: Mutex::new(Some(child)),
             session: Mutex::new(Some(session)),
             next_id: AtomicI64::new(1),
@@ -211,11 +280,20 @@ impl StdioUpstreamClient {
         command: &str,
         args: &[String],
         allowed_roots: &[PathBuf],
+        env_allow: &[String],
     ) -> LocalResult<(Child, StdioSession)> {
         let profile = build_stdio_sandbox_profile(command, args, allowed_roots);
 
+        hide_from_other_processes();
         let mut cmd = Command::new(command);
         cmd.args(args);
+        // icy's own environment can hold its bot tokens and admin password. Removed one by one,
+        // because the sandbox wrappers on macOS and Windows don't carry over `env_clear`.
+        for (name, _) in std::env::vars_os() {
+            if !passes_env(&name, env_allow) {
+                cmd.env_remove(name);
+            }
+        }
 
         // Apply OS-level confinement BEFORE configuring stdio pipes / kill_on_drop so macOS
         // Seatbelt command wrapping preserves all stdio settings cleanly.
@@ -298,6 +376,7 @@ impl StdioUpstreamClient {
                 &self.command,
                 &self.args,
                 &self.allowed_roots,
+                &self.env_allow,
             )?;
             *slot = Some(child);
             *self.session.lock().await = Some(session);
@@ -444,5 +523,53 @@ mod tests {
         assert!(profile.allowed_read_paths.contains(&PathBuf::from(root)));
         assert!(profile.allowed_write_paths.contains(&PathBuf::from(root)));
         assert!(profile.validate().is_ok());
+    }
+
+    #[test]
+    fn a_server_gets_only_ordinary_and_listed_variables() {
+        let allow = ["GITHUB_TOKEN".to_owned()];
+        for name in ["PATH", "HOME", "LC_ALL", "OPENSSL_CONF", "GITHUB_TOKEN"] {
+            assert!(passes_env(OsStr::new(name), &allow), "{name}");
+        }
+        for name in [
+            "ICY_TELEGRAM_TOKEN",
+            "ICY_ADMIN_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN_2",
+            "SSH_AUTH_SOCK",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+        ] {
+            assert!(!passes_env(OsStr::new(name), &allow), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_started_server_does_not_see_the_rest_of_the_environment() {
+        // Cargo sets CARGO_PKG_NAME and CARGO_MANIFEST_DIR for tests, so they stand in for secrets.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let script = r#"while read -r line; do
+case "$line" in *'"id":1'*) id=1;; *'"id":2'*) id=2;; *) continue;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":{"path":"%s","listed":"%s","other":"%s","icy":"%s"}}\n' \
+  "$id" "${PATH:+set}" "$CARGO_PKG_NAME" "$CARGO_MANIFEST_DIR" \
+  "$(cat /proc/$PPID/environ /proc/$PPID/cmdline 2>/dev/null | head -c 9 | tr -cd a-zA-Z)"
+done"#;
+        let client = StdioUpstreamClient::spawn(
+            "env",
+            "/bin/sh",
+            &["-c".to_owned(), script.to_owned()],
+            &[],
+            &["CARGO_PKG_NAME".to_owned()],
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("spawn");
+        let seen = client.send_request("show", json!({})).await.expect("show");
+        assert_eq!(
+            seen,
+            json!({ "path": "set", "listed": "icy-local", "other": "", "icy": "" })
+        );
     }
 }

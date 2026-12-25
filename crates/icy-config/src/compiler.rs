@@ -365,6 +365,13 @@ impl CompiledPolicyBundle {
         self.tool_metadata(namespaced_tool).is_mutating
     }
 
+    /// Returns `true` if `namespaced_tool`'s name says that it moves money, as in `create_refund`.
+    /// A name that starts with a reading word, as in `list_payments`, doesn't count.
+    #[must_use]
+    pub fn moves_money(&self, namespaced_tool: &str) -> bool {
+        moves_money(namespaced_tool)
+    }
+
     /// Builds a schema-validated Cedar `(Request, Entities)` pair for `(agent_id, namespaced_tool, ctx)`.
     pub fn build_request_and_entities(
         &self,
@@ -1340,6 +1347,46 @@ pub fn classify_tool(config: &IcyConfig, namespaced_tool: &str) -> ToolMetadata 
         is_egress,
         is_mutating,
     }
+}
+
+fn moves_money(namespaced_tool: &str) -> bool {
+    const MONEY_VERBS: &[&str] = &[
+        "pay",
+        "pays",
+        "payment",
+        "payments",
+        "payout",
+        "payouts",
+        "refund",
+        "refunds",
+        "charge",
+        "charges",
+        "remit",
+        "transfer",
+        "transfers",
+        "withdraw",
+        "withdrawal",
+        "purchase",
+        "purchases",
+        "buy",
+        "reimburse",
+        "disburse",
+        "donate",
+        "tip",
+        "topup",
+    ];
+    const READING_WORDS: &[&str] = &[
+        "read", "list", "get", "search", "find", "show", "view", "describe", "count", "check",
+        "query", "lookup", "fetch", "retrieve", "estimate", "preview",
+    ];
+    let tool = namespaced_tool
+        .split_once("__")
+        .map_or(namespaced_tool, |(_, tool)| tool);
+    let words = tokenize_tool_name(tool);
+    let reads = words
+        .first()
+        .is_some_and(|w| READING_WORDS.contains(&w.as_str()));
+    !reads && words.iter().any(|w| MONEY_VERBS.contains(&w.as_str()))
 }
 
 /// Splits a tool identifier into lowercase words across separators (`_`, `-`, `.`) and

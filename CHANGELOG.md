@@ -18,10 +18,12 @@ The first release.
   - A standing approval covers less: never a payment, never a number above the one you approved, and for commands only that exact command.
 - If you set `per_user_daily_max` and use agent tokens, add `user_id` to each agent that pays. Without it, that agent's payments are refused.
 - If agents pass work to each other, give them the same `team`.
+- A local tool server no longer gets all of icy's environment variables, which could include bot tokens. If a server needs one, name it: `env_allow = ["EXAMPLE_API_KEY"]` under `[upstreams.<name>]`. Without that, the server may stop working.
 - A tool server that redirects to another address no longer works. Put the final address in `icy.toml`.
 
 ### Added
 - Windows support: a sandbox for local tool servers, and the same file and key checks as on Linux and macOS.
+- `max_offline_secs` under `[cloud]`, off by default: when icy hasn't heard from the service for that long, every call is refused until it does. A freeze pressed there can't reach a computer that is offline, so this limits how long agents go on.
 - `[loop_brake]` in `icy.toml`: limits per agent on calls, refused calls, and how much data tools may hand back. On by default. A single result over 8 MB is held back.
 - `team` under `[agents.<id>]`: agents that work together share what they have read. `icy clear-labels` clears the whole team, so restart every agent in it first.
 - `user_id` under `[agents.<id>]`: whose daily limit and known payees an agent's payments count against. The agent can't name someone else.
@@ -48,6 +50,8 @@ The first release.
 - `icy clear-labels` lets an agent you've restarted begin without its old labels. It needs the admin password.
 
 ### Changed
+- With `[spend_caps]` set, icy asks when a tool whose name says it moves money, such as `create_refund`, is called without an amount or with zero. Until now such a call wasn't counted. icy can't recognise a money tool with another kind of name, so give those an `ask` rule.
+- Spend caps now read an amount sent as a plain number and a currency in small letters. A payment without a payee counts as one to a new payee, and one without an `idempotency_key` counts as a new payment each time. All of these were refused before.
 - If a call that can change something never got an answer, sending the same call again within 24 hours asks you first, because the first one may have worked.
 - A payment is never sent twice under one idempotency key.
 - With agent tokens set up, a session belongs to the first agent that uses it.
@@ -62,6 +66,8 @@ The first release.
 - The Claude Code hook example sets `"onFailure": "block"`. If you use the hook, add that line: without it, Claude Code runs the tool when the hook crashes, times out or is missing.
 
 ### Fixed
+- On Linux, a local tool server could look up details of the running icy process. It no longer can.
+- Tool calls from Codex, Claude Code and VS Code are no longer refused. These apps add notes for themselves to each call's `_meta`, and icy refused every call that had one. icy now drops notes under names it knows come from such an app, and still refuses any other name.
 - A second try at an action you already approved could be told it was never approved. It now says the yes was already used. It was never sent twice.
 - Approval cards spell out every character that hides or reorders text, such as zero-width spaces and tag characters, wherever you answer.
 - A command started through `timeout`, `setsid`, `stdbuf` or `ionice` is now judged like the command itself.

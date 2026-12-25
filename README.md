@@ -69,6 +69,8 @@ args = ["/home/you/project"]
 allowed_roots = ["/home/you/project"]
 ```
 
+The server only gets a few ordinary environment variables, such as `PATH` and `HOME`, so it can't read icy's bot tokens or your other secrets. If it needs one, such as an API key, name it under the server: `env_allow = ["EXAMPLE_API_KEY"]`.
+
 `icy init` already wrote starter rules that allow reading files and deny deleting them. Anything without a rule is an ask.
 
 **4. Start icy and connect your agent.**
@@ -218,6 +220,8 @@ icy unfreeze
 Add `--scope agent --target claude-code` to freeze one agent and any agent it started.
 
 If a tool is stuck or doing damage, `icy freeze --hard` freezes every agent and also ends the local tool servers and everything they started. `icy unfreeze` starts them again. Remote servers run elsewhere, so icy can only stop sending them calls.
+
+A freeze pressed in the online service can't reach a computer that is offline. To limit how long agents go on without it, set `max_offline_secs = 300` under `[cloud]` in `icy.toml`. When icy hasn't heard from the service for five minutes, it refuses every call until it does. It also refuses calls for a few seconds after it starts. This is off unless you set it.
 
 Anyone on this computer can start a freeze. Lifting one, accepting changed tools and releasing a held action need the admin password. icy creates one in `~/.icy/admin.token` and its commands use it for you. If you set your own with `ICY_ADMIN_TOKEN`, icy needs it for starting a freeze too.
 

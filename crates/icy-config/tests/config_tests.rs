@@ -2389,3 +2389,47 @@ fn agent_teams_need_two_agents_and_no_harness() {
         assert!(err.to_string().contains(why), "{err}");
     }
 }
+
+#[test]
+fn max_offline_secs_needs_the_service_and_a_sane_length() {
+    let load = |enabled: bool, secs: u64| {
+        parse_config(&format!(
+            "version = 1\n[cloud]\nenabled = {enabled}\nrelay_url = \"wss://app.icy.run/v1/relay\"\nmax_offline_secs = {secs}\n"
+        ))
+    };
+    for secs in [60, 300, 86_400] {
+        let cfg = load(true, secs).unwrap();
+        assert_eq!(cfg.cloud.unwrap().max_offline_secs, Some(secs));
+    }
+    for (enabled, secs) in [(true, 0), (true, 59), (true, 86_401), (false, 300)] {
+        assert!(load(enabled, secs).is_err(), "{enabled} {secs}");
+    }
+}
+
+#[test]
+fn env_allow_takes_names_but_never_icys_own_secrets() {
+    let load = |transport: &str, var: &str| {
+        parse_config(&format!(
+            "version = 1\n[telegram]\ntoken_env = \"MY_BOT_TOKEN\"\nchat_id = 1\napprover_ids = [1]\n[upstreams.a]\n{transport}\nenv_allow = [\"{var}\"]\n"
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let stdio = "transport = \"stdio\"\ncommand = \"server\"";
+    let cfg = load(stdio, "GITHUB_TOKEN").unwrap();
+    assert_eq!(cfg.upstreams["a"].env_allow, ["GITHUB_TOKEN"]);
+    for own in ["ICY_ADMIN_TOKEN", "icy_agent_token", "MY_BOT_TOKEN"] {
+        assert!(
+            load(stdio, own).unwrap_err().contains("icy itself"),
+            "{own}"
+        );
+    }
+    let pasted = load(stdio, "ghp-secret=1").unwrap_err();
+    assert!(pasted.contains("never their values") && !pasted.contains("ghp"));
+    assert!(
+        load(
+            "transport = \"http\"\nurl = \"https://a.example/mcp\"",
+            "GITHUB_TOKEN"
+        )
+        .is_err()
+    );
+}

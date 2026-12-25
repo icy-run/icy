@@ -342,6 +342,13 @@ impl Ring0Canonicalizer {
         Ok(())
     }
 
+    /// Forgets a payment that was counted under `idempotency_key` and then never sent.
+    pub fn release_payment(&self, idempotency_key: &str) {
+        if let Some(Ok(mut tracker)) = self.spend_tracker.as_ref().map(Mutex::lock) {
+            tracker.release_reservation(idempotency_key);
+        }
+    }
+
     /// Returns a shared handle to the [`UrlGuard`].
     #[must_use]
     pub fn url_guard(&self) -> Arc<UrlGuard> {

@@ -1,0 +1,351 @@
+#![forbid(unsafe_code)]
+//! Receipts must show every change to the logs, and survive erasure.
+
+use chrono::Utc;
+use icy_receipt::{Head, ReceiptSigner, SigningKey, VerifyingKey};
+use icy_store_sqlite::{
+    AuditRow, CallOutcome, ReceiptReport, SensitivityLevel, SqliteStore, TaintState, TrustLevel,
+    Verdict,
+};
+use icy_types::{AuthStrength, CloudToDevice, DecisionStatus, FreezeScope};
+use sqlx::AssertSqlSafe;
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn signer() -> ReceiptSigner {
+    ReceiptSigner::new(SigningKey::from_bytes(&[5; 32]))
+}
+
+fn trusted() -> Vec<VerifyingKey> {
+    vec![signer().verifying_key()]
+}
+
+fn decision() -> AuditRow {
+    AuditRow {
+        call_id: Uuid::new_v4(),
+        session_id: "s".to_owned(),
+        agent_id: "agent".to_owned(),
+        task_id: None,
+        namespaced_tool: "mail__send".to_owned(),
+        canonical_args_sha256: [1; 32],
+        ring0_verdict: Verdict::Allow,
+        pdp_verdict: Verdict::Allow,
+        jev_probs: Some([("exfiltration".to_owned(), 0.1)].into()),
+        second_judge_verdict: None,
+        final_verdict: Verdict::Allow,
+        decision_status: DecisionStatus::from_verdict(Verdict::Allow),
+        taint_state: TaintState {
+            trust: TrustLevel::Untrusted,
+            sens: SensitivityLevel::Public,
+            tainted_sources: vec!["mail:\"ana\"@example.com \u{1F600}".to_owned()],
+        },
+        latency_ms: 3,
+        approved_by: Some("ana@example.com".to_owned()),
+        sealed_handles_count: 0,
+        canary_tripped: None,
+        created_at: Utc::now(),
+    }
+}
+
+/// One whole call: sent, answered, logged.
+async fn call(store: &SqliteStore) -> Uuid {
+    let row = decision();
+    let id = row.call_id;
+    store
+        .record_call_started(id, &"0".repeat(64))
+        .await
+        .expect("sent");
+    store
+        .record_call_result(id, CallOutcome::Failed, Some("no such user ana"))
+        .await
+        .expect("result");
+    store.append_audit(&row).await.expect("decision");
+    id
+}
+
+async fn signed_store() -> SqliteStore {
+    let store = SqliteStore::open_in_memory().await.expect("open");
+    store
+        .with_receipts(signer(), false)
+        .await
+        .expect("receipts")
+}
+
+async fn check(store: &SqliteStore) -> ReceiptReport {
+    store
+        .check_receipts(trusted(), Vec::new(), &[])
+        .await
+        .expect("check")
+}
+
+async fn problems(store: &SqliteStore) -> Vec<String> {
+    check(store).await.problems.listed
+}
+
+/// What someone who can write the file can do.
+async fn tamper(store: &SqliteStore, sql: &str) {
+    for trigger in [
+        "trg_audit_log_no_update",
+        "trg_audit_log_no_delete",
+        "trg_call_outcomes_no_update",
+        "trg_call_outcomes_no_delete",
+        "trg_receipts_no_update",
+        "trg_receipts_no_delete",
+        "trg_receipt_details_no_update",
+    ] {
+        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER IF EXISTS {trigger}")))
+            .execute(store.pool())
+            .await
+            .expect("drop trigger");
+    }
+    let done = sqlx::query(AssertSqlSafe(sql.to_owned()))
+        .execute(store.pool())
+        .await
+        .expect("tamper");
+    assert!(done.rows_affected() > 0, "{sql} changed nothing");
+}
+
+#[tokio::test]
+async fn a_normal_log_passes_and_old_entries_are_only_counted() {
+    let store = SqliteStore::open_in_memory().await.expect("open");
+    call(&store).await;
+    let store = store.with_receipts(signer(), true).await.expect("receipts");
+    call(&store).await;
+    let waiting = Uuid::new_v4();
+    store
+        .record_call_started(waiting, &"0".repeat(64))
+        .await
+        .expect("sent");
+    store
+        .record_freeze(&FreezeScope::Global, true, "local", Utc::now())
+        .await
+        .expect("freeze");
+    store
+        .record_signed_answer(&CloudToDevice::ApprovalDecision {
+            call_id: waiting,
+            verdict: Verdict::Allow,
+            body_sha256: [0; 32],
+            auth_strength: AuthStrength::Passkey,
+            decided_by: "ana@example.com".to_owned(),
+            decided_at: Utc::now(),
+            grant: None,
+            cloud_sig: [7; 64],
+        })
+        .await
+        .expect("answer");
+    // icy starts again on the same log.
+    let store = store.with_receipts(signer(), false).await.expect("reopen");
+
+    let report = check(&store).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.entries_before_receipts, 3);
+    assert_eq!(report.without_result, 1);
+    assert_eq!(report.chain.receipts, 8);
+    assert_eq!(report.kinds["opened"], 2);
+
+    // Nothing personal in what can't be erased.
+    let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM receipts")
+        .fetch_all(store.pool())
+        .await
+        .expect("bodies");
+    assert!(!bodies.concat().contains("ana"));
+}
+
+#[tokio::test]
+async fn every_change_to_the_logs_shows() {
+    for (sql, expected) in [
+        (
+            "UPDATE audit_log SET approved_by = 'eve' WHERE id = 1",
+            "the details it is about were changed",
+        ),
+        (
+            "UPDATE audit_log SET namespaced_tool = 'files__read' WHERE id = 1",
+            "number 1 in audit_log, was changed",
+        ),
+        (
+            "UPDATE call_outcomes SET outcome = 'succeeded' WHERE id = 2",
+            "number 2 in call_outcomes, was changed",
+        ),
+        (
+            "UPDATE call_outcomes SET detail = NULL WHERE id = 2",
+            "the details it is about were changed",
+        ),
+        (
+            "DELETE FROM audit_log WHERE id = 1",
+            "number 1 in audit_log, was removed",
+        ),
+        (
+            "INSERT INTO call_outcomes (call_id, phase, policy_sha256, created_at) \
+             VALUES ('x', 'started', printf('%064d', 0), 'now')",
+            "in call_outcomes has no receipt",
+        ),
+        ("DELETE FROM receipts WHERE seq = 3", "Receipt 3 is missing"),
+        (
+            "UPDATE receipts SET body = replace(body, 'failed', 'succeeded') WHERE seq = 3",
+            "Receipt 3 was changed after it was signed",
+        ),
+        (
+            "UPDATE receipts SET call_id = NULL WHERE seq = 3",
+            "filed under the wrong call",
+        ),
+        (
+            "DELETE FROM receipt_details WHERE seq = 3",
+            "no receipt says they were erased",
+        ),
+    ] {
+        let store = signed_store().await;
+        call(&store).await;
+        call(&store).await;
+        assert_eq!(problems(&store).await, Vec::<String>::new());
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(store.pool())
+            .await
+            .expect("pragma");
+        tamper(&store, sql).await;
+        let found = problems(&store).await;
+        assert!(
+            found.iter().any(|problem| problem.contains(expected)),
+            "{sql}: {found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn old_entries_cannot_quietly_disappear() {
+    let store = SqliteStore::open_in_memory().await.expect("open");
+    call(&store).await;
+    let store = store
+        .with_receipts(signer(), false)
+        .await
+        .expect("receipts");
+    tamper(&store, "DELETE FROM audit_log WHERE id = 1").await;
+    assert_eq!(
+        problems(&store).await,
+        ["audit_log had 1 entries before receipts began, and now has 0."]
+    );
+}
+
+#[tokio::test]
+async fn a_cut_log_shows_against_a_copy() {
+    let store = signed_store().await;
+    call(&store).await;
+    let copy: Head = store.last_receipt().await.expect("last").expect("head");
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(store.pool())
+        .await
+        .expect("pragma");
+    tamper(&store, "DELETE FROM audit_log").await;
+    tamper(&store, "DELETE FROM call_outcomes").await;
+    tamper(&store, "DELETE FROM receipt_details").await;
+    tamper(&store, "DELETE FROM receipts WHERE seq > 1").await;
+    assert!(problems(&store).await.is_empty(), "the log can't show it");
+    let report = store
+        .check_receipts(trusted(), vec![copy], &[])
+        .await
+        .expect("check");
+    assert_eq!(
+        report.problems.listed,
+        ["The log ends at receipt 1, but the outside copy has receipt 4."]
+    );
+}
+
+#[tokio::test]
+async fn erased_details_leave_the_chain_whole() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    let store = SqliteStore::open(&path).await.expect("open");
+    let store = store
+        .with_receipts(signer(), false)
+        .await
+        .expect("receipts");
+    let erase = call(&store).await;
+    call(&store).await;
+    let salts: Vec<String> = sqlx::query_scalar(
+        "SELECT salt FROM receipt_details d JOIN receipts r USING (seq) WHERE r.call_id = ?1",
+    )
+    .bind(erase.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("salts");
+    assert_eq!(salts.len(), 2);
+
+    tamper(
+        &store,
+        "UPDATE audit_log SET approved_by = '[erased]', tainted_sources_json = '[]' WHERE id = 1",
+    )
+    .await;
+    assert_eq!(problems(&store).await.len(), 1, "it looks like an edit");
+    assert_eq!(
+        store.erase_receipt_details(&[erase]).await.expect("erase"),
+        2
+    );
+
+    let report = check(&store).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.erased, 2);
+    // What wasn't personal is still checked.
+    tamper(
+        &store,
+        "UPDATE audit_log SET final_verdict = 'deny' WHERE id = 1",
+    )
+    .await;
+    assert_eq!(problems(&store).await.len(), 1);
+
+    // Erasing twice changes nothing.
+    assert_eq!(
+        store.erase_receipt_details(&[erase]).await.expect("erase"),
+        0
+    );
+    store.close().await;
+    for file in ["icy.db", "icy.db-wal"] {
+        let bytes = std::fs::read(dir.path().join(file)).unwrap_or_default();
+        for salt in &salts {
+            let found = bytes
+                .windows(salt.len())
+                .any(|part| part == salt.as_bytes());
+            assert!(!found, "a salt is still in {file}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entry_without_a_receipt_is_not_written() {
+    let store = signed_store().await;
+    sqlx::query(
+        "CREATE TRIGGER broken BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("trigger");
+    let id = Uuid::new_v4();
+    assert!(
+        store
+            .record_call_started(id, &"0".repeat(64))
+            .await
+            .is_err()
+    );
+    assert!(store.append_audit(&decision()).await.is_err());
+    assert!(store.call_outcomes(&[id]).await.expect("read").is_empty());
+    assert!(store.list_audit_recent(10).await.expect("read").is_empty());
+}
+
+#[tokio::test]
+async fn many_writers_make_one_chain() {
+    let dir = tempdir().expect("dir");
+    let store = SqliteStore::open(dir.path().join("icy.db"))
+        .await
+        .expect("open");
+    let store = store
+        .with_receipts(signer(), false)
+        .await
+        .expect("receipts");
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let store = store.clone();
+        calls.spawn(async move { call(&store).await });
+    }
+    assert_eq!(calls.join_all().await.len(), 40);
+    let report = check(&store).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.chain.receipts, 121);
+}

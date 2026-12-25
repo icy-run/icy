@@ -541,6 +541,7 @@ impl RelayHandler for GatewayRelayHandler {
             .submit_signed_decision(cloud_vk, &frame, Utc::now())
         {
             Ok(resolution) => {
+                crate::receipts::keep_answer(&self.store, frame);
                 tracing::info!(
                     call_id = %resolution.call_id,
                     verdict = ?resolution.verdict,

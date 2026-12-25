@@ -264,34 +264,12 @@ For each `tools/call`, in this order:
    `rules+checks`, plus `+owner` when the owner answered), and times. Failures (an upstream
    call or tool list that failed, an approval no channel could deliver) get their own rows
    (`kind = failure`), as do tool-definition changes (`kind = drift`).
-   **Hash chain:** each row stores `prev_hash` and
-   `entry_hash = SHA-256(JSON(row) || prev_hash bytes)`, where `JSON(row)` is the row's fields
-   (with its id, without the hashes) as sorted-key compact JSON. Ids are contiguous. After
-   every row, the chain head (`<id> <hash>`) is written to `icy.head` next to the database.
-   `icy audit verify` recomputes every hash and link and compares the last row with the head
-   file: it reports an edited row, a missing or replaced row, and rows cut off the end (exit 1).
-   The head may lag the log (another process appended meanwhile) as long as the row it names
-   is unchanged. Before each append icy checks the last row against the head; if they disagree,
-   it first writes a `kind = tamper` row saying what the head recorded, so cutting rows off and
-   letting icy append again still shows in `verify`.
-   Rows written by older versions are counted, not checked.
-   **Anchoring** (`[audit]`, `src/anchor.rs`): with `anchor = "optional"` or `"required"`,
-   the chain head (`<id> <hash>`) is published at startup, every `anchor_interval_seconds`
-   (default 300, at least 5), and after every approval, to each configured target:
-   `anchor_file` (a file outside the agent's reach; one `<id> <hash>` line appended) and/or
-   `anchor_url` (must be `https://`; `POST {"id","hash","ts"}`, signed with
-   `X-Icy-Signature: sha256=<HMAC-SHA256 hex>` when `anchor_secret_env` names the secret's
-   environment variable; any 2xx counts; redirects are not followed). Each target is
-   tried even when another fails. Every published anchor is also recorded in
-   `audit_anchors`. With `required`, icy refuses to serve if the first anchor fails and stops
-   serving if a later one fails. Discord approval messages include `audit head: <id> <hash>`
-   (SMS messages leave it out to stay short).
-   `icy audit verify --anchor` checks every recorded anchor and every anchor in
-   `anchor_file` against the log (row missing or hash different = exit 1), so a rewrite or
-   truncation is caught even after `icy.db`, `icy.head` and `audit_anchors` were rewritten.
-   **Limit:** anchoring detects, it does not prevent. A local administrator can still edit
-   local files, including `anchor_file` and `audit_anchors`; only an anchor they cannot write
-   (the remote endpoint's own record) is proof against that.
+   **Receipts:** each entry gets a receipt in the same transaction, signed with the device key
+   and holding the previous receipt's hash. A freeze and a signed answer get one just after they
+   take effect. `icy audit verify` checks signatures, links and entries. With `[receipts]`, the
+   newest receipt's number and hash are copied to a private GitHub repository, which shows a log
+   that was cut or rewritten whole. See `docs/receipts.md`.
+   **Limit:** this detects, it does not prevent.
 
 **Argument handling:** the log stores a truncated, redacted preview and a hash of arguments,
 never full payloads by default (they may contain secrets). It also stores the start of each

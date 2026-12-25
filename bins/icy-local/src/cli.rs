@@ -293,6 +293,12 @@ pub enum Command {
         #[command(subcommand)]
         command: LogCommand,
     },
+    /// Check that nobody changed the log.
+    Audit {
+        /// Audit subcommand.
+        #[command(subcommand)]
+        command: crate::receipts::AuditCommand,
+    },
     /// Manage upstream MCP tool schema SHA-256 pins.
     Pin {
         /// Pin subcommand.
@@ -691,6 +697,7 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
         Command::Log { command } => match command {
             LogCommand::Local { db, limit, json } => run_log_local(&db, limit, json).await,
         },
+        Command::Audit { command } => crate::receipts::run(command).await,
         Command::Pin { command } => match command {
             PinCommand::Refresh {
                 config,
@@ -1071,6 +1078,14 @@ pub async fn run_up(
         .unwrap_or_else(|| home_dir.join(FREEZE_STATE_FILENAME));
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
 
+    let (store, mut receipts) = crate::receipts::start(
+        store,
+        &device_keypair,
+        &freeze_latch,
+        bundle.config.receipts.as_ref(),
+    )
+    .await?;
+
     let telegram = bundle
         .config
         .telegram
@@ -1124,6 +1139,7 @@ pub async fn run_up(
     .await;
 
     runtime_handle.shutdown().await;
+    receipts.finish().await;
     serve_result
 }
 

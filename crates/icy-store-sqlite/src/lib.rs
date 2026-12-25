@@ -8,6 +8,7 @@
 //! - `spend_ledger` (exact `rust_decimal::Decimal` aggregation + fail-closed idempotency)
 //! - `tool_schema_pins` (MCP tool SHA-256 pinning & rug-pull detection)
 //! - `audit_log` (append-only via SQLite triggers + fail-closed verdict monotonicity)
+//! - `receipts` (a signed, linked receipt for each entry above, checked by `icy audit verify`)
 //! - `canary_tokens` (planted decoy token SHA-256 digests and trip timestamps; zero plaintext)
 
 mod audit;
@@ -20,6 +21,7 @@ mod held;
 mod open_calls;
 mod outcomes;
 mod pins;
+mod receipts;
 mod requests;
 mod spend;
 mod taint;
@@ -45,6 +47,7 @@ pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
+pub use crate::receipts::ReceiptReport;
 pub use crate::requests::CallRequest;
 pub use crate::spend::{SpendOutcome, SpendRecord};
 pub use crate::taint::ArtifactKind;
@@ -59,6 +62,7 @@ const FILE_POOL_MAX_CONNECTIONS: u32 = 8;
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    receipts: Option<receipts::ReceiptLog>,
 }
 
 impl SqliteStore {
@@ -90,7 +94,10 @@ impl SqliteStore {
 
         MIGRATOR.run(&pool).await?;
         tracing::debug!(path = %path.display(), "opened SQLite WAL store");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Opens an ephemeral in-memory SQLite database on a single pinned connection with
@@ -115,7 +122,10 @@ impl SqliteStore {
 
         MIGRATOR.run(&pool).await?;
         tracing::debug!("opened in-memory SQLite store");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Opens an existing SQLite database strictly read-only without creating files or running
@@ -132,7 +142,10 @@ impl SqliteStore {
             .connect_with(options)
             .await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            receipts: None,
+        })
     }
 
     /// Runs read-only `PRAGMA journal_mode` and `PRAGMA integrity_check` diagnostics.
@@ -170,7 +183,10 @@ impl SqliteStore {
     /// Wraps an already-initialized [`SqlitePool`].
     #[must_use]
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            receipts: None,
+        }
     }
 
     /// Returns a reference to the underlying [`SqlitePool`].

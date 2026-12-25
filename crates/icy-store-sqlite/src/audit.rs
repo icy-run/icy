@@ -199,7 +199,8 @@ impl SqliteStore {
             None => None,
         };
 
-        sqlx::query(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let entry = sqlx::query(
             "INSERT INTO audit_log (\
                 call_id, session_id, agent_id, task_id, namespaced_tool, canonical_args_sha256, \
                 ring0_verdict, pdp_verdict, jev_probs_json, second_judge_verdict, final_verdict, \
@@ -232,8 +233,12 @@ impl SqliteStore {
         .bind(format_rfc3339_nanos(row.created_at))
         .bind(sealed_handles_count)
         .bind(canary_tripped_json)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        self.receipt_for_decision(&mut tx, entry.last_insert_rowid())
+            .await?;
+        tx.commit().await?;
+        self.receipt_written(row.approved_by.is_some());
 
         Ok(())
     }

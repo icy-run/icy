@@ -32,6 +32,7 @@ pub mod mcp;
 pub mod mcp_admin;
 pub mod pin_update;
 pub mod policy_sync;
+pub mod receipts;
 pub mod relay;
 mod requests;
 pub mod selftest;

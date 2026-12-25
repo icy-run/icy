@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+icy-receipt.workspace = true
 icy-types.workspace = true
 iso_currency.workspace = true
 rust_decimal.workspace = true

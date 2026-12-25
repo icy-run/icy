@@ -37,13 +37,18 @@ Always-on agents send email, edit files and move money while you're away. icy si
 
 icy runs on Linux, macOS and Windows. Windows support is new: its sandbox, file and key tests pass there, but the full gateway tests only run on Linux and macOS so far. On Windows, put `cvc5.exe` on your PATH, and set a Node server's `command` to `node.exe` with the server's script in `args`, because icy refuses `.cmd` launchers such as `npx.cmd`. On some Windows versions, a sandboxed tool server can't open the `NUL` device, so it can fail when it starts another program with its output thrown away.
 
-**1. Install.** You need [Rust](https://rustup.rs) 1.89 or newer and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules at startup.
+**1. Install.** You need [Rust](https://rustup.rs) 1.89 or newer, a C compiler, and [cvc5](https://github.com/cvc5/cvc5/releases), the solver icy uses to check your rules at startup. Install Rust from rustup.rs, because your system's own package can be older. The build can take 15 to 20 minutes on a small machine.
 
 ```bash
-sudo apt-get install -y cvc5     # Ubuntu 24.04; elsewhere, put a cvc5 release on your PATH
+# Ubuntu 24.04; elsewhere, install a C compiler and put a cvc5 release on your PATH
+sudo apt-get update && sudo apt-get install -y cvc5 build-essential
 cargo install --locked --git https://github.com/icydotrun/icy icy-local
-icy selftest                     # seven checks, all should pass
+icy selftest   # seven checks, all should pass
 ```
+
+To skip the build, download icy for Linux or Windows from the [releases page](https://github.com/icydotrun/icy/releases) and put it on your PATH. You still need cvc5. The Linux file needs glibc 2.39 or newer, as in Ubuntu 24.04. There is no Mac download yet.
+
+If your terminal says `icy: command not found`, run `export PATH="$HOME/.cargo/bin:$PATH"`, and add that line to `~/.bashrc` to keep it.
 
 **2. Create a config and an agent key.**
 
@@ -53,7 +58,9 @@ icy init --agent claude-code
 
 This writes `icy.toml` in the current folder and prints the agent's key once. The file only stores a hash of it, so save the key now.
 
-**3. Add a tool server.** This example uses the MCP filesystem server. Install it first, because icy runs local servers in a sandbox without network access and `npx` can't download anything from in there. On Linux the sandbox can only run a Node installed under `/usr`, such as `sudo apt-get install -y nodejs npm`. One from nvm won't start.
+**3. Add a tool server.** This example uses the MCP filesystem server, which needs [Node](https://nodejs.org/en/download) 24 or newer. Ubuntu 24.04's own package is Node 18, which is too old. On Linux, install Node for the whole system, for example in `/usr/local`. icy's sandbox blocks your home folder, so a Node from nvm won't work.
+
+Install the server before you start icy. The sandbox has no network access, so `npx` can't download anything from in there.
 
 ```bash
 sudo npm install -g @modelcontextprotocol/server-filesystem
@@ -79,14 +86,27 @@ The server only gets a few ordinary environment variables, such as `PATH` and `H
 OPENSSL_CONF=/dev/null icy up
 ```
 
-`OPENSSL_CONF=/dev/null` lets Node-based servers start inside the Linux sandbox. In another terminal, for Claude Code:
+`OPENSSL_CONF=/dev/null` lets Node-based servers start inside the Linux sandbox. If icy stops with `stdio child closed stdout while awaiting 'initialize'`, the tool server failed to start. Run its command yourself to see why, here `mcp-server-filesystem /home/you/project`.
+
+In another terminal, for Claude Code:
 
 ```bash
 claude mcp add --transport http icy http://127.0.0.1:8737/mcp \
   --header "Authorization: Bearer YOUR_AGENT_KEY"
 ```
 
-Any MCP client that speaks streamable HTTP works the same way. Run `icy log local` to see each decision, and why a call was refused. The agent is only told which kind of check refused it.
+For Codex, create the key with `icy init --agent codex` in step 2 instead, then:
+
+```bash
+export ICY_CODEX_KEY="YOUR_AGENT_KEY"
+codex mcp add icy --url http://127.0.0.1:8737/mcp --bearer-token-env-var ICY_CODEX_KEY
+```
+
+`codex exec` can't show Codex's own question about a new tool, so it cancels the call. To let icy decide instead, add `default_tools_approval_mode = "approve"` under `[mcp_servers.icy]` in `~/.codex/config.toml`.
+
+Other MCP clients that speak streamable HTTP connect to the same address with the same header. Until you connect a place to [answer asks](https://icy.run/docs/approvals/), such as a Telegram, Discord or Slack bot, every ask is denied.
+
+Run `icy log local` to see each decision, and why a call was refused. The agent is only told which kind of check refused it.
 
 ## Write rules
 

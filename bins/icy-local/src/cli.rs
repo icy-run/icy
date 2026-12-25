@@ -1058,6 +1058,11 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Said about a database that an icy from before 0.1.0 used first.
+pub(crate) const OLD_TABLES: &str = "this file also holds agents, freezes and a log from an icy \
+    from before 0.1.0, which this version doesn't read. An agent that was frozen there isn't frozen \
+    here, unless you froze it again with icy freeze";
+
 /// Starts the full local MCP gateway (`icy up`) until it is asked to stop.
 pub async fn run_up(
     config_path: &Path,
@@ -1070,6 +1075,9 @@ pub async fn run_up(
     let bundle = compile_and_verify_file(config_path).await?;
     let listen_addr = bundle.config.gateway.listen.clone();
     let store = SqliteStore::open(db_path).await?;
+    if store.check_maker(db_path).await? {
+        tracing::warn!("{}: {OLD_TABLES}", db_path.display());
+    }
 
     let home_dir = key_dir
         .map(Path::to_path_buf)

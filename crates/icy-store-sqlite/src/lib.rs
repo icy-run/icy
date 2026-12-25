@@ -37,9 +37,9 @@ pub use icy_types::{
     DecisionStatus, MoneyAmount, SensitivityLevel, StagedAction, StagedActionStatus,
     StatePrecondition, StatePreconditionKind, TaintState, TrustLevel, Verdict,
 };
-use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 
 pub use crate::audit::{DryRunHit, DryRunImpactRow, RecentRunSummary};
 pub use crate::canary::{CanaryTokenRecord, VALID_CANARY_KINDS};
@@ -68,6 +68,59 @@ fn distrust_file(options: SqliteConnectOptions) -> SqliteConnectOptions {
         .pragma("cell_size_check", "ON")
 }
 
+/// Every table in the database.
+const TABLES: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
+
+/// Fails if there are tables but not the list of migrations, which comes before any table of icy's.
+/// Otherwise icy would add its tables next to those of an older icy, and start as if there had been
+/// no agents, freezes or log. Returns whether the tables of an icy from before 0.1.0 are there too.
+fn check_maker(path: &Path, tables: &[String]) -> Result<bool, StoreError> {
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    let old_icy = ["agents", "settings", "audit"].into_iter().all(has);
+    if tables.is_empty() || has("_sqlx_migrations") {
+        return Ok(old_icy);
+    }
+    Err(StoreError::NotIcys {
+        path: path.to_owned(),
+        old_icy,
+    })
+}
+
+/// [`check_maker`] for a file that isn't open yet. It only changes the file if a write to it was cut
+/// off. SQLite must undo that before anyone can read the file.
+async fn refuse_others_database(path: &Path) -> Result<(), StoreError> {
+    match tokio::fs::metadata(path).await {
+        Ok(file) if file.len() > 0 => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let list = async |read_only: bool| {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(read_only)
+            .busy_timeout(DEFAULT_BUSY_TIMEOUT)
+            .connect()
+            .await?;
+        let tables: Vec<String> = sqlx::query_scalar(TABLES).fetch_all(&mut conn).await?;
+        conn.close().await?;
+        Ok::<_, sqlx::Error>(tables)
+    };
+    let tables = match list(true).await {
+        Err(err) if needs_repair(&err) => list(false).await?,
+        listed => listed?,
+    };
+    check_maker(path, &tables).map(drop)
+}
+
+/// Whether reading failed because SQLite first has to undo a write that was cut off
+/// (`SQLITE_READONLY_ROLLBACK`).
+fn needs_repair(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|err| err.code())
+        .is_some_and(|code| code == "776")
+}
+
 /// Handle to the embedded SQLite (WAL) database pool.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
@@ -79,7 +132,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens (or creates) a file-backed SQLite database in WAL mode with
     /// `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA foreign_keys = ON`,
-    /// then runs all embedded migrations.
+    /// then runs all embedded migrations. Refuses a database that something else made, and adds
+    /// nothing to it.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -87,6 +141,7 @@ impl SqliteStore {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
+        refuse_others_database(path).await?;
 
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -162,6 +217,13 @@ impl SqliteStore {
             receipts: None,
             answers: held::Answers::default(),
         })
+    }
+
+    /// Fails if something else made the database at `path`, which this store has open. Returns whether
+    /// it also has the tables of an icy from before 0.1.0, which this version doesn't read.
+    pub async fn check_maker(&self, path: &Path) -> Result<bool, StoreError> {
+        let tables: Vec<String> = sqlx::query_scalar(TABLES).fetch_all(&self.pool).await?;
+        check_maker(path, &tables)
     }
 
     /// Runs read-only `PRAGMA journal_mode` and `PRAGMA integrity_check` diagnostics.

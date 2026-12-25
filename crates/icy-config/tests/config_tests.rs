@@ -2433,3 +2433,15 @@ fn env_allow_takes_names_but_never_icys_own_secrets() {
         .is_err()
     );
 }
+
+#[test]
+fn settings_from_before_0_1_0_are_recognised() {
+    let old_rules = "[agents.claude-code.tools]\n\"files__read_*\" = \"allow\"\n";
+    let old_approvals = "listen = \"127.0.0.1:8737\"\n[approvals]\nadapters = [\"discord\"]\n";
+    for old in [old_rules, old_approvals] {
+        let refused = icy_config::parse_config(old).expect_err("old");
+        assert!(refused.to_string().contains("before 0.1.0"), "{refused}");
+    }
+    let typo = icy_config::parse_config("version = 1\n[agents.a]\ntool = 1\n").expect_err("typo");
+    assert!(!typo.to_string().contains("before 0.1.0"), "{typo}");
+}

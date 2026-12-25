@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::cli::OLD_TABLES;
 use crate::error::LocalResult;
 use crate::keys::{DEVICE_KEY_FILENAME, default_icy_home_dir};
 
@@ -703,6 +704,7 @@ async fn check_sqlite_readonly(db_path: &Path) -> (HealthCheckResult, BTreeSet<S
     };
 
     let integrity_res = store.check_wal_integrity().await;
+    let maker = store.check_maker(db_path).await;
     let agents: BTreeSet<String> = store
         .distinct_audit_agents()
         .await
@@ -712,6 +714,18 @@ async fn check_sqlite_readonly(db_path: &Path) -> (HealthCheckResult, BTreeSet<S
     store.close().await;
 
     let check = match integrity_res {
+        Ok((_, true)) if maker.is_err() => HealthCheckResult {
+            name: "sqlite_wal_integrity".to_owned(),
+            status: CheckStatus::Fail,
+            detail: maker.err().map(|err| err.to_string()).unwrap_or_default(),
+            fix_hint: Some("Give `icy up` and `icy doctor` a new file with --db".to_owned()),
+        },
+        Ok((_, true)) if matches!(maker, Ok(true)) => HealthCheckResult {
+            name: "sqlite_wal_integrity".to_owned(),
+            status: CheckStatus::Warn,
+            detail: format!("{}: {OLD_TABLES}", db_path.display()),
+            fix_hint: Some("Freeze those agents again, or start with a new --db".to_owned()),
+        },
         Ok((mode, true)) if mode == "wal" => HealthCheckResult {
             name: "sqlite_wal_integrity".to_owned(),
             status: CheckStatus::Pass,
@@ -1099,6 +1113,28 @@ url = "http://127.0.0.1:8737/mcp"
             .find(|c| c.name == "sqlite_wal_integrity")
             .unwrap();
         assert_eq!(wal_check.status, CheckStatus::Pass);
+
+        // Tables of an icy from before 0.1.0, next to icy's own or alone.
+        let old_tables = "CREATE TABLE agents (name TEXT); CREATE TABLE settings (key TEXT); \
+                          CREATE TABLE audit (id INTEGER);";
+        for (drop_own, status) in [(false, CheckStatus::Warn), (true, CheckStatus::Fail)] {
+            let mixed = cwd.join(format!("mixed-{drop_own}.db"));
+            let store = SqliteStore::open(&mixed).await.unwrap();
+            sqlx::raw_sql(old_tables)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            if drop_own {
+                sqlx::query("DROP TABLE _sqlx_migrations")
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+            }
+            store.close().await;
+            let (check, _) = check_sqlite_readonly(&mixed).await;
+            assert_eq!(check.status, status, "{}", check.detail);
+            assert!(check.detail.contains("before 0.1.0"), "{}", check.detail);
+        }
 
         let symcc_check = report
             .checks

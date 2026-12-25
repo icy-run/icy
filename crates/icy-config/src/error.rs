@@ -36,6 +36,14 @@ pub enum ConfigError {
     #[error("invalid icy.toml: {0}")]
     Toml(#[from] toml::de::Error),
 
+    /// Settings of an icy from before 0.1.0.
+    #[error(
+        "this icy.toml is for an icy from before 0.1.0, which wrote rules in another way. This \
+         version can't read them, so it changed nothing. Keep the file, run icy init in another \
+         folder and write your rules there ({0})"
+    )]
+    OldFormat(toml::de::Error),
+
     /// Semantic / fail-closed configuration validation failure.
     #[error("configuration validation failed: {0}")]
     Validation(String),

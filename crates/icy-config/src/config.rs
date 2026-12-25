@@ -910,9 +910,27 @@ pub struct CanaryTokensConfig {
 /// Parses and validates an `icy.toml` v0.1 configuration string fail-closed.
 pub fn parse_config(toml_str: &str) -> Result<IcyConfig, ConfigError> {
     tracing::trace!(bytes = toml_str.len(), "parsing icy.toml");
-    let config: IcyConfig = toml::from_str(toml_str)?;
+    let config: IcyConfig = toml::from_str(toml_str).map_err(|err| {
+        if is_old_format(toml_str) {
+            ConfigError::OldFormat(err)
+        } else {
+            ConfigError::Toml(err)
+        }
+    })?;
     config.validate()?;
     Ok(config)
+}
+
+/// Whether this has parts that only an icy from before 0.1.0 knew: rules under
+/// `[agents.<name>.tools]`, or `[approvals]` with its `adapters`.
+fn is_old_format(toml_str: &str) -> bool {
+    let Ok(table) = toml_str.parse::<toml::Table>() else {
+        return false;
+    };
+    let has = |value: Option<&toml::Value>, key: &str| value.is_some_and(|v| v.get(key).is_some());
+    let agents = table.get("agents").and_then(toml::Value::as_table);
+    has(table.get("approvals"), "adapters")
+        || agents.is_some_and(|agents| agents.values().any(|agent| has(Some(agent), "tools")))
 }
 
 impl IcyConfig {

@@ -11,6 +11,7 @@ use icy_store_sqlite::{
 };
 use iso_currency::Currency;
 use rust_decimal::Decimal;
+use sqlx::{ConnectOptions, Connection};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -1797,4 +1798,146 @@ async fn telemetry_cursors_and_read_audit_rows_after_persist_and_paginate() {
     assert_eq!(remaining[1].row.call_id, inserted_ids[3]);
     assert_eq!(remaining[2].row.call_id, inserted_ids[4]);
     reopened.close().await;
+}
+
+/// Its tables would otherwise stay in the file, unread, and icy would start as if they were empty.
+#[tokio::test]
+async fn a_database_that_icy_did_not_make_is_left_alone() {
+    for (tables, says) in [
+        (
+            // Tables of an icy from before 0.1.0.
+            "CREATE TABLE agents (name TEXT PRIMARY KEY, frozen INTEGER NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE audit (id INTEGER PRIMARY KEY, tool TEXT NOT NULL);
+             INSERT INTO agents VALUES ('claude-code', 1);",
+            "made by an icy from before 0.1.0",
+        ),
+        (
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY)",
+            "icy didn't make",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("icy.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = sqlx::SqlitePool::connect_with(options).await.expect("make");
+        sqlx::raw_sql(tables).execute(&pool).await.expect("tables");
+        pool.close().await;
+        let before = std::fs::read(&path).expect("read");
+
+        for _ in 0..2 {
+            let refused = SqliteStore::open(&path).await.expect_err("refused");
+            assert!(refused.to_string().contains(says), "{refused}");
+            assert!(std::fs::read(&path).expect("read") == before, "changed");
+        }
+    }
+
+    // An empty file is a new database.
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    std::fs::write(&path, "").expect("empty");
+    for _ in 0..2 {
+        let store = SqliteStore::open(&path).await.expect("opens");
+        store.close().await;
+    }
+}
+
+/// Leaves `path` as a program does that dies while it writes `cut_off`, after it wrote `before`.
+async fn die_while_writing(path: &std::path::Path, before: &str, cut_off: &str) {
+    let dir = tempfile::tempdir().expect("dir");
+    let live = dir.path().join("live.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&live)
+        .create_if_missing(true)
+        // Small, so that the write reaches the file before it is done.
+        .pragma("cache_size", "1");
+    let mut conn = options.connect().await.expect("make");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(before.to_owned()))
+        .execute(&mut conn)
+        .await
+        .expect("before");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; {cut_off}; CREATE TABLE filler (x); \
+         INSERT INTO filler SELECT randomblob(900000);"
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("cut off");
+    let journal = |db: &std::path::Path| {
+        let mut name = db.as_os_str().to_owned();
+        name.push("-journal");
+        std::path::PathBuf::from(name)
+    };
+    std::fs::copy(&live, path).expect("copy");
+    std::fs::copy(journal(&live), journal(path)).expect("copy the journal");
+    assert!(std::fs::metadata(path).expect("size").len() > 0);
+}
+
+/// SQLite undoes a write that was cut off. icy must let it, or its own file is refused for good.
+#[tokio::test]
+async fn a_start_that_was_cut_off_can_be_repeated() {
+    let dir = tempfile::tempdir().expect("dir");
+    let own = dir.path().join("icy.db");
+    die_while_writing(&own, "", "CREATE TABLE _sqlx_migrations (version BIGINT)").await;
+    for _ in 0..2 {
+        let store = SqliteStore::open(&own).await.expect("starts again");
+        assert!(!store.check_maker(&own).await.expect("icy's own"));
+        store.close().await;
+    }
+
+    // An old icy's file is still refused, and what it held stays.
+    let old = dir.path().join("old.db");
+    die_while_writing(
+        &old,
+        "CREATE TABLE agents (name TEXT PRIMARY KEY, frozen INTEGER NOT NULL);
+         CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE audit (id INTEGER PRIMARY KEY, tool TEXT NOT NULL);
+         INSERT INTO agents VALUES ('claude-code', 1);",
+        "DELETE FROM agents",
+    )
+    .await;
+    for _ in 0..2 {
+        let refused = SqliteStore::open(&old).await.expect_err("refused");
+        assert!(refused.to_string().contains("before 0.1.0"), "{refused}");
+    }
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&old)
+        .read_only(true)
+        .connect()
+        .await
+        .expect("open");
+    let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE sql <> ''")
+        .fetch_all(&mut conn)
+        .await
+        .expect("tables");
+    assert_eq!(tables, ["agents", "settings", "audit"]);
+    let frozen: Vec<String> = sqlx::query_scalar("SELECT name FROM agents WHERE frozen = 1")
+        .fetch_all(&mut conn)
+        .await
+        .expect("agents");
+    assert_eq!(frozen, ["claude-code"]);
+    conn.close().await.expect("close");
+}
+
+/// 0.1.0 added its tables to such a file, so it opens. The caller can tell and warn.
+#[tokio::test]
+async fn tables_of_an_older_icy_next_to_icys_own_are_noticed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    let store = SqliteStore::open(&path).await.expect("open");
+    assert!(!store.check_maker(&path).await.expect("icy's own"));
+    sqlx::raw_sql(
+        "CREATE TABLE agents (name TEXT); CREATE TABLE settings (key TEXT);
+         CREATE TABLE audit (id INTEGER);",
+    )
+    .execute(store.pool())
+    .await
+    .expect("old tables");
+    store.close().await;
+    let store = SqliteStore::open(&path).await.expect("still opens");
+    assert!(store.check_maker(&path).await.expect("icy's own"));
+    store.close().await;
 }

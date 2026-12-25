@@ -1,5 +1,7 @@
 //! Error types for the embedded SQLite store.
 
+use std::path::PathBuf;
+
 use icy_types::Verdict;
 use uuid::Uuid;
 
@@ -13,6 +15,21 @@ pub enum StoreError {
     /// Migration execution error.
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+
+    /// The file is a database that this icy didn't make. Nothing was added to it.
+    #[error("{} {}", .path.display(), if *.old_icy {
+        "was made by an icy from before 0.1.0. This version can't read its agents, freezes or log, \
+         so it stopped without adding anything to the file. Keep that file, and give this version a new one \
+         with --db. Agents that were frozen there aren't frozen here"
+    } else {
+        "is a database that icy didn't make, so icy added nothing to it. Choose another file with --db"
+    })]
+    NotIcys {
+        /// The file.
+        path: PathBuf,
+        /// Whether it has the tables of an icy from before 0.1.0.
+        old_icy: bool,
+    },
 
     /// Filesystem I/O error while creating or accessing the database directory.
     #[error("io error: {0}")]

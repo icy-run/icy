@@ -1245,8 +1245,15 @@ mod tests {
         let icy = Setup::new();
         icy.stop(icy.start().await).await;
         let folder = icy.dir.path().join("receipts");
-        let file = std::fs::read_dir(folder).expect("notes").next();
-        let file = file.expect("a note").expect("a note").path();
+        let mut files = std::fs::read_dir(folder).expect("notes");
+        let file = files
+            .find_map(|file| {
+                let path = file.expect("file").path();
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+                    .then_some(path)
+            })
+            .expect("a note");
         let text = std::fs::read_to_string(&file).expect("read");
         std::fs::write(&file, text.replace("opened", "closed")).expect("write");
         let (code, text) = icy.verify(None).await;

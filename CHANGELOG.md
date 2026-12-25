@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0]
+
+The first release.
+
 ### Before you upgrade
 - **Stop icy, then copy `icy.db`, `icy.toml` and your `~/.icy` folder.** The new version adds a table and remembers more about freezes, and an older icy won't open those files afterwards. To go back, stop icy, put the copies back and start the older version. Calls, approvals and freezes since the copy was made won't be in it, so freeze again if you need to.
 - Your `icy.toml` keeps working as it is. What changes is how often icy asks:
@@ -18,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A tool server that redirects to another address no longer works. Put the final address in `icy.toml`.
 
 ### Added
+- Windows support: a sandbox for local tool servers, and the same file and key checks as on Linux and macOS.
 - `max_offline_secs` under `[cloud]`, off by default: when icy hasn't heard from the service for that long, every call is refused until it does. A freeze pressed there can't reach a computer that is offline, so this limits how long agents go on.
 - `[loop_brake]` in `icy.toml`: limits per agent on calls, refused calls, and how much data tools may hand back. On by default. A single result over 8 MB is held back.
 - `team` under `[agents.<id>]`: agents that work together share what they have read. `icy clear-labels` clears the whole team, so restart every agent in it first.

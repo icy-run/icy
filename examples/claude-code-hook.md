@@ -17,7 +17,8 @@ If icy isn't running, the hook exits `2`.
    start icy with `icy up`.
 2. Give the hook the agent's key: `export ICY_AGENT_TOKEN=...` in the shell that starts Claude Code.
 3. In `icy.toml`, take `shell__exec` out of the starter's `deny` rule, then allow it. Commands that
-   reach the network or delete files still ask, and dangerous ones are still denied:
+   reach the network or delete files still ask, and ones that touch credentials such as `~/.ssh` are
+   still denied:
 
    ```toml
    [[rules]]

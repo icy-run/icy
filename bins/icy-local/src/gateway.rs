@@ -39,10 +39,10 @@ use icy_store_sqlite::{
     HeldActionRecord, SpendOutcome, SpendRecord, SqliteStore,
 };
 use icy_types::{
-    ApprovalEvent, AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CloudToDevice,
-    DecisionStatus, DeviceToCloud, FreezeScope, HeldActionDecision, HeldActionStatus,
-    PinApprovalDecision, PinDiffRequest, ProvenanceEntry, SensitivityLevel, StagedAction,
-    StagedActionStatus, StatePrecondition, TaintState, TrustLevel, Verdict,
+    ApprovalEvent, AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CanonicalDiff,
+    CloudToDevice, DecisionStatus, DeviceToCloud, FreezeScope, HeldActionDecision,
+    HeldActionStatus, PinApprovalDecision, PinDiffRequest, ProvenanceEntry, SensitivityLevel,
+    StagedAction, StagedActionStatus, StatePrecondition, TaintState, TrustLevel, Verdict,
 };
 use icy_vault::{
     AllowedSinks, CanaryEngine, CanaryKind, DiffRedactor, RedactionKey, SealedVault, SeededCanary,
@@ -5210,6 +5210,27 @@ fn format_resolution_reason(reason: &ResolutionReason) -> String {
     }
 }
 
+/// Hides the credentials icy recognises in what the owner is shown. Returns whether there were any.
+pub(crate) fn hide_credentials(diff: &mut CanonicalDiff) -> bool {
+    let mut changed = SealedVault::hide_credentials_in_json(&mut diff.canonical_args);
+    let paths = diff
+        .resolved_paths
+        .iter_mut()
+        .flat_map(|path| [&mut path.original, &mut path.canonical]);
+    let urls = diff.resolved_urls.iter_mut().flat_map(|url| {
+        [&mut url.original, &mut url.normalized, &mut url.host_ascii]
+            .into_iter()
+            .chain(&mut url.registrable_domain)
+    });
+    for text in paths.chain(urls) {
+        if let Some(hidden) = SealedVault::hide_credentials(text) {
+            *text = hidden;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Builds an approval request with `redact_fields` and any credential icy recognises hidden. The
 /// fingerprint is taken last, over what the owner sees, so it says nothing about a hidden value beyond its keyed hash.
 fn masked_event(
@@ -5230,22 +5251,7 @@ fn masked_event(
             .diff;
         changed = true;
     }
-    let diff = &mut event.canonical_diff;
-    changed |= SealedVault::hide_credentials_in_json(&mut diff.canonical_args);
-    let paths = diff
-        .resolved_paths
-        .iter_mut()
-        .flat_map(|path| [&mut path.original, &mut path.canonical]);
-    let urls = diff
-        .resolved_urls
-        .iter_mut()
-        .flat_map(|url| [&mut url.original, &mut url.normalized]);
-    for text in paths.chain(urls) {
-        if let Some(hidden) = SealedVault::hide_credentials(text) {
-            *text = hidden;
-            changed = true;
-        }
-    }
+    changed |= hide_credentials(&mut event.canonical_diff);
     if changed {
         event.body_sha256 = compute_approval_body_sha256(
             &event.canonical_diff,
@@ -6705,6 +6711,103 @@ url = "http://{mcp_addr}/mcp"
         assert_eq!(sent, [""; 0], "sent though the owner didn't agree");
         runtime.shutdown().await;
         mcp_handle.abort();
+    }
+
+    /// An action that an older icy held, with a key in its saved question, is closed on connecting.
+    #[tokio::test]
+    async fn a_question_saved_by_an_older_icy_is_not_sent() {
+        let fake = "sk-synthetic1234567890abcdef";
+        let device_kp = DeviceKeyPair::generate("dev-held");
+        let (_push, push_rx) = mpsc::channel(1);
+        let (ws_addr, mut got) = spawn_fake_service(device_kp.verifying_key(), push_rx).await;
+        let cfg = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+on_ask_timeout = "stage"
+
+[cloud]
+enabled = true
+relay_url = "ws://{ws_addr}/v1/relay"
+held_actions = true
+"#
+        );
+        let store = SqliteStore::open_in_memory().await.expect("open sqlite");
+        let args = json!({ "cmd": format!("deploy {fake}") });
+        let now = Utc::now();
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: "s".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            task_id: None,
+            upstream: "mock".to_owned(),
+            tool: "exec".to_owned(),
+            namespaced_tool: "mock__exec".to_owned(),
+            canonical_args_sha256: canonical_json_sha256(&args).expect("hash"),
+            canonical_args: args,
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+            scope_verified: true,
+            received_at: now,
+        };
+        let stage_id = Uuid::now_v7();
+        let mut question = held::build_request(
+            stage_id,
+            &call,
+            Vec::new(),
+            TaintState::clean(),
+            &[],
+            &RedactionKey::new([3; 32]),
+            now,
+        )
+        .expect("question");
+        question.canonical_diff.canonical_args = call.canonical_args.clone();
+        store
+            .insert_staged_action(&StagedAction {
+                stage_id,
+                call_id: call.call_id,
+                canonical_call: call,
+                body_sha256: [0; 32],
+                status: StagedActionStatus::Pending,
+                staged_at: now,
+                state_precondition: None,
+            })
+            .await
+            .expect("stage");
+        store
+            .insert_held_action(&question, "", now)
+            .await
+            .expect("hold");
+        sqlx::query("UPDATE held_actions SET seal = NULL")
+            .execute(store.pool())
+            .await
+            .expect("as an older icy left it");
+
+        let bundle = compile_and_verify(&cfg, None).await.expect("config");
+        let (_gw, mut runtime) = Gateway::start(bundle, store, GatewayOptions::new(device_kp))
+            .await
+            .expect("start gateway");
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = got.recv().await.expect("frame");
+                let text = serde_json::to_string(&frame).expect("json");
+                assert!(!text.contains(fake), "{text}");
+                if let DeviceToCloud::HeldActionResult(result) = frame {
+                    return result;
+                }
+            }
+        })
+        .await
+        .expect("result");
+        assert_eq!(
+            (result.stage_id, result.status),
+            (stage_id, HeldActionStatus::NotSent)
+        );
+        runtime.shutdown().await;
     }
 
     /// Someone who sees the whole request tries every 4-digit code in place of the hidden one.

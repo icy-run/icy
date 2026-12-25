@@ -228,7 +228,7 @@ fn redact_defeats_dotted_key_smuggling_and_case_bypass_and_structured_values() {
 }
 
 #[test]
-fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
+fn redact_is_deterministic_and_supports_token_only_mode() {
     let secret = "DeterministicPayload12345";
     let diff = sample_diff(
         "files",
@@ -240,11 +240,6 @@ fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
     let first = redactor.redact_diff(&diff);
     let second = redactor.redact_diff(&diff);
     assert_eq!(first, second, "redaction tokens must be deterministic");
-
-    // Idempotency: redacting an already-redacted diff leaves it unchanged.
-    let re_redacted = redactor.redact_diff(&first.diff);
-    assert_eq!(re_redacted.diff, first.diff);
-    assert_eq!(re_redacted.redacted_count(), 0);
 
     // TokenOnly mode replaces matched value directly with {{ICY_REF:redacted:...}} string.
     let token_only = DiffRedactor::new(["files__write.content"], key())
@@ -260,6 +255,60 @@ fn redact_is_deterministic_idempotent_and_supports_token_only_mode() {
 
     let serialized = serde_json::to_string(&token_only.diff).expect("serialize");
     assert!(!serialized.contains(secret));
+}
+
+/// The parts of a hidden value have room for a card number, a PIN or a 32-byte key.
+#[test]
+fn an_exact_copy_of_a_hidden_value_is_hidden_too() {
+    let token = "{{ICY_REF:redacted:4929123456781234}}";
+    let copy = json!({
+        "byte_len": 482_193,
+        "redacted": true,
+        "sha256": "5ec2e7".repeat(10) + "abcd",
+        "token": token,
+    });
+    for mode in [RedactionMode::StructuredPreview, RedactionMode::TokenOnly] {
+        let redactor = DiffRedactor::new(["files__write.content"], key())
+            .expect("redactor")
+            .with_mode(mode);
+        for written in [json!(token), copy.clone()] {
+            let shown = redactor.redact_diff(&sample_diff(
+                "files",
+                "write",
+                json!({ "content": written }),
+            ));
+            assert_eq!(shown.redacted_count(), 1);
+            let text = shown.diff.canonical_args.to_string();
+            for secret in ["4929123456781234", "482193", "5ec2e7"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+            // Another value never looks the same, and the same one always does.
+            let other =
+                redactor.redact_diff(&sample_diff("files", "write", json!({ "content": "x" })));
+            assert_ne!(shown.diff.canonical_args, other.diff.canonical_args);
+            let again = redactor.redact_diff(&sample_diff(
+                "files",
+                "write",
+                json!({ "content": written }),
+            ));
+            assert_eq!(shown, again);
+        }
+    }
+}
+
+/// Copying the look doesn't take away what the owner is told about a path.
+#[test]
+fn a_path_that_looks_hidden_is_still_resolved_for_the_owner() {
+    let link = "{{ICY_REF:redacted:4929123456781234}}";
+    let mut diff = sample_diff("files", "write", json!({ "path": link, "content": "x" }));
+    diff.resolved_paths = vec![CanonicalPath {
+        original: link.to_owned(),
+        canonical: "/work/notes.txt".to_owned(),
+        root: "/work".to_owned(),
+        verified_beneath_root: true,
+    }];
+    let redactor = DiffRedactor::new(["files__write.content"], key()).expect("redactor");
+    assert_eq!(redactor.redact_diff(&diff).diff.resolved_paths.len(), 1);
 }
 
 /// A value isn't left as it is just because it looks hidden.

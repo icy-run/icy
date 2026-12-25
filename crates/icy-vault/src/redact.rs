@@ -363,10 +363,10 @@ impl DiffRedactor {
             let args = &redacted.canonical_args;
             redacted
                 .resolved_paths
-                .retain(|path| shows(args, &path.original));
+                .retain(|path| shows(args, &path.original, &redactions));
             redacted
                 .resolved_urls
-                .retain(|url| shows(args, &url.original));
+                .retain(|url| shows(args, &url.original, &redactions));
         }
         RedactedDiff {
             diff: redacted,
@@ -439,17 +439,17 @@ impl DiffRedactor {
 
                     if let Some(child_val) = map.get_mut(&key) {
                         if let Some(rule) = self.matching_rule(namespaced_tool, logical_path) {
-                            if !is_already_redacted(child_val) {
-                                let (replacement, meta) = build_redaction_replacement(
-                                    child_val,
-                                    &child_json_path,
-                                    &rule.raw,
-                                    self.mode,
-                                    &self.key,
-                                );
-                                *child_val = replacement;
-                                redactions.push(meta);
-                            }
+                            // Even a value that already looks hidden: the agent may have
+                            // written it, with a secret inside.
+                            let (replacement, meta) = build_redaction_replacement(
+                                child_val,
+                                &child_json_path,
+                                &rule.raw,
+                                self.mode,
+                                &self.key,
+                            );
+                            *child_val = replacement;
+                            redactions.push(meta);
                         } else {
                             self.walk_value(
                                 namespaced_tool,
@@ -537,45 +537,21 @@ fn format_child_json_path(parent: &str, key: &str) -> String {
     }
 }
 
-/// Exactly what [`build_redaction_replacement`] makes, so that nothing extra is left unhidden.
-fn is_already_redacted(val: &Value) -> bool {
-    let is_hex = |text: &str, len: usize| {
-        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// Whether `text` appears as a whole word in what is left of the arguments. Only values that were
+/// hidden just now count as hidden, not ones the agent wrote to look like that.
+fn shows(value: &Value, text: &str, redactions: &[RedactedField]) -> bool {
+    let is_token = |value: Option<&Value>| {
+        let token = value.and_then(Value::as_str);
+        token.is_some_and(|token| redactions.iter().any(|hidden| hidden.token == token))
     };
-    let is_token = |text: &str| {
-        text.strip_prefix(REDACTED_TOKEN_PREFIX)
-            .and_then(|rest| rest.strip_suffix("}}"))
-            .is_some_and(|hash| is_hex(hash, 16))
-    };
-    let text = |map: &Map<String, Value>, key: &str| {
-        map.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
-    match val {
-        Value::String(s) => is_token(s),
-        Value::Object(map) => {
-            map.len() == 4
-                && map.get("redacted") == Some(&Value::Bool(true))
-                && is_token(&text(map, "token"))
-                && map.get("byte_len").is_some_and(Value::is_u64)
-                && is_hex(&text(map, "sha256"), 64)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `text` appears as a whole word in what is left of the arguments.
-fn shows(value: &Value, text: &str) -> bool {
     let joins = |c: char| c.is_alphanumeric() || "-_./\\".contains(c);
     match value {
-        hidden if is_already_redacted(hidden) => false,
+        hidden if is_token(Some(hidden)) || is_token(hidden.get("token")) => false,
         Value::String(shown) => shown.match_indices(text).any(|(at, _)| {
             !shown[..at].ends_with(joins) && !shown[at + text.len()..].starts_with(joins)
         }),
-        Value::Array(items) => items.iter().any(|item| shows(item, text)),
-        Value::Object(map) => map.values().any(|item| shows(item, text)),
+        Value::Array(items) => items.iter().any(|item| shows(item, text, redactions)),
+        Value::Object(map) => map.values().any(|item| shows(item, text, redactions)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }

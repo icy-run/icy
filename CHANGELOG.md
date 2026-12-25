@@ -15,8 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `[receipts]` in `icy.toml`, off by default: copies the newest receipt's number and hash to a private GitHub repository, so a cut or rewritten log shows.
 
 ### Changed
-- icy checks the owner's signature again when a held action's yes is used, against the exact call and its session, and a freeze always ends it. A restart ends an unused yes, and so does upgrading for actions that were held before it.
+- icy checks the owner's signature again when a held action's yes is used, against the exact call and its session, and a freeze always ends it. A restart ends an unused yes. Actions that are waiting when you upgrade are closed, so the agent has to ask again.
 - icy starts frozen, and says why, if the log shows a freeze that never ended but `~/.icy/freeze_state.json` is missing or older. End it with `icy unfreeze` while icy is running.
+- A value that `redact_fields` hides is hidden even if the agent wrote it to look hidden already.
+- Held actions go to the owner without the credentials icy recognises, as live approvals do. Both now hide them in the host name of a web address too.
 - icy now stops cleanly when systemd or launchd stops its service, as with Ctrl-C. It waits up to 10 seconds for open connections.
 
 ## [0.1.0]

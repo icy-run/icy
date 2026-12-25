@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FreezeLatch, scope_matches, write_private_json};
-use crate::gateway::ancestors_in;
+use crate::gateway::{ancestors_in, hide_credentials};
 use crate::keys::ArgsHashKey;
 use crate::relay::RelayHandle;
 
@@ -61,9 +61,9 @@ fn refuse(code: &'static str, reason: impl Into<String>) -> PassRefusal {
     }
 }
 
-/// Reduces the values that `hidden` replaced to `{"redacted": true}` and lists where they are.
-/// Anything else stays, even if the agent made it look like a hidden value.
-fn mask(value: &mut Value, path: &str, hidden: &[RedactedField], masked: &mut Vec<String>) {
+/// Puts `mark` in place of the values that `hidden` replaced. Anything else stays, even if the agent
+/// made it look like a hidden value.
+fn mark_hidden(value: &mut Value, hidden: &[RedactedField], mark: &str) {
     let is_hidden = |map: &Map<String, Value>| {
         map.len() == 4
             && hidden.iter().any(|field| {
@@ -74,18 +74,36 @@ fn mask(value: &mut Value, path: &str, hidden: &[RedactedField], masked: &mut Ve
             })
     };
     match value {
-        Value::Object(map) if is_hidden(map) => {
+        Value::Object(map) if is_hidden(map) => *value = json!(mark),
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                mark_hidden(child, hidden, mark);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                mark_hidden(child, hidden, mark);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Turns each `mark` into `{"redacted": true}` and lists where they are.
+fn list_hidden(value: &mut Value, path: &str, mark: &str, masked: &mut Vec<String>) {
+    match value {
+        Value::String(text) if text == mark => {
             *value = json!({ "redacted": true });
             masked.push(path.to_owned());
         }
         Value::Object(map) => {
             for (key, child) in map {
-                mask(child, &format!("{path}[{}]", json!(key)), hidden, masked);
+                list_hidden(child, &format!("{path}[{}]", json!(key)), mark, masked);
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
-                mask(child, &format!("{path}[{index}]"), hidden, masked);
+                list_hidden(child, &format!("{path}[{index}]"), mark, masked);
             }
         }
         _ => {}
@@ -105,13 +123,18 @@ pub(crate) fn build_request(
 ) -> LocalResult<HeldAction> {
     let redacted = redact_canonical_diff(&build_canonical_diff(call), redact_fields, key)?;
     let mut diff = redacted.diff;
+    // The agent can't know the mark. It is only letters, so that it never looks like a credential.
+    let mark: String = Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .map(|half| char::from(b'a' + half))
+        .collect();
+    mark_hidden(&mut diff.canonical_args, &redacted.redactions, &mark);
+    hide_credentials(&mut diff);
+    // Last, because a field's name can hold a credential too.
     let mut masked_fields = Vec::new();
-    mask(
-        &mut diff.canonical_args,
-        "$",
-        &redacted.redactions,
-        &mut masked_fields,
-    );
+    list_hidden(&mut diff.canonical_args, "$", &mark, &mut masked_fields);
     let mut request = HeldAction {
         stage_id,
         agent_id: call.agent_id.clone(),
@@ -611,11 +634,31 @@ pub(crate) async fn status(
     Ok(Some((record, status)))
 }
 
+/// Like [`status`], but first closes a waiting action from an icy that didn't seal them. A yes to
+/// it wouldn't count, and its question may hold credentials that weren't hidden.
+async fn status_to_report(
+    store: &SqliteStore,
+    stage_id: Uuid,
+    now: DateTime<Utc>,
+) -> LocalResult<Option<(HeldActionRecord, HeldActionStatus)>> {
+    let current = status(store, stage_id, now).await?;
+    let Some((record, HeldActionStatus::Waiting)) = &current else {
+        return Ok(current);
+    };
+    if record.seal.is_some() {
+        return Ok(current);
+    }
+    store
+        .update_staged_action_status(stage_id, StagedActionStatus::RejectedByStaleState, now)
+        .await?;
+    status(store, stage_id, now).await
+}
+
 /// Tells the paired service where a held action stands: the question itself while it waits, and
 /// the status after that. Returns when that changes by itself, because the time is up.
 async fn report(store: &SqliteStore, relay: &RelayHandle, stage_id: Uuid) -> Option<DateTime<Utc>> {
     let now = Utc::now();
-    let current = match status(store, stage_id, now).await {
+    let current = match status_to_report(store, stage_id, now).await {
         Ok(current) => current,
         Err(err) => {
             tracing::warn!(%stage_id, error = %err, "failed to report a held action");
@@ -700,7 +743,14 @@ mod tests {
     use crate::keys::DeviceKeyPair;
 
     async fn hold(store: &SqliteStore, now: DateTime<Utc>) -> (CanonicalCall, HeldAction) {
-        let args = json!({ "to": "a@example.com", "code": "1234" });
+        hold_args(store, now, json!({ "to": "a@example.com", "code": "1234" })).await
+    }
+
+    async fn hold_args(
+        store: &SqliteStore,
+        now: DateTime<Utc>,
+        args: Value,
+    ) -> (CanonicalCall, HeldAction) {
         let call = CanonicalCall {
             call_id: Uuid::now_v7(),
             session_id: "s".to_owned(),
@@ -930,19 +980,160 @@ mod tests {
             assert_eq!(args["code"], json!({ "redacted": true }));
             assert_eq!(shown.masked_fields, [r#"$["code"]"#]);
 
-            // In a field that is hidden, it is hidden as a whole. An exact copy of a hidden value
-            // has nothing to hide, so it stays.
+            // In a field that is hidden, it is hidden as a whole, and the owner is told.
             call.canonical_args = json!({ "code": fake });
             let shown = ask(&call);
             let code = &shown.canonical_diff.canonical_args["code"];
-            if fake.as_object().is_some_and(|map| map.len() == 4) {
-                assert_eq!(*code, fake);
-                assert!(shown.masked_fields.is_empty());
-            } else {
-                assert_eq!(*code, json!({ "redacted": true }));
-                assert_eq!(shown.masked_fields, [r#"$["code"]"#]);
-            }
+            assert_eq!(*code, json!({ "redacted": true }));
+            assert_eq!(shown.masked_fields, [r#"$["code"]"#]);
         }
+    }
+
+    /// As in a live approval. The owner still sees who it is for.
+    #[tokio::test]
+    async fn a_held_action_leaves_without_credentials() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let (mut call, _) = hold(&store, Utc::now()).await;
+        let fake = "sk-synthetic1234567890abcdef";
+        call.canonical_args = json!({ "text": format!("for a@example.com: {fake}") });
+        call.resolved_urls = vec![icy_types::CanonicalUrl {
+            original: format!("https://{fake}.com/a"),
+            normalized: format!("https://{fake}.com/a"),
+            scheme: "https".to_owned(),
+            host_ascii: format!("{fake}.com"),
+            registrable_domain: Some(format!("{fake}.com")),
+            port: 443,
+            resolved_ips: Vec::new(),
+        }];
+        let shown = build_request(
+            Uuid::now_v7(),
+            &call,
+            Vec::new(),
+            TaintState::clean(),
+            &[],
+            &RedactionKey::new([3; 32]),
+            Utc::now(),
+        )
+        .expect("request");
+        let text = serde_json::to_string(&shown).expect("json");
+        assert!(!text.contains(fake), "{text}");
+        assert!(
+            text.contains("for a@example.com: [hidden api key"),
+            "{text}"
+        );
+        assert_eq!(
+            shown.body_sha256,
+            held_action_body_sha256(&shown).expect("hash")
+        );
+        assert_eq!(
+            call.canonical_args["text"],
+            format!("for a@example.com: {fake}")
+        );
+    }
+
+    /// The list of hidden fields names them as the message does.
+    #[tokio::test]
+    async fn the_list_of_hidden_fields_holds_no_credentials() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let one = "sk-synthetic1234567890abcdef";
+        let two = "sk-synthetic1234567890abcdeg";
+        let args = json!({ one: { "code": "x" }, two: [{ "code": 7 }], "code": "y" });
+        let (mut call, _) = hold(&store, Utc::now()).await;
+        call.canonical_args = args;
+        let held = build_request(
+            Uuid::now_v7(),
+            &call,
+            Vec::new(),
+            TaintState::clean(),
+            &["code".to_owned()],
+            &RedactionKey::new([3; 32]),
+            Utc::now(),
+        )
+        .expect("request");
+        let text = serde_json::to_string(&held).expect("json");
+        assert!(!text.contains("sk-"), "{text}");
+        assert_eq!(held.masked_fields.len(), 3);
+        for path in &held.masked_fields {
+            let pointer = path
+                .trim_start_matches('$')
+                .trim_matches(['[', ']'])
+                .split("][")
+                .map(|part| format!("/{}", part.trim_matches('"')))
+                .collect::<String>();
+            let shown = held.canonical_diff.canonical_args.pointer(&pointer);
+            assert_eq!(shown, Some(&json!({ "redacted": true })), "{path}");
+        }
+    }
+
+    /// Its question was saved before icy hid credentials, and a yes to it wouldn't count.
+    #[tokio::test]
+    async fn an_action_from_an_older_icy_is_closed_and_not_sent_again() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let now = Utc::now();
+        let (_, old) = hold(&store, now).await;
+        let (_, new) = hold(&store, now).await;
+        sqlx::query("UPDATE held_actions SET seal = NULL WHERE stage_id = ?1")
+            .bind(old.stage_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("as an older icy left it");
+        for (held, expected) in [
+            (&old, HeldActionStatus::NotSent),
+            (&new, HeldActionStatus::Waiting),
+        ] {
+            let (_, reported) = status_to_report(&store, held.stage_id, now)
+                .await
+                .expect("status")
+                .expect("held");
+            assert_eq!(reported, expected);
+        }
+        let open = store.open_held_actions(now).await.expect("open");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].stage_id, new.stage_id);
+    }
+
+    /// Hiding changes only what the owner is shown. The yes is for the exact values behind it.
+    #[tokio::test]
+    async fn a_yes_covers_the_exact_hidden_values() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let args = |pin: u32, api_key: &str| {
+            json!({
+                "code": {
+                    "redacted": true,
+                    "token": "{{ICY_REF:redacted:0123456789abcdef}}",
+                    "byte_len": pin,
+                    "sha256": "0".repeat(64),
+                },
+                "text": format!("use {api_key}"),
+            })
+        };
+        let first = args(482_193, "sk-synthetic1234567890abcdef");
+        let (call, held) = hold_args(&store, now, first.clone()).await;
+        let shown = held.canonical_diff.canonical_args.to_string();
+        assert!(
+            !shown.contains("482193") && !shown.contains("sk-"),
+            "{shown}"
+        );
+        apply_decision(&keys(), &store, &yes(&key, &held, now), now)
+            .await
+            .expect("yes");
+        for other in [
+            args(482_194, "sk-synthetic1234567890abcdef"),
+            args(482_193, "sk-synthetic1234567890abcdeg"),
+            held.canonical_diff.canonical_args.clone(),
+        ] {
+            let mut changed = call.clone();
+            changed.canonical_args_sha256 = icy_canon::canonical_json_sha256(&other).expect("hash");
+            changed.canonical_args = other;
+            let checked = check_pass(&store, &keys(), held.stage_id, &changed, now).await;
+            assert_eq!(checked.expect_err("other").code, ERROR_CODE_PASS_MISMATCH);
+        }
+        assert_eq!(call.canonical_args, first);
+        use_pass(&store, &keys(), held.stage_id, &call)
+            .await
+            .expect("the exact call");
     }
 
     #[tokio::test]

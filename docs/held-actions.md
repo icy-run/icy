@@ -45,7 +45,7 @@ GET /v1/actions/<stage_id>
 - **Fifteen minutes** from when the owner answered, or less if the service sets an earlier `expires_at`.
 - **Nothing else.** Your rules, freezes, paused sessions and watch-only mode are all checked again and still win. If one of them stops the call, the yes stays unused until it runs out.
 - **A freeze ends it.** Every unused yes the freeze covers is cancelled (`not_sent`) and stays cancelled after the freeze. A yes that was given before the freeze ended isn't accepted, whenever it arrives, and icy asks again.
-- **icy keeps running.** A restart ends an unused yes (`expired`), and the agent has to ask again. A question that is still waiting stays open.
+- **icy keeps running.** A restart ends an unused yes (`expired`), and the agent has to ask again. A question that is still waiting stays open, unless an icy from before 0.2.0 asked it.
 
 icy checks the owner's signature when the answer arrives and again when the yes is used, against the exact call it held. It takes when a freeze started or ended, and which yeses were used, from `~/.icy`. It doesn't take the database's word for any of this.
 
@@ -86,7 +86,7 @@ The statuses are the ones above, plus `in_progress` while icy is still working o
 
 The messages are defined in [`held-action`](../schemas/held-action.schema.json), [`held-action-decision`](../schemas/held-action-decision.schema.json) and [`held-action-result`](../schemas/held-action-result.schema.json).
 
-- Arguments that match `redact_fields` arrive as `{"redacted": true}`, and `masked_fields` lists where they are. Show the owner that they are hidden.
+- Arguments that match `redact_fields` arrive as `{"redacted": true}`, and `masked_fields` lists where they are. Show the owner that they are hidden. Credentials that icy recognises in other text are replaced in place, as in `[hidden api key, 28 characters]`, and aren't in `masked_fields`. That includes names of fields, and `masked_fields` uses the names as they are in the message.
 - `body_sha256` covers everything else in the message. Copy it into the decision.
 - Sign the decision with the service's Ed25519 key. The signed bytes are, in order: `icy.v1.held_action_decision` and a zero byte; the 16 bytes of `stage_id`; the 32 bytes of `body_sha256`; one byte for `approved` (1 or 0); one byte for `auth_strength` (0 SMS, 1 Discord, 2 TOTP, 3 passkey); the byte length of `decided_by` as 8 bytes, then its UTF-8 text; `decided_at`; `expires_at`. Each time is 8 bytes of Unix seconds and 4 bytes of nanoseconds. All numbers are big-endian.
 - icy sends recent held actions and results again each time it connects, so expect repeats and match them by `stage_id`.

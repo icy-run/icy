@@ -11,13 +11,29 @@ the call.
 icy audit verify
 ```
 
-It changes nothing, works while icy runs, and ends with a list of what it can't show. It exits with 0 if it found no changes, 1 if something
-is wrong, and 2 if the log is fine but the outside copy couldn't be read.
+It changes nothing, works while icy runs, and ends with a list of what it can't show. Its exit code is:
+
+- 0: it found no changes.
+- 1: something is wrong.
+- 2: the log is fine, but the outside copy couldn't be read.
+- 3: nothing is wrong, except that the log lost receipts and someone
+  [accepted that](#back-up-and-restore).
 
 icy also notes the newest receipt in `~/.icy/receipts`, every few seconds and when it stops. So someone
 who can change `icy.db` but not `~/.icy` can't delete all receipts, cut the log or put back an older one
 and have icy start again as if nothing happened. Once icy has noted that a receipt went missing, verify
 goes on saying so, even if the log looks right again.
+
+## If you add to the database yourself
+
+icy signs only if the log's tables, indexes and triggers in `icy.db` are the ones it made, because a
+changed one could drop or alter entries. Otherwise it doesn't start, or stops sending calls, and names
+what differs. Verify names it too.
+
+Your own tables and views are fine, and so are indexes that only list columns. Triggers aren't, nor are
+unique indexes or ones with a condition or an expression on the log's tables. The message gives the
+command that removes yours. If one of icy's own triggers or indexes is gone, icy goes on, and verify gives
+the command that puts it back.
 
 ## Keep a copy outside your computer
 
@@ -74,11 +90,12 @@ icy audit accept-restore        # shows what was lost
 icy audit accept-restore --yes  # accepts it
 ```
 
-This signs a record in `~/.icy/receipts`. Verify passes again, and always shows when a loss was accepted.
-A later loss needs its own yes. Nobody can do this with access to `icy.db` alone.
+This signs a record in `~/.icy/receipts`. From then on, verify starts with that loss and exits with 3. A
+later loss needs its own yes. Nobody can do this with access to `icy.db` alone.
 
 The outside copy still reports the loss, because someone who can use your key could have accepted it. If
-the date is yours, add `--accepted-restore` and the ID that verify prints. For a log you deleted, there is
+the date is yours, add `--accepted-restore` and the ID that verify prints. Then the outside copy passes
+too, and verify exits with 0. For a log you deleted, there is
 also `--earlier-log`.
 
 If you made a new device key, pass the earlier public key with `--trust-key`.
@@ -93,7 +110,8 @@ If you made a new device key, pass the earlier public key with `--trust-key`.
   change they make.
 - **What icy didn't get to write.** If icy is killed or the power fails, the log can miss a decision,
   answer or freeze from that moment. A call that was sent is always in it.
-- **Other tables.** The reasons for a refusal that `icy log local` shows have no receipts.
+- **Changes to other tables.** Waiting approvals, budgets, known tool descriptions and the reasons for a
+  refusal that `icy log local` shows have no receipts.
 - **A change by someone who has the token.** The token can also delete files in the repository. GitHub
   keeps the commit history, but a force push can hide that too. To prevent it, add a
   [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)

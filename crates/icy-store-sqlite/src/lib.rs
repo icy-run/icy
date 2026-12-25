@@ -24,6 +24,7 @@ mod outcomes;
 mod pins;
 mod receipts;
 mod requests;
+mod shape;
 mod spend;
 mod taint;
 mod telemetry;
@@ -59,6 +60,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_POOL_MAX_CONNECTIONS: u32 = 8;
 
+/// Settings SQLite recommends for a file someone else may have written: definitions in it can't call
+/// functions with side effects, and damaged pages are noticed earlier.
+fn distrust_file(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .pragma("trusted_schema", "OFF")
+        .pragma("cell_size_check", "ON")
+}
+
 /// Handle to the embedded SQLite (WAL) database pool.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
@@ -87,6 +96,7 @@ impl SqliteStore {
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(FILE_POOL_MAX_CONNECTIONS)
@@ -137,6 +147,7 @@ impl SqliteStore {
             .create_if_missing(false)
             .read_only(true)
             .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(2)

@@ -22,6 +22,7 @@ use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::shape::{Differences, Shape, insert_exactly};
 use crate::{SqliteStore, StoreError};
 
 /// Receipts read at a time while checking.
@@ -37,8 +38,8 @@ pub(crate) struct ReceiptLog {
     important: Arc<Notify>,
     /// Receipts written since the last [`SqliteStore::forget_written`].
     written: Arc<Mutex<Vec<Receipt>>>,
-    /// The triggers this version of icy creates.
-    triggers: Arc<Vec<(String, String)>>,
+    /// The tables this version of icy makes.
+    shape: Arc<Shape>,
 }
 
 /// A log whose entries get receipts.
@@ -288,18 +289,9 @@ pub struct Followed {
     pub newest: Option<Receipt>,
 }
 
-/// Triggers in the database, as `(name, definition)`.
-async fn triggers(conn: &mut SqliteConnection) -> Result<Vec<(String, String)>, StoreError> {
-    Ok(
-        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger'")
-            .fetch_all(conn)
-            .await?,
-    )
-}
-
 /// Rows in `table` up to its newest one, and that one's id.
 async fn extent(conn: &mut SqliteConnection, table: &str) -> Result<(i64, i64), StoreError> {
-    let sql = format!("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM {table}");
+    let sql = format!("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM {table} NOT INDEXED");
     Ok(sqlx::query_as(AssertSqlSafe(sql)).fetch_one(conn).await?)
 }
 
@@ -311,16 +303,16 @@ impl SqliteStore {
         signer: ReceiptSigner,
         frozen: bool,
     ) -> Result<Self, StoreError> {
-        let plain = Self::open_in_memory().await?;
-        let expected = triggers(&mut *plain.pool.acquire().await?).await?;
-        plain.close().await;
         self.receipts = Some(ReceiptLog {
             signer,
-            triggers: Arc::new(expected),
+            shape: Arc::new(Shape::expected().await?),
             important: Arc::new(Notify::new()),
             written: Arc::default(),
         });
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for missing in self.check_shape(&mut tx).await?.missing {
+            tracing::error!("{missing}");
+        }
         let mut facts = BTreeMap::from([
             ("frozen".to_owned(), json!(frozen)),
             ("icy".to_owned(), json!(env!("CARGO_PKG_VERSION"))),
@@ -498,6 +490,16 @@ impl SqliteStore {
         Ok(readable(found)?.flatten().as_ref() == Some(receipt))
     }
 
+    /// Refuses a database whose tables could drop or change what icy writes.
+    async fn check_shape(&self, conn: &mut SqliteConnection) -> Result<Differences, StoreError> {
+        let Some(log) = &self.receipts else {
+            return Ok(Differences::default());
+        };
+        let differences = log.shape.differences(&Shape::read(conn).await?);
+        differences.refuse_changed()?;
+        Ok(differences)
+    }
+
     /// Adds a receipt inside the caller's transaction, which must already hold the write lock.
     /// `covered` is hashed with a salt; `kept` is stored beside the salt.
     async fn write_receipt(
@@ -512,15 +514,8 @@ impl SqliteStore {
         let Some(log) = &self.receipts else {
             return Ok(None);
         };
-        // A planted trigger could change an entry before icy signs it.
-        for trigger in triggers(conn).await? {
-            if !log.triggers.contains(&trigger) {
-                return Err(StoreError::CorruptData(format!(
-                    "the database has a trigger that icy didn't make: {}",
-                    trigger.0
-                )));
-            }
-        }
+        // The tables could have changed since icy started.
+        self.check_shape(conn).await?;
         let last = last_receipt(conn).await?;
         let salted = covered.map(|text| (Details::new(), text));
         let entry = Entry {
@@ -533,23 +528,21 @@ impl SqliteStore {
             .signer
             .sign(last.as_ref(), now(), entry)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
-        sqlx::query(
-            "INSERT INTO receipts (seq, call_id, body, hash, sig) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(head.seq.cast_signed())
-        .bind(call_id.map(|id| id.to_string()))
-        .bind(&receipt.body)
-        .bind(&receipt.hash)
-        .bind(&receipt.sig)
-        .execute(&mut *conn)
-        .await?;
+        let row = [
+            ("seq", head.seq.cast_signed().into()),
+            ("call_id", call_id.map(|id| id.to_string()).into()),
+            ("body", receipt.body.as_str().into()),
+            ("hash", receipt.hash.as_str().into()),
+            ("sig", receipt.sig.as_str().into()),
+        ];
+        insert_exactly(conn, "receipts", "seq", &row).await?;
         if let Some((salt, _)) = salted {
-            sqlx::query("INSERT INTO receipt_details (seq, salt, content) VALUES (?1, ?2, ?3)")
-                .bind(head.seq.cast_signed())
-                .bind(salt.to_hex())
-                .bind(kept)
-                .execute(&mut *conn)
-                .await?;
+            let row = [
+                ("seq", head.seq.cast_signed().into()),
+                ("salt", salt.to_hex().into()),
+                ("content", kept.into()),
+            ];
+            insert_exactly(conn, "receipt_details", "seq", &row).await?;
         }
         Ok(Some(receipt))
     }
@@ -806,150 +799,186 @@ impl SqliteStore {
     ) -> Result<ReceiptReport, StoreError> {
         // One view of the database, so a running icy can't add an entry halfway through.
         let mut tx = self.pool.begin().await?;
-        let mut checker = ChainChecker::new(trusted, copied);
+        let shape = Shape::read(&mut tx).await?;
+        if !shape.has_table("receipts") {
+            // Fails with SQLite's own "no such table", which callers tell apart.
+            newest_receipt(&mut tx).await?;
+        }
+        let differences = Shape::expected().await?.differences(&shape);
         let mut problems = Problems::default();
-        let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-        let mut before: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
-        let mut covered: BTreeMap<&str, HashSet<i64>> = TABLES
-            .iter()
-            .map(|table| (*table, HashSet::new()))
-            .collect();
-        let (mut gone, mut declared) = (BTreeSet::new(), BTreeSet::new());
-        let mut unfinished = HashSet::new();
-
-        let mut after = i64::MIN;
-        loop {
-            let rows = sqlx::query(
-                "SELECT r.seq, r.call_id, r.body, r.hash, r.sig, d.salt, d.content \
-                 FROM receipts r LEFT JOIN receipt_details d ON d.seq = r.seq \
-                 WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2",
-            )
-            .bind(after)
-            .bind(PAGE)
-            .fetch_all(&mut *tx)
-            .await?;
-            let Some(last) = rows.last() else { break };
-            after = last.try_get("seq")?;
-
-            for row in &rows {
-                let first = kinds.is_empty();
-                let Some(body) = checker.next(&to_receipt(row)?, &mut problems) else {
-                    continue;
-                };
-                let seq = body.seq;
-                *kinds.entry(body.kind.clone()).or_default() += 1;
-
-                let named: Option<String> = row.try_get("call_id")?;
-                if named != body.call_id.map(|id| id.to_string())
-                    || row.try_get::<i64, _>("seq")?.cast_unsigned() != seq
-                {
-                    problems.add(format!("Receipt {seq} is filed under the wrong call."));
-                }
-                if first {
-                    if body.kind != OPENED {
-                        problems.add(format!("Receipt {seq} isn't the start of a log."));
-                    }
-                    for table in TABLES {
-                        let number = |name: &str| {
-                            let value = body.facts.get(&format!("{table}_{name}_before"));
-                            value.and_then(Value::as_i64).unwrap_or(0)
-                        };
-                        before.insert(table, (number("rows"), number("last")));
-                    }
-                }
-                if body.kind == ERASED {
-                    let seqs = body.facts.get("receipts").and_then(Value::as_array);
-                    declared.extend(seqs.into_iter().flatten().filter_map(Value::as_u64));
-                }
-
-                let salt: Option<String> = row.try_get("salt")?;
-                let mut content: Option<String> = row.try_get("content")?;
-                if body.details.is_some() && salt.is_none() {
-                    gone.insert(seq);
-                }
-                if let Some(source) = SOURCES.iter().find(|source| source.kind == body.kind) {
-                    let id = body.facts.get("log_id").and_then(Value::as_i64);
-                    let id = id.unwrap_or_default();
-                    covered.entry(source.table).or_default().insert(id);
-                    let Some(entry) = source.read(&mut tx, id).await? else {
-                        problems.add(format!(
-                            "Receipt {seq}: its entry, number {id} in {}, was removed.",
-                            source.table
-                        ));
-                        continue;
-                    };
-                    if entry.facts != body.facts || Some(entry.call_id) != named {
-                        problems.add(format!(
-                            "Receipt {seq}: its entry, number {id} in {}, was changed.",
-                            source.table
-                        ));
-                        continue;
-                    }
-                    content = entry.details;
-                }
-                if let Some(call_id) = body.call_id {
-                    match body.kind.as_str() {
-                        "sent" => drop(unfinished.insert(call_id)),
-                        "result" => drop(unfinished.remove(&call_id)),
-                        _ => {}
-                    }
-                }
-
-                let Some(commitment) = &body.details else {
-                    continue;
-                };
-                match (salt.as_deref().map(Details::from_hex), content) {
-                    (None, _) => {}
-                    (Some(Some(salt)), Some(text)) if salt.commitment(&text) == *commitment => {}
-                    _ => problems.add(format!(
-                        "Receipt {seq}: the details it is about were changed."
-                    )),
-                }
+        let changed = differences.changed.clone();
+        for difference in differences.changed.into_iter().chain(differences.missing) {
+            problems.add(difference);
+        }
+        let checked = async {
+            // An index that doesn't match its table can hide entries from a search.
+            let damage: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check(5)")
+                .fetch_all(&mut *tx)
+                .await?;
+            for damage in damage.iter().filter(|line| *line != "ok") {
+                problems.add(format!("SQLite finds the database damaged: {damage}"));
             }
-        }
-
-        for seq in gone.difference(&declared) {
-            problems.add(format!(
-                "Receipt {seq}: its details are gone, and no receipt says they were erased."
-            ));
-        }
-        for seq in declared.difference(&gone) {
-            problems.add(format!(
-                "Receipt {seq}: its details were erased, but they are back. Was a backup restored?"
-            ));
-        }
-
-        let mut entries_before_receipts = 0;
-        if !before.is_empty() {
-            for table in TABLES {
-                let (rows, last) = before[table];
-                entries_before_receipts += rows;
-                let sql = format!("SELECT id FROM {table} ORDER BY id");
-                let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(sql))
-                    .fetch_all(&mut *tx)
-                    .await?;
-                let old = ids.iter().filter(|id| **id <= last).count();
-                if i64::try_from(old).unwrap_or(i64::MAX) != rows {
-                    problems.add(format!(
-                        "{table} had {rows} entries before receipts began, and now has {old}."
-                    ));
-                }
-                for id in ids.iter().filter(|id| **id > last) {
-                    if !covered[table].contains(id) {
-                        problems.add(format!("Entry {id} in {table} has no receipt."));
-                    }
-                }
+            check_entries(&mut tx, trusted, copied, known, problems).await
+        };
+        checked.await.map_err(|err| {
+            // Reading a table of another shape can fail. Say why.
+            if changed.is_empty() {
+                return err;
             }
-        }
-
-        let chain = checker.finish(known, &mut problems);
-        Ok(ReceiptReport {
-            chain,
-            kinds,
-            entries_before_receipts,
-            erased: gone.intersection(&declared).count() as u64,
-            without_result: unfinished.len() as u64,
-            problems,
+            StoreError::CorruptData(format!("{} ({err})", changed.join(" ")))
         })
     }
+}
+
+async fn check_entries(
+    tx: &mut SqliteConnection,
+    trusted: Vec<VerifyingKey>,
+    copied: Vec<Head>,
+    known: &[Uuid],
+    mut problems: Problems,
+) -> Result<ReceiptReport, StoreError> {
+    let mut checker = ChainChecker::new(trusted, copied);
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut before: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+    let mut covered: BTreeMap<&str, HashSet<i64>> = TABLES
+        .iter()
+        .map(|table| (*table, HashSet::new()))
+        .collect();
+    let (mut gone, mut declared) = (BTreeSet::new(), BTreeSet::new());
+    let mut unfinished = HashSet::new();
+
+    let mut after = i64::MIN;
+    loop {
+        let rows = sqlx::query(
+            "SELECT r.seq, r.call_id, r.body, r.hash, r.sig, d.salt, d.content \
+                 FROM receipts r LEFT JOIN receipt_details d ON d.seq = r.seq \
+                 WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2",
+        )
+        .bind(after)
+        .bind(PAGE)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.try_get("seq")?;
+
+        for row in &rows {
+            let first = kinds.is_empty();
+            let Some(body) = checker.next(&to_receipt(row)?, &mut problems) else {
+                continue;
+            };
+            let seq = body.seq;
+            *kinds.entry(body.kind.clone()).or_default() += 1;
+
+            let named: Option<String> = row.try_get("call_id")?;
+            if named != body.call_id.map(|id| id.to_string())
+                || row.try_get::<i64, _>("seq")?.cast_unsigned() != seq
+            {
+                problems.add(format!("Receipt {seq} is filed under the wrong call."));
+            }
+            if first {
+                if body.kind != OPENED {
+                    problems.add(format!("Receipt {seq} isn't the start of a log."));
+                }
+                for table in TABLES {
+                    let number = |name: &str| {
+                        let value = body.facts.get(&format!("{table}_{name}_before"));
+                        value.and_then(Value::as_i64).unwrap_or(0)
+                    };
+                    before.insert(table, (number("rows"), number("last")));
+                }
+            }
+            if body.kind == ERASED {
+                let seqs = body.facts.get("receipts").and_then(Value::as_array);
+                declared.extend(seqs.into_iter().flatten().filter_map(Value::as_u64));
+            }
+
+            let salt: Option<String> = row.try_get("salt")?;
+            let mut content: Option<String> = row.try_get("content")?;
+            if body.details.is_some() && salt.is_none() {
+                gone.insert(seq);
+            }
+            if let Some(source) = SOURCES.iter().find(|source| source.kind == body.kind) {
+                let id = body.facts.get("log_id").and_then(Value::as_i64);
+                let id = id.unwrap_or_default();
+                covered.entry(source.table).or_default().insert(id);
+                let Some(entry) = source.read(tx, id).await? else {
+                    problems.add(format!(
+                        "Receipt {seq}: its entry, number {id} in {}, was removed.",
+                        source.table
+                    ));
+                    continue;
+                };
+                if entry.facts != body.facts || Some(entry.call_id) != named {
+                    problems.add(format!(
+                        "Receipt {seq}: its entry, number {id} in {}, was changed.",
+                        source.table
+                    ));
+                    continue;
+                }
+                content = entry.details;
+            }
+            if let Some(call_id) = body.call_id {
+                match body.kind.as_str() {
+                    "sent" => drop(unfinished.insert(call_id)),
+                    "result" => drop(unfinished.remove(&call_id)),
+                    _ => {}
+                }
+            }
+
+            let Some(commitment) = &body.details else {
+                continue;
+            };
+            match (salt.as_deref().map(Details::from_hex), content) {
+                (None, _) => {}
+                (Some(Some(salt)), Some(text)) if salt.commitment(&text) == *commitment => {}
+                _ => problems.add(format!(
+                    "Receipt {seq}: the details it is about were changed."
+                )),
+            }
+        }
+    }
+
+    for seq in gone.difference(&declared) {
+        problems.add(format!(
+            "Receipt {seq}: its details are gone, and no receipt says they were erased."
+        ));
+    }
+    for seq in declared.difference(&gone) {
+        problems.add(format!(
+            "Receipt {seq}: its details were erased, but they are back. Was a backup restored?"
+        ));
+    }
+
+    let mut entries_before_receipts = 0;
+    if !before.is_empty() {
+        for table in TABLES {
+            let (rows, last) = before[table];
+            entries_before_receipts += rows;
+            let sql = format!("SELECT id FROM {table} ORDER BY id");
+            let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(sql))
+                .fetch_all(&mut *tx)
+                .await?;
+            let old = ids.iter().filter(|id| **id <= last).count();
+            if i64::try_from(old).unwrap_or(i64::MAX) != rows {
+                problems.add(format!(
+                    "{table} had {rows} entries before receipts began, and now has {old}."
+                ));
+            }
+            for id in ids.iter().filter(|id| **id > last) {
+                if !covered[table].contains(id) {
+                    problems.add(format!("Entry {id} in {table} has no receipt."));
+                }
+            }
+        }
+    }
+
+    let chain = checker.finish(known, &mut problems);
+    Ok(ReceiptReport {
+        chain,
+        kinds,
+        entries_before_receipts,
+        erased: gone.intersection(&declared).count() as u64,
+        without_result: unfinished.len() as u64,
+        problems,
+    })
 }

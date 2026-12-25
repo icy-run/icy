@@ -82,27 +82,28 @@ async fn problems(store: &SqliteStore) -> Vec<String> {
     check(store).await.problems.listed
 }
 
-/// What someone who can write the file can do.
+/// What someone who can write the file can do. Takes the triggers away for it, and puts them back.
 async fn tamper(store: &SqliteStore, sql: &str) {
-    for trigger in [
-        "trg_audit_log_no_update",
-        "trg_audit_log_no_delete",
-        "trg_call_outcomes_no_update",
-        "trg_call_outcomes_no_delete",
-        "trg_receipts_no_update",
-        "trg_receipts_no_delete",
-        "trg_receipt_details_no_update",
-    ] {
-        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER IF EXISTS {trigger}")))
-            .execute(store.pool())
+    let triggers: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(store.pool())
             .await
-            .expect("drop trigger");
+            .expect("triggers");
+    for (name, _) in &triggers {
+        run(store, &format!("DROP TRIGGER {name}")).await;
     }
-    let done = sqlx::query(AssertSqlSafe(sql.to_owned()))
+    assert!(run(store, sql).await > 0, "{sql} changed nothing");
+    for (_, sql) in &triggers {
+        run(store, sql).await;
+    }
+}
+
+async fn run(store: &SqliteStore, sql: &str) -> u64 {
+    sqlx::query(AssertSqlSafe(sql.to_owned()))
         .execute(store.pool())
         .await
-        .expect("tamper");
-    assert!(done.rows_affected() > 0, "{sql} changed nothing");
+        .expect(sql)
+        .rows_affected()
 }
 
 #[tokio::test]
@@ -442,4 +443,131 @@ async fn a_planted_trigger_cannot_get_a_false_entry_signed() {
     let err = store.append_audit(&decision()).await.expect_err("refused");
     assert!(err.to_string().contains("planted"), "{err}");
     assert_eq!(store.list_audit_recent(10).await.expect("read").len(), 1);
+}
+
+/// Remakes `table` with one more rule, and everything on it as it was.
+async fn redefine(store: &SqliteStore, table: &str, rule: &str) {
+    let parts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, sql FROM sqlite_master WHERE tbl_name = ?1 AND sql IS NOT NULL \
+         ORDER BY type = 'table' DESC",
+    )
+    .bind(table)
+    .fetch_all(store.pool())
+    .await
+    .expect("definitions");
+    run(store, "PRAGMA foreign_keys = OFF").await;
+    run(
+        store,
+        &format!("CREATE TABLE stash AS SELECT * FROM {table}"),
+    )
+    .await;
+    run(store, &format!("DROP TABLE {table}")).await;
+    for (kind, sql) in &parts {
+        if kind == "table" {
+            let open = sql.trim_end().strip_suffix(')').expect("a list of columns");
+            run(store, &format!("{open}, {rule})")).await;
+            run(store, &format!("INSERT INTO {table} SELECT * FROM stash")).await;
+        } else {
+            run(store, sql).await;
+        }
+    }
+    run(store, "DROP TABLE stash").await;
+}
+
+#[tokio::test]
+async fn a_table_that_drops_entries_gets_nothing_signed() {
+    for (table, rule) in [
+        ("audit_log", "UNIQUE (agent_id) ON CONFLICT IGNORE"),
+        ("call_outcomes", "UNIQUE (policy_sha256) ON CONFLICT IGNORE"),
+        ("receipts", "UNIQUE (call_id) ON CONFLICT IGNORE"),
+        ("receipt_details", "UNIQUE (content) ON CONFLICT IGNORE"),
+    ] {
+        let store = signed_store().await;
+        store
+            .record_call_started(Uuid::new_v4(), &"0".repeat(64))
+            .await
+            .expect("sent");
+        store.append_audit(&decision()).await.expect("decision");
+        redefine(&store, table, rule).await;
+        let before = check(&store).await;
+        let named = format!("The table {table} in the database isn't as icy made it");
+        assert!(
+            before.problems.listed[0].starts_with(&named),
+            "{table}: {:?}",
+            before.problems.listed
+        );
+
+        store
+            .record_call_started(Uuid::new_v4(), &"0".repeat(64))
+            .await
+            .expect_err("a call must not be sent");
+        store.append_audit(&decision()).await.expect_err("decision");
+        store
+            .record_freeze(&FreezeScope::Global, true, "local", Utc::now())
+            .await
+            .expect_err("freeze");
+        let after = check(&store).await;
+        assert_eq!(after.chain.receipts, before.chain.receipts, "{table}");
+        assert_eq!(after.problems.total, before.problems.total, "{table}");
+        let err = store.with_receipts(signer(), false).await.err();
+        assert!(err.expect("no start").to_string().contains(&named));
+    }
+}
+
+#[tokio::test]
+async fn an_owners_own_additions_are_told_apart() {
+    let store = signed_store().await;
+    for sql in [
+        "CREATE INDEX mine ON audit_log (agent_id, created_at DESC)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT UNIQUE)",
+        "CREATE VIEW calls AS SELECT namespaced_tool FROM audit_log",
+    ] {
+        run(&store, sql).await;
+    }
+    call(&store).await;
+    assert_eq!(problems(&store).await, [""; 0]);
+
+    run(
+        &store,
+        "CREATE UNIQUE INDEX \"my index\" ON audit_log (call_id)",
+    )
+    .await;
+    let err = store.append_audit(&decision()).await.expect_err("refused");
+    let found = problems(&store).await;
+    let fix = "DROP INDEX \"my index\";";
+    assert!(
+        err.to_string().contains(fix) && found[0].contains(fix),
+        "{err}"
+    );
+    run(&store, fix).await;
+    call(&store).await;
+    assert_eq!(problems(&store).await, [""; 0]);
+
+    // Without a trigger that only stops mistakes, icy goes on, and verify says how to put it back.
+    run(&store, "DROP TRIGGER trg_audit_log_no_delete").await;
+    call(&store).await;
+    let found = problems(&store).await;
+    assert_eq!(found.len(), 1);
+    let (_, fix) = found[0].split_once("in the database: ").expect("a fix");
+    run(&store, fix).await;
+    assert_eq!(problems(&store).await, [""; 0]);
+}
+
+#[tokio::test]
+async fn an_index_that_hides_entries_shows() {
+    let store = signed_store().await;
+    call(&store).await;
+    // Points an index of the log at the empty pages of another.
+    let mut conn = store.pool().acquire().await.expect("connection");
+    for sql in [
+        "PRAGMA writable_schema = ON",
+        "UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master \
+         WHERE name = 'idx_events_call_id') WHERE name = 'idx_audit_log_created'",
+        "PRAGMA writable_schema = RESET",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+    drop(conn);
+    let found = problems(&store).await;
+    assert!(found[0].contains("damaged"), "{found:?}");
 }

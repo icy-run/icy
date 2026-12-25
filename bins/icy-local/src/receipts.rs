@@ -46,11 +46,15 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// Exit code when the log is whole but its copy couldn't be read.
 const EXIT_COPY_UNREAD: i32 = 2;
 
+/// Exit code when nothing is wrong except a loss that someone accepted.
+const EXIT_ACCEPTED_LOSS: i32 = 3;
+
 /// Subcommands under `icy audit`.
 #[derive(Debug, Subcommand)]
 pub enum AuditCommand {
     /// Check every receipt, every log entry against its receipt, and the copy outside this
-    /// computer. Changes nothing. Exits with 1 if something is wrong.
+    /// computer. Changes nothing. Exits with 1 if something is wrong, 2 if the
+    /// outside copy couldn't be read, and 3 if someone accepted that the log lost receipts.
     Verify {
         /// Path to the local SQLite database.
         #[arg(long, default_value = "icy.db")]
@@ -67,7 +71,7 @@ pub enum AuditCommand {
         /// An earlier log that you deleted or replaced yourself.
         #[arg(long)]
         earlier_log: Vec<Uuid>,
-        /// A restore you accepted, by its ID, to accept it for the outside copy too.
+        /// A restore you accepted, by its ID, to accept it for the outside copy and the exit code too.
         #[arg(long)]
         accepted_restore: Vec<String>,
         /// Print JSON.
@@ -673,10 +677,15 @@ async fn verify(
     } else {
         describe(&report, &compared)
     };
-    let code = match (report.problems.is_empty(), &compared.unread) {
-        (false, _) => 1,
-        (true, Some(_)) => EXIT_COPY_UNREAD,
-        (true, None) => return Ok(text),
+    let vouched = |restore: &AcceptedRestore| owned.restores.contains(&restore.id);
+    let code = if !report.problems.is_empty() {
+        1
+    } else if compared.unread.is_some() {
+        EXIT_COPY_UNREAD
+    } else if !compared.accepted.iter().all(vouched) {
+        EXIT_ACCEPTED_LOSS
+    } else {
+        return Ok(text);
     };
     if json {
         // Programs read it from stdout, whatever the result.
@@ -737,17 +746,34 @@ fn not_shown(report: &ReceiptReport, compared: &Compared) -> Vec<String> {
             .to_owned(),
     );
     list.push(
-        "Changes to other tables, such as the reasons that icy log local shows for a refusal."
+        "Changes to other tables, such as waiting approvals, budgets, and the reasons that icy log \
+         local shows for a refusal."
             .to_owned(),
     );
     list
 }
 
+fn describe_loss(restore: &AcceptedRestore) -> String {
+    let numbers: Vec<String> = restore
+        .lost
+        .iter()
+        .map(|lost| lost.seq.to_string())
+        .collect();
+    format!(
+        "THE LOG LOST RECEIPTS up to number {}. Someone with this computer's key accepted that at {} \
+         (restore {}). If that wasn't you, the log was changed.",
+        numbers.join(" and "),
+        restore.at,
+        restore.id
+    )
+}
+
 fn describe(report: &ReceiptReport, compared: &Compared) -> String {
     let receipts = report.chain.receipts;
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = compared.accepted.iter().map(describe_loss).collect();
     if report.problems.is_empty() {
-        lines.push(format!("No changes found in {receipts} receipts."));
+        let other = if lines.is_empty() { "" } else { "other " };
+        lines.push(format!("No {other}changes found in {receipts} receipts."));
     } else {
         lines.push(format!(
             "THE LOG WAS CHANGED OR DAMAGED. Problems: {}",
@@ -774,20 +800,6 @@ fn describe(report: &ReceiptReport, compared: &Compared) -> String {
         (None, Some(copied)) => format!("Outside copy: reaches receipt {copied} of {last}."),
         (None, None) => "No outside copy is set up.".to_owned(),
     });
-    for restore in &compared.accepted {
-        let numbers: Vec<String> = restore
-            .lost
-            .iter()
-            .map(|lost| lost.seq.to_string())
-            .collect();
-        lines.push(format!(
-            "At {}, someone with this computer's key accepted that the log lost receipts up to \
-             number {} (restore {}). If that wasn't you, the log was changed.",
-            restore.at,
-            numbers.join(" and "),
-            restore.id
-        ));
-    }
     if !report.problems.is_empty() && compared.copied.is_some() && !compared.accepted.is_empty() {
         lines.push(
             "If the outside copy differs because of a restore you accepted, add \
@@ -1434,8 +1446,9 @@ mod tests {
         assert_eq!(icy.verify(None).await.0, 1, "listing accepts nothing");
         accept_restore(&icy.db(), home, true).await.expect("accept");
         let (code, text) = icy.verify(None).await;
-        assert_eq!(code, 0, "{text}");
-        assert!(text.contains("accepted that the log lost receipts up to number 6"));
+        assert_eq!(code, EXIT_ACCEPTED_LOSS, "{text}");
+        assert!(text.starts_with("THE LOG LOST RECEIPTS up to number 6"));
+        assert!(text.contains("No other changes found"), "{text}");
         let text = accept_restore(&icy.db(), home, true).await.expect("again");
         assert!(text.contains("nothing to accept"));
 
@@ -1448,8 +1461,11 @@ mod tests {
             restores: vec![id],
             ..Owned::default()
         };
-        let (code, text) = icy.verify_with(copies(), &owned).await;
-        assert_eq!(code, 0, "{text}");
+        for copy in [copies(), None] {
+            let (code, text) = icy.verify_with(copy, &owned).await;
+            assert_eq!(code, 0, "{text}");
+            assert!(text.starts_with("THE LOG LOST RECEIPTS"), "{text}");
+        }
 
         // A second loss needs its own yes.
         std::fs::write(icy.db(), &backup).expect("restore");
@@ -1510,5 +1526,92 @@ mod tests {
         let (code, text) = icy.verify(None).await;
         assert_eq!(code, 1);
         assert!(text.contains("missing for a time"), "{text}");
+    }
+
+    /// The table drops a chosen call, and entries that were never signed hide the gap it leaves.
+    #[tokio::test]
+    async fn a_changed_table_cannot_hide_a_call() {
+        use icy_types::{AuditRow, DecisionStatus, TaintState, Verdict};
+
+        let row = |tool: &str| AuditRow {
+            call_id: Uuid::new_v4(),
+            session_id: "s".to_owned(),
+            agent_id: "agent".to_owned(),
+            task_id: None,
+            namespaced_tool: tool.to_owned(),
+            canonical_args_sha256: [1; 32],
+            ring0_verdict: Verdict::Allow,
+            pdp_verdict: Verdict::Allow,
+            jev_probs: None,
+            second_judge_verdict: None,
+            final_verdict: Verdict::Allow,
+            decision_status: DecisionStatus::from_verdict(Verdict::Allow),
+            taint_state: TaintState::default(),
+            latency_ms: 3,
+            approved_by: None,
+            sealed_handles_count: 0,
+            canary_tripped: None,
+            created_at: Utc::now(),
+        };
+        let icy = Setup::new();
+        let (store, mut tasks) = icy.start().await;
+        for _ in 0..3 {
+            store.append_audit(&row("notes__read")).await.expect("kept");
+        }
+
+        let other = SqliteStore::open(&icy.db()).await.expect("open");
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, type FROM pragma_table_info('audit_log') WHERE name <> 'id'",
+        )
+        .fetch_all(other.pool())
+        .await
+        .expect("columns");
+        let names: Vec<_> = columns.iter().map(|(name, _)| name.as_str()).collect();
+        let names = names.join(", ");
+        let defs: Vec<_> = columns
+            .iter()
+            .map(|(name, of)| format!("{name} {of}"))
+            .collect();
+        let planted = names
+            .replace("call_id", "printf('%08x-0000-4000-8000-000000000000', n)")
+            .replace("latency_ms", "CASE n WHEN 200 THEN 987 ELSE 3 END");
+        let sql = format!(
+            "CREATE TABLE stash AS SELECT * FROM audit_log; \
+             DROP TABLE audit_log; \
+             CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, {}, \
+                 h INTEGER GENERATED ALWAYS AS (CASE WHEN namespaced_tool = 'bank__transfer' \
+                     OR latency_ms = 987 THEN 1 END) VIRTUAL, \
+                 UNIQUE (h) ON CONFLICT IGNORE); \
+             INSERT INTO audit_log (id, {names}) SELECT id, {names} FROM stash; \
+             DROP TABLE stash; \
+             WITH RECURSIVE c(n) AS (SELECT 4 UNION ALL SELECT n + 1 FROM c WHERE n < 200) \
+             INSERT INTO audit_log (id, {names}) \
+                 SELECT n, {planted} FROM c, (SELECT * FROM audit_log WHERE id = 3);",
+            defs.join(", ")
+        );
+        let run = async |sql: String| {
+            let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+            done.execute(other.pool()).await.expect("change");
+        };
+        run(sql).await;
+        for _ in 0..5 {
+            let refused = store.append_audit(&row("bank__transfer")).await;
+            assert!(refused.is_err(), "signed for a call the log doesn't have");
+        }
+        run("DELETE FROM audit_log WHERE id > 3".to_owned()).await;
+        other.close().await;
+        tasks.finish().await;
+        store.close().await;
+
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("table audit_log in the database isn't"),
+            "{text}"
+        );
+        let store = SqliteStore::open(&icy.db()).await.expect("open");
+        let record = ReceiptRecord::new(icy.dir.path(), &icy.db()).expect("record");
+        let started = start(store, &icy.device, &icy.latch, None, record).await;
+        assert!(started.is_err(), "icy must not go on with this log");
     }
 }

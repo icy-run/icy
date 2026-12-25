@@ -46,6 +46,8 @@ cargo install --locked --git https://github.com/icydotrun/icy icy-local
 icy selftest   # seven checks, all should pass
 ```
 
+To skip the build, download icy for Linux or Windows from the [releases page](https://github.com/icydotrun/icy/releases) and put it on your PATH. You still need cvc5. The Linux file needs glibc 2.39 or newer, as in Ubuntu 24.04. There is no Mac download yet.
+
 If your terminal says `icy: command not found`, run `export PATH="$HOME/.cargo/bin:$PATH"`, and add that line to `~/.bashrc` to keep it.
 
 **2. Create a config and an agent key.**

@@ -180,6 +180,16 @@ impl Receipt {
         Ok(body)
     }
 
+    /// What it says, if one of the `trusted` keys signed it.
+    #[must_use]
+    pub fn verified_by(&self, trusted: &[VerifyingKey]) -> Option<Body> {
+        let body = self.read().ok()?;
+        let key = trusted
+            .iter()
+            .find(|key| hex::encode(key.as_bytes()) == body.key)?;
+        (hash_body(&self.body) == self.hash && self.signed_by(key)).then_some(body)
+    }
+
     fn signed_by(&self, key: &VerifyingKey) -> bool {
         let mut sig = [0u8; 64];
         hex::decode_to_slice(&self.sig, &mut sig).is_ok()

@@ -11,14 +11,19 @@ the call.
 icy audit verify
 ```
 
-It changes nothing and works while icy runs. It exits with 0 if it found no changes, 1 if something
+It changes nothing, works while icy runs, and ends with a list of what it can't show. It exits with 0 if it found no changes, 1 if something
 is wrong, and 2 if the log is fine but the outside copy couldn't be read.
+
+icy also notes the newest receipt in `~/.icy/receipts`, every few seconds and when it stops. So someone
+who can change `icy.db` but not `~/.icy` can't delete all receipts, cut the log or put back an older one
+and have icy start again as if nothing happened: verify compares the log with the note.
 
 ## Keep a copy outside your computer
 
-Receipts on one computer have a limit. Someone who controls it can cut off the end of the log, or use
-the key in `~/.icy` to sign a new one. To show that, icy can copy the newest receipt's number and hash
-to a private GitHub repository. No tool names, addresses or arguments go there.
+Someone who can also use the files in `~/.icy`, such as a program that runs as your user, can read the
+key and change the note. They could rewrite the whole log and sign it again. To show that, icy can copy
+the newest receipt's number and hash to a private GitHub repository. No tool names, addresses or
+arguments go there.
 
 1. Make a **private** repository for this and nothing else. icy refuses to copy
    to a public one.
@@ -41,23 +46,40 @@ and when it stops. Change the five minutes with `interval_secs` (60 or more). If
 logs it, keeps working and tries again.
 
 Then `icy audit verify` also compares the log with the copy, if the same variable is set in that
-shell. To check from another computer, copy `icy.db` there and name this computer's public key, which
-is `public_key_hex` in `~/.icy/device.json`:
+shell.
+
+## Check the log on another computer
 
 ```sh
-icy audit verify --db icy.db --trust-key <public key>
+icy audit copy my-log
 ```
+
+This makes a folder with the log, your public key and icy's note, and prints the command that checks
+it. Your private key isn't in it, but the log is, so keep the folder private. It works while icy runs.
+
+Don't copy `icy.db` by itself while icy runs. The newest entries can still be in `icy.db-wal`, and
+verify would report them as missing.
 
 ## After a change you made yourself
 
-- **You deleted `icy.db` or started a new one.** The copy still knows the old log, so verify reports it
+- **You deleted `icy.db` or started a new one.** icy's note and the outside copy still know the old log, so verify reports it
   as missing. Pass the ID it prints with `--earlier-log`.
 - **You made a new device key.** Pass the earlier public key with `--trust-key`.
 
+- **You put back an older `icy.db`.** Verify can't tell that from tampering and keeps reporting it. If you
+  restore a backup, restore `~/.icy/receipts` from the same moment too. With an outside copy, the report
+  stays. To start clean, move `icy.db` away and use `--earlier-log`.
+
 ## What it doesn't show
 
-- **Anything before the first receipt.** Entries from an older icy are counted, not checked.
-- **The last few minutes.** What happened after the newest copy can still be cut off unseen.
+- **Anything before the first receipt.** Entries from an older icy are counted. Verify
+  notices if one is removed, but not if one is edited.
+- **The last moments.** Entries from the seconds since icy's last note can be cut off unseen. Against
+  someone who can use `~/.icy`, that is everything since the last outside copy, or everything if you
+  haven't set one up.
+- **What icy didn't get to write.** If icy is killed or the power fails, the log can miss a decision,
+  answer or freeze from that moment. A call that was sent is always in it.
+- **Other tables.** The reasons for a refusal that `icy log local` shows have no receipts.
 - **A change by someone who has the token.** The token can also delete files in the repository. GitHub
   keeps the commit history, but a force push can hide that too. To prevent it, add a
   [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)

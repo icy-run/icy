@@ -121,7 +121,7 @@ fn only_an_outside_copy_shows_a_cut_or_a_rewrite() {
     );
     assert_eq!(
         check_with(cut, &heads[4..], &[]).listed,
-        ["The log ends at receipt 3, but the outside copy has receipt 5."]
+        ["The log ends at receipt 3, but a copy kept outside it has receipt 5."]
     );
 
     // Someone with the key rewrites the end.
@@ -137,7 +137,7 @@ fn only_an_outside_copy_shows_a_cut_or_a_rewrite() {
     assert!(check(&rewritten).is_empty());
     assert_eq!(
         check_with(&rewritten, &heads[3..4], &[]).listed,
-        ["Receipt 4 differs from its outside copy."]
+        ["Receipt 4 differs from a copy kept outside the log."]
     );
 }
 

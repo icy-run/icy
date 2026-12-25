@@ -7,6 +7,7 @@
 //! deletes the salt, and the chain still checks.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -165,24 +166,26 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+async fn newest_receipt(conn: &mut SqliteConnection) -> Result<Option<Receipt>, StoreError> {
+    sqlx::query("SELECT body, hash, sig FROM receipts ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(conn)
+        .await?
+        .map(|row| to_receipt(&row))
+        .transpose()
+}
+
 async fn last_receipt(conn: &mut SqliteConnection) -> Result<Option<Head>, StoreError> {
-    let Some(row) =
-        sqlx::query("SELECT seq, body, hash, sig FROM receipts ORDER BY seq DESC LIMIT 1")
-            .fetch_optional(conn)
-            .await?
-    else {
+    let Some(receipt) = newest_receipt(conn).await? else {
         return Ok(None);
     };
-    let receipt = to_receipt(&row)?;
     let body = receipt.read().map_err(|err| {
         StoreError::CorruptData(format!(
             "{err}. The last receipt was damaged or changed; run icy audit verify"
         ))
     })?;
-    let seq: i64 = row.try_get("seq")?;
     Ok(Some(Head {
         chain: body.chain,
-        seq: seq.cast_unsigned(),
+        seq: body.seq,
         hash: receipt.hash,
     }))
 }
@@ -193,6 +196,19 @@ fn to_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<Receipt, StoreError> {
         hash: row.try_get("hash")?,
         sig: row.try_get("sig")?,
     })
+}
+
+/// Whether any text in `value` contains one of `texts`, which are in lower case.
+fn holds(value: &Value, texts: &[String]) -> bool {
+    match value {
+        Value::String(found) => {
+            let found = found.to_lowercase();
+            texts.iter().any(|text| found.contains(text))
+        }
+        Value::Array(items) => items.iter().any(|item| holds(item, texts)),
+        Value::Object(fields) => fields.values().any(|field| holds(field, texts)),
+        _ => false,
+    }
 }
 
 /// Rows in `table` up to its newest one, and that one's id.
@@ -234,6 +250,35 @@ impl SqliteStore {
     /// The newest receipt, to copy somewhere else.
     pub async fn last_receipt(&self) -> Result<Option<Head>, StoreError> {
         last_receipt(&mut *self.pool.acquire().await?).await
+    }
+
+    /// The newest receipt itself, signature included.
+    pub async fn newest_receipt(&self) -> Result<Option<Receipt>, StoreError> {
+        newest_receipt(&mut *self.pool.acquire().await?).await
+    }
+
+    /// Whether receipt `seq` is still in the log with this `hash`.
+    pub async fn has_receipt(&self, seq: u64, hash: &str) -> Result<bool, StoreError> {
+        let found: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM receipts WHERE seq = ?1 AND hash = ?2")
+                .bind(seq.cast_signed())
+                .bind(hash)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(found > 0)
+    }
+
+    /// Writes a whole copy of the database to a new file at `path`, also while icy uses it.
+    /// Copying `icy.db` alone would miss the entries that are still in `icy.db-wal`.
+    pub async fn copy_to(&self, path: &Path) -> Result<(), StoreError> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| StoreError::InvalidInput("the path isn't valid UTF-8".to_owned()))?;
+        sqlx::query("VACUUM INTO ?1")
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Waits until someone answers or freezes something, which is worth copying at once. Returns
@@ -423,13 +468,20 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Erases the details of every receipt about `call_ids`, and adds one that says so without
-    /// naming anyone. Returns how many were erased.
+    /// Erases the details of every receipt about `call_ids`, and of every answer and freeze that
+    /// holds one of `texts`, such as a person's address or an agent's name, in any letter case.
+    /// Adds a receipt that says so without naming anyone. Returns how many were erased.
+    ///
+    /// Freezes and late answers aren't filed under a call, so only `texts` finds them.
     ///
     /// This covers receipts only. Mask or delete the log entries themselves first: until then the
     /// person is still in the log, and afterwards an edit to them can't be told from the erasure.
     /// Backups keep what they had.
-    pub async fn erase_receipt_details(&self, call_ids: &[Uuid]) -> Result<u64, StoreError> {
+    pub async fn erase_receipt_details(
+        &self,
+        call_ids: &[Uuid],
+        texts: &[&str],
+    ) -> Result<u64, StoreError> {
         if self.receipts.is_none() {
             return Err(StoreError::InvalidInput(
                 "details can only be erased where receipts are signed".to_owned(),
@@ -443,7 +495,7 @@ impl SqliteStore {
         sqlx::query("PRAGMA secure_delete = ON")
             .execute(&mut *conn)
             .await?;
-        let erased = self.erase_in(&mut conn, call_ids).await;
+        let erased = self.erase_in(&mut conn, call_ids, texts).await;
         if before == 0 {
             sqlx::query("PRAGMA secure_delete = OFF")
                 .execute(&mut *conn)
@@ -461,6 +513,7 @@ impl SqliteStore {
         &self,
         conn: &mut SqliteConnection,
         call_ids: &[Uuid],
+        texts: &[&str],
     ) -> Result<u64, StoreError> {
         use sqlx::Connection;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
@@ -474,6 +527,31 @@ impl SqliteStore {
             .fetch_all(&mut *tx)
             .await?;
             erased.extend(seqs);
+        }
+        let texts: Vec<String> = texts
+            .iter()
+            .map(|text| text.trim().to_lowercase())
+            .collect();
+        if texts.iter().any(String::is_empty) {
+            return Err(StoreError::InvalidInput(
+                "a text to erase is empty".to_owned(),
+            ));
+        }
+        if !texts.is_empty() {
+            let kept: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT seq, content FROM receipt_details WHERE content IS NOT NULL",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for (seq, content) in kept {
+                if holds(&serde_json::from_str(&content)?, &texts) {
+                    sqlx::query("DELETE FROM receipt_details WHERE seq = ?1")
+                        .bind(seq)
+                        .execute(&mut *tx)
+                        .await?;
+                    erased.insert(seq);
+                }
+            }
         }
         if !erased.is_empty() {
             let facts = BTreeMap::from([("receipts".to_owned(), json!(erased))]);

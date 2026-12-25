@@ -266,7 +266,9 @@ For each `tools/call`, in this order:
    (`kind = failure`), as do tool-definition changes (`kind = drift`).
    **Receipts:** each entry gets a receipt in the same transaction, signed with the device key
    and holding the previous receipt's hash. A freeze and a signed answer get one just after they
-   take effect. `icy audit verify` checks signatures, links and entries. With `[receipts]`, the
+   take effect. `icy audit verify` checks signatures, links and entries. The
+   newest receipt is also noted in `~/.icy/receipts`, so deleting all receipts, or putting back
+   an older `icy.db`, shows. With `[receipts]`, the
    newest receipt's number and hash are copied to a private GitHub repository, which shows a log
    that was cut or rewritten whole. See `docs/receipts.md`.
    **Limit:** this detects, it does not prevent.

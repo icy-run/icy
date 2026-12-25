@@ -8,7 +8,8 @@
 //! - `spend_ledger` (exact `rust_decimal::Decimal` aggregation + fail-closed idempotency)
 //! - `tool_schema_pins` (MCP tool SHA-256 pinning & rug-pull detection)
 //! - `audit_log` (append-only via SQLite triggers + fail-closed verdict monotonicity)
-//! - `receipts` (a signed, linked receipt for each entry above, checked by `icy audit verify`)
+//! - `receipts` (signed and linked: one for each `audit_log` and `call_outcomes` entry, answer and
+//!   freeze, checked by `icy audit verify`. The other tables have none)
 //! - `canary_tokens` (planted decoy token SHA-256 digests and trip timestamps; zero plaintext)
 
 mod audit;

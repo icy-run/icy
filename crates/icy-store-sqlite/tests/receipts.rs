@@ -245,7 +245,7 @@ async fn a_cut_log_shows_against_a_copy() {
         .expect("check");
     assert_eq!(
         report.problems.listed,
-        ["The log ends at receipt 1, but the outside copy has receipt 4."]
+        ["The log ends at receipt 1, but a copy kept outside it has receipt 4."]
     );
 }
 
@@ -276,7 +276,10 @@ async fn erased_details_leave_the_chain_whole() {
     .await;
     assert_eq!(problems(&store).await.len(), 1, "it looks like an edit");
     assert_eq!(
-        store.erase_receipt_details(&[erase]).await.expect("erase"),
+        store
+            .erase_receipt_details(&[erase], &[])
+            .await
+            .expect("erase"),
         2
     );
 
@@ -293,7 +296,10 @@ async fn erased_details_leave_the_chain_whole() {
 
     // Erasing twice changes nothing.
     assert_eq!(
-        store.erase_receipt_details(&[erase]).await.expect("erase"),
+        store
+            .erase_receipt_details(&[erase], &[])
+            .await
+            .expect("erase"),
         0
     );
     store.close().await;
@@ -348,4 +354,65 @@ async fn many_writers_make_one_chain() {
     let report = check(&store).await;
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.chain.receipts, 121);
+}
+
+#[tokio::test]
+async fn erasing_a_name_reaches_freezes_and_late_answers() {
+    let store = signed_store().await;
+    let other = Uuid::new_v4();
+    for (agent, by) in [
+        ("Ana-laptop", "ben@example.com"),
+        ("bot", "ANA@example.com"),
+    ] {
+        let scope = FreezeScope::Agent {
+            agent_id: agent.to_owned(),
+        };
+        store
+            .record_freeze(&scope, true, "local", Utc::now())
+            .await
+            .expect("freeze");
+        store
+            .record_signed_answer(&CloudToDevice::ApprovalDecision {
+                call_id: other,
+                verdict: Verdict::Allow,
+                body_sha256: [0; 32],
+                auth_strength: AuthStrength::Passkey,
+                decided_by: by.to_owned(),
+                decided_at: Utc::now(),
+                grant: None,
+                cloud_sig: [7; 64],
+            })
+            .await
+            .expect("answer");
+    }
+    assert!(store.erase_receipt_details(&[], &[" "]).await.is_err());
+    let erased = store.erase_receipt_details(&[], &["ana"]).await;
+    assert_eq!(erased.expect("erase"), 2);
+    let report = check(&store).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let left: Vec<String> = sqlx::query_scalar("SELECT content FROM receipt_details")
+        .fetch_all(store.pool())
+        .await
+        .expect("left");
+    assert_eq!(left.len(), 2);
+    assert!(!left.concat().to_lowercase().contains("ana"));
+}
+
+#[tokio::test]
+async fn a_copy_made_while_icy_writes_is_whole() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    let store = SqliteStore::open(&path).await.expect("open");
+    let store = store
+        .with_receipts(signer(), false)
+        .await
+        .expect("receipts");
+    call(&store).await;
+    let reader = SqliteStore::open_readonly(&path).await.expect("reader");
+    let copy = dir.path().join("copy.db");
+    reader.copy_to(&copy).await.expect("copy");
+    let copy = SqliteStore::open_readonly(&copy).await.expect("open copy");
+    let report = check(&copy).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.chain.receipts, 4);
 }

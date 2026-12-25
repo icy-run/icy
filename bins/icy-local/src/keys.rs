@@ -434,7 +434,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> LocalResult<()> {
     Ok(())
 }
 
-fn write_secret_file_0600(path: &Path, contents: &[u8]) -> LocalResult<()> {
+pub(crate) fn write_secret_file_0600(path: &Path, contents: &[u8]) -> LocalResult<()> {
     // Reject writing over an existing symlink fail-closed.
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()

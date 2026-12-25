@@ -4,6 +4,8 @@
 //! answers, and copies the newest receipt's number and hash to a private GitHub repository. Each
 //! copy is a new, empty-handed file: its name holds all there is to know.
 //!
+//! It also notes the newest receipt in `~/.icy` ([`crate::receipt_record`]).
+//!
 //! A failed copy never stops a call. It is logged, tried again, and `icy audit verify` shows how far
 //! the copy reaches.
 
@@ -20,6 +22,7 @@ use icy_store_sqlite::{ReceiptReport, SqliteStore, StoreError};
 use icy_types::CloudToDevice;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -27,12 +30,15 @@ use uuid::Uuid;
 use crate::error::{LocalError, LocalResult};
 use crate::freeze::FreezeLatch;
 use crate::keys::{
-    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, default_icy_home_dir,
-    parse_verifying_key_hex,
+    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, create_private_dir,
+    default_icy_home_dir, parse_verifying_key_hex,
 };
+use crate::receipt_record::{self, ReceiptRecord};
 
 const GITHUB_API: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Time between notes in `~/.icy`.
+const NOTE_INTERVAL: Duration = Duration::from_secs(5);
 /// Wait after an answer or a freeze, so several at once make one copy.
 const SETTLE: Duration = Duration::from_secs(5);
 /// Exit code when the log is whole but its copy couldn't be read.
@@ -63,6 +69,18 @@ pub enum AuditCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Copy the log to a new folder, with what another computer needs to check it. Works while icy
+    /// runs. The private key isn't copied.
+    Copy {
+        /// Folder to make.
+        to: PathBuf,
+        /// Path to the local SQLite database.
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Directory that holds this device's public key, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+    },
 }
 
 // ---- While icy runs ----
@@ -71,7 +89,9 @@ pub enum AuditCommand {
 #[derive(Debug)]
 pub struct ReceiptTasks {
     tasks: Vec<JoinHandle<()>>,
-    copy: Option<(Arc<GitHubCopy>, SqliteStore)>,
+    store: SqliteStore,
+    record: Arc<Mutex<ReceiptRecord>>,
+    copy: Option<Arc<GitHubCopy>>,
 }
 
 impl Drop for ReceiptTasks {
@@ -83,24 +103,28 @@ impl Drop for ReceiptTasks {
 }
 
 impl ReceiptTasks {
-    /// Copies the last receipt before icy stops.
+    /// Notes and copies the last receipt before icy stops.
     pub async fn finish(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        if let Some((copy, store)) = self.copy.take() {
-            copy.copy_newest(&store, &mut None).await;
+        if let Err(err) = self.record.lock().await.save(&self.store).await {
+            tracing::error!(error = %err, "the last receipt was not noted");
+        }
+        if let Some(copy) = self.copy.take() {
+            copy.copy_newest(&self.store, &mut None).await;
         }
     }
 }
 
-/// Starts signing receipts with the device key. Fails if the first can't be written, or if a copy
-/// is set up without its token: icy shouldn't look protected when it isn't.
+/// Starts signing receipts with the device key. Fails if the first can't be written or noted, or if a
+/// copy is set up without its token: icy shouldn't look protected when it isn't.
 pub(crate) async fn start(
     store: SqliteStore,
     device: &DeviceKeyPair,
     freezes: &Arc<FreezeLatch>,
     config: Option<&ReceiptsConfig>,
+    mut record: ReceiptRecord,
 ) -> LocalResult<(SqliteStore, ReceiptTasks)> {
     let copy = config
         .map(|config| GitHubCopy::from_config(config, device.public_key_hex()))
@@ -111,6 +135,13 @@ pub(crate) async fn start(
     let store = store
         .with_receipts(ReceiptSigner::new(device.signing_key().clone()), frozen)
         .await?;
+    if record.save(&store).await? > 0 {
+        tracing::error!(
+            "the log has lost receipts that icy signed. Someone changed it, or put back an older \
+             file. Run icy audit verify"
+        );
+    }
+    let record = Arc::new(Mutex::new(record));
 
     let log = store.clone();
     let mut tasks = vec![tokio::spawn(async move {
@@ -133,6 +164,15 @@ pub(crate) async fn start(
             }
         }
     })];
+    let (notes, log) = (Arc::clone(&record), store.clone());
+    tasks.push(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(NOTE_INTERVAL).await;
+            if let Err(err) = notes.lock().await.save(&log).await {
+                tracing::error!(error = %err, "the newest receipt was not noted; icy will try again");
+            }
+        }
+    }));
     if let (Some(copy), Some(config)) = (&copy, config) {
         let (copy, log) = (Arc::clone(copy), store.clone());
         let interval = Duration::from_secs(config.interval_secs);
@@ -147,8 +187,13 @@ pub(crate) async fn start(
             }
         }));
     }
-    let copy = copy.map(|copy| (copy, store.clone()));
-    Ok((store, ReceiptTasks { tasks, copy }))
+    let tasks = ReceiptTasks {
+        tasks,
+        store: store.clone(),
+        record,
+        copy,
+    };
+    Ok((store, tasks))
 }
 
 /// Keeps an answer that icy accepted, with the service's signature.
@@ -299,8 +344,14 @@ impl GitHubCopy {
         });
         let (status, _) = self.request(Method::PUT, &path, Some(&body)).await?;
         match status {
-            // Without the old file's hash, GitHub refuses to replace one: it is there already.
-            StatusCode::CREATED | StatusCode::UNPROCESSABLE_ENTITY => Ok(()),
+            StatusCode::CREATED => Ok(()),
+            // GitHub answers this when the file is there already, but also for other reasons.
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                match self.request(Method::GET, &path, None).await?.0 {
+                    StatusCode::OK => Ok(()),
+                    _ => Err(self.refusal(status)),
+                }
+            }
             _ => Err(self.refusal(status)),
         }
     }
@@ -385,75 +436,146 @@ fn read_head(path: &str) -> Option<Head> {
 
 /// Runs `icy audit ...`.
 pub(crate) async fn run(command: AuditCommand) -> LocalResult<String> {
-    let AuditCommand::Verify {
-        db,
-        config,
-        key_dir,
-        trust_key,
-        earlier_log,
-        json,
-    } = command;
-    let keys = trusted_keys(key_dir.as_deref(), &trust_key)?;
-    let copy = match read_config(&config).await? {
-        Some(config) => Some(read_copies(&config, &keys).await),
-        None => None,
-    };
-    verify(&db, keys, copy, &earlier_log, json).await
+    let home = |key_dir: Option<PathBuf>| key_dir.unwrap_or_else(default_icy_home_dir);
+    match command {
+        AuditCommand::Verify {
+            db,
+            config,
+            key_dir,
+            trust_key,
+            earlier_log,
+            json,
+        } => {
+            let home = home(key_dir);
+            let keys = trusted_keys(&home, &trust_key)?;
+            let copy = match read_config(&config).await? {
+                Some(config) => Some(read_copies(&config, &keys).await),
+                None => None,
+            };
+            verify(&db, &home, keys, copy, &earlier_log, json).await
+        }
+        AuditCommand::Copy { to, db, key_dir } => copy_log(&db, &home(key_dir), &to).await,
+    }
 }
 
-/// Checks the log in `db`. `copy` is what the outside copy holds, or why it couldn't be read.
-async fn verify(
-    db: &Path,
-    keys: Vec<VerifyingKey>,
-    copy: Option<LocalResult<Vec<Head>>>,
-    earlier_logs: &[Uuid],
-    json: bool,
-) -> LocalResult<String> {
+async fn open_log(db: &Path) -> LocalResult<SqliteStore> {
     if !db.is_file() {
         return Err(LocalError::Cli(format!(
             "there is no log at {}",
             db.display()
         )));
     }
-    let (heads, unread) = match copy {
-        Some(Ok(heads)) => (Some(heads), None),
-        Some(Err(err)) => (None, Some(err.to_string())),
-        None => (None, None),
+    Ok(SqliteStore::open_readonly(db).await?)
+}
+
+/// Which log this is. `None` if it has no receipts, or its last one can't be read.
+async fn chain_of(store: &SqliteStore) -> Option<Uuid> {
+    let head = store.last_receipt().await.ok().flatten();
+    head.map(|head| head.chain)
+}
+
+/// Copies the log, the notes on it and the public key to the new folder `to`.
+async fn copy_log(db: &Path, home: &Path, to: &Path) -> LocalResult<String> {
+    let store = open_log(db).await?;
+    if to.exists() {
+        return Err(LocalError::Cli(format!("{} exists already", to.display())));
+    }
+    create_private_dir(to)?;
+    std::fs::copy(
+        home.join(DEVICE_META_FILENAME),
+        to.join(DEVICE_META_FILENAME),
+    )?;
+    // The notes first: a log may be ahead of them, never behind.
+    receipt_record::copy_notes(home, db, chain_of(&store).await, to)?;
+    let copied = store.copy_to(&to.join("icy.db")).await;
+    store.close().await;
+    copied?;
+    let to = to.display();
+    Ok(format!(
+        "Copied to {to}. Check it with:\nicy audit verify --db {to}/icy.db --key-dir {to}"
+    ))
+}
+
+/// What the log was compared with.
+#[derive(Default)]
+struct Compared {
+    /// How far icy's note reaches, or `None` without one.
+    noted: Option<u64>,
+    /// How far the outside copy reaches, or `None` if it isn't set up or couldn't be read.
+    copied: Option<u64>,
+    /// Why the outside copy couldn't be read.
+    unread: Option<String>,
+}
+
+/// Checks the log in `db`. `copy` is what the outside copy holds, or why it couldn't be read.
+async fn verify(
+    db: &Path,
+    home: &Path,
+    keys: Vec<VerifyingKey>,
+    copy: Option<LocalResult<Vec<Head>>>,
+    earlier_logs: &[Uuid],
+    json: bool,
+) -> LocalResult<String> {
+    let store = open_log(db).await?;
+    let noted = receipt_record::noted(home, db, chain_of(&store).await, &keys)?;
+    let mut compared = Compared::default();
+    let copied = match copy {
+        Some(Ok(heads)) => Some(heads),
+        Some(Err(err)) => {
+            compared.unread = Some(err.to_string());
+            None
+        }
+        None => None,
     };
-    let store = SqliteStore::open_readonly(db).await?;
+    let outside = noted.heads.iter().chain(copied.iter().flatten());
     let checked = store
-        .check_receipts(keys, heads.clone().unwrap_or_default(), earlier_logs)
+        .check_receipts(keys, outside.cloned().collect(), earlier_logs)
         .await;
     store.close().await;
     let mut report = match checked {
         Err(StoreError::Sqlx(err)) if err.to_string().contains("no such table: receipts") => {
-            return Err(LocalError::Cli(
-                "this log has no receipts. icy adds them from the first start of a version that \
-                 signs them; if this log had them before, someone removed them"
+            let known = noted.heads.iter().chain(copied.iter().flatten());
+            return Err(LocalError::Cli(match known.map(|head| head.seq).max() {
+                Some(seq) => format!(
+                    "this log has no receipts, but icy signed {seq} for it. Someone removed them, \
+                     or put back an older file"
+                ),
+                None => "this log has no receipts yet. icy adds them from the first start of a \
+                         version that signs them"
                     .to_owned(),
-            ));
+            }));
         }
         other => other?,
     };
     if report.chain.receipts == 0 && report.problems.is_empty() {
         report.problems.add("There are no receipts.".to_owned());
     }
+    if noted.unsigned > 0 {
+        report.problems.add(format!(
+            "icy's note of how far the log reaches, in {}, was changed or signed with a key you \
+             don't trust.",
+            home.display()
+        ));
+    }
 
-    let reach = heads.as_ref().map(|heads| {
-        let ours = heads
-            .iter()
-            .filter(|copy| report.chain.head.as_ref().map(|head| head.chain) == Some(copy.chain));
-        ours.map(|copy| copy.seq).max().unwrap_or(0)
-    });
+    let chain = report.chain.head.as_ref().map(|head| head.chain);
+    let reach = |heads: &[Head]| {
+        let ours = heads.iter().filter(|head| Some(head.chain) == chain);
+        ours.map(|head| head.seq).max()
+    };
+    compared.noted = reach(&noted.heads);
+    compared.copied = copied.map(|heads| reach(&heads).unwrap_or(0));
     let text = if json {
         let mut value = serde_json::to_value(&report)?;
-        value["copied_up_to"] = json!(reach);
-        value["copy_error"] = json!(unread);
+        value["noted_up_to"] = json!(compared.noted);
+        value["copied_up_to"] = json!(compared.copied);
+        value["copy_error"] = json!(compared.unread);
+        value["not_shown"] = json!(not_shown(&report, &compared));
         serde_json::to_string_pretty(&value)?
     } else {
-        describe(&report, reach, unread.as_deref())
+        describe(&report, &compared)
     };
-    let code = match (report.problems.is_empty(), &unread) {
+    let code = match (report.problems.is_empty(), &compared.unread) {
         (false, _) => 1,
         (true, Some(_)) => EXIT_COPY_UNREAD,
         (true, None) => return Ok(text),
@@ -469,68 +591,85 @@ async fn verify(
     Err(LocalError::Exit { code, stderr: text })
 }
 
-fn describe(report: &ReceiptReport, copied: Option<u64>, unread: Option<&str>) -> String {
-    use std::fmt::Write as _;
+/// What could have happened without this check noticing.
+fn not_shown(report: &ReceiptReport, compared: &Compared) -> Vec<String> {
+    let mut list = Vec::new();
+    if compared.copied.unwrap_or(0) == 0 {
+        list.push(
+            "A log rewritten or cut off by someone who can also use the files in ~/.icy. Only an \
+             outside copy shows that."
+                .to_owned(),
+        );
+    }
+    if compared.noted.is_none() {
+        list.push(
+            "Entries cut off the end, or a log started again, since the newest outside copy. icy's \
+             note of how far this log reaches isn't here."
+                .to_owned(),
+        );
+    }
+    if report.entries_before_receipts > 0 {
+        list.push(format!(
+            "Edits to the {} entries from before icy signed receipts. Only their number is checked.",
+            report.entries_before_receipts
+        ));
+    }
+    list.push(
+        "Entries cut off in the seconds after icy's newest note, and a decision, answer or freeze \
+         that icy didn't get to write because it was killed or lost power."
+            .to_owned(),
+    );
+    list.push(
+        "Changes to other tables, such as the reasons that icy log local shows for a refusal."
+            .to_owned(),
+    );
+    list
+}
 
+fn describe(report: &ReceiptReport, compared: &Compared) -> String {
     let receipts = report.chain.receipts;
-    let mut out = String::new();
+    let mut lines = Vec::new();
     if report.problems.is_empty() {
-        let _ = writeln!(out, "No changes found in {receipts} receipts.");
+        lines.push(format!("No changes found in {receipts} receipts."));
     } else {
-        let _ = writeln!(
-            out,
+        lines.push(format!(
             "THE LOG WAS CHANGED OR DAMAGED. Problems: {}",
             report.problems.total
-        );
-        for problem in &report.problems.listed {
-            let _ = writeln!(out, "- {problem}");
-        }
-        let hidden = report.problems.total - report.problems.listed.len() as u64;
+        ));
+        let listed = &report.problems.listed;
+        lines.extend(listed.iter().map(|problem| format!("- {problem}")));
+        let hidden = report.problems.total - listed.len() as u64;
         if hidden > 0 {
-            let _ = writeln!(out, "- and {hidden} more");
+            lines.push(format!("- and {hidden} more"));
         }
     }
     let last = report.chain.head.as_ref().map_or(0, |head| head.seq);
-    match (unread, copied) {
-        (Some(why), _) => {
-            let _ = writeln!(
-                out,
-                "The outside copy couldn't be read, so it wasn't compared: {why}"
-            );
-        }
-        (None, Some(0)) => {
-            let _ = writeln!(out, "The outside copy has nothing from this log yet.");
-        }
-        (None, Some(copied)) => {
-            let _ = writeln!(out, "Outside copy: reaches receipt {copied} of {last}.");
-        }
-        (None, None) => {
-            let _ = writeln!(
-                out,
-                "No outside copy is set up. Someone with this computer's key could have rewritten \
-                 the whole log, and anyone could have cut off its end, without it showing here."
-            );
-        }
+    if let Some(noted) = compared.noted {
+        lines.push(format!(
+            "icy's own note: reaches receipt {noted} of {last}."
+        ));
     }
+    lines.push(match (&compared.unread, compared.copied) {
+        (Some(why), _) => {
+            format!("The outside copy couldn't be read, so it wasn't compared: {why}")
+        }
+        (None, Some(0)) => "The outside copy has nothing from this log yet.".to_owned(),
+        (None, Some(copied)) => format!("Outside copy: reaches receipt {copied} of {last}."),
+        (None, None) => "No outside copy is set up.".to_owned(),
+    });
     if report.without_result > 0 {
-        let _ = writeln!(
-            out,
+        lines.push(format!(
             "Sent without a result: {}. They may be running, or icy stopped first.",
             report.without_result
-        );
+        ));
     }
     if report.erased > 0 {
-        let _ = writeln!(out, "Receipts with erased details: {}.", report.erased);
+        lines.push(format!("Receipts with erased details: {}.", report.erased));
     }
-    if report.entries_before_receipts > 0 {
-        let _ = writeln!(
-            out,
-            "Not checked: {} entries from before icy signed receipts.",
-            report.entries_before_receipts
-        );
-    }
-    out.truncate(out.trim_end().len());
-    out
+    lines.push("This check can't show:".to_owned());
+    let not_shown = not_shown(report, compared);
+    lines.extend(not_shown.iter().map(|item| format!("- {item}")));
+    lines.join("\n")
 }
 
 async fn read_copies(config: &ReceiptsConfig, keys: &[VerifyingKey]) -> LocalResult<Vec<Head>> {
@@ -553,8 +692,7 @@ async fn read_config(path: &Path) -> LocalResult<Option<ReceiptsConfig>> {
 
 /// This device's public key, if its folder is here, and the `extra` ones. Never reads the private
 /// key.
-fn trusted_keys(key_dir: Option<&Path>, extra: &[String]) -> LocalResult<Vec<VerifyingKey>> {
-    let dir = key_dir.map_or_else(default_icy_home_dir, Path::to_path_buf);
+fn trusted_keys(dir: &Path, extra: &[String]) -> LocalResult<Vec<VerifyingKey>> {
     let mut keys = Vec::new();
     match std::fs::read_to_string(dir.join(DEVICE_META_FILENAME)) {
         Ok(text) => {
@@ -617,7 +755,7 @@ mod tests {
         async fn serve(&self) -> String {
             let app = Router::new()
                 .route("/repos/{owner}/{repo}", get(about))
-                .route("/repos/{owner}/{repo}/contents/{*path}", put(add))
+                .route("/repos/{owner}/{repo}/contents/{*path}", put(add).get(file))
                 .route("/repos/{owner}/{repo}/git/trees/{*sha}", get(list))
                 .with_state(self.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -645,11 +783,21 @@ mod tests {
         Json(body): Json<Value>,
     ) -> StatusCode {
         let mut files = github.files.lock().expect("files");
-        if files.contains_key(&path) {
+        if files.contains_key(&path) || path.contains("/000000000422-") {
             return StatusCode::UNPROCESSABLE_ENTITY;
         }
         files.insert(path, body);
         StatusCode::CREATED
+    }
+
+    async fn file(
+        State(github): State<FakeGitHub>,
+        UrlPath((_, _, path)): UrlPath<(String, String, String)>,
+    ) -> StatusCode {
+        match github.files.lock().expect("files").contains_key(&path) {
+            true => StatusCode::OK,
+            false => StatusCode::NOT_FOUND,
+        }
     }
 
     async fn list(
@@ -721,6 +869,8 @@ mod tests {
             for seq in [1, 2, 2] {
                 copy.put(&head(seq)).await.expect("copied");
             }
+            // Refused with the same status as a file that is there already.
+            assert!(copy.put(&head(422)).await.is_err());
             let other = copy_to(&api, TOKEN, &DeviceKeyPair::generate("other"));
             other.put(&head(9)).await.expect("copied");
 
@@ -757,30 +907,91 @@ mod tests {
         assert!(!format!("{copy:?}").contains("wrong-token"));
     }
 
+    /// A folder with a public key, a log and what icy keeps about it.
+    struct Setup {
+        dir: tempfile::TempDir,
+        device: DeviceKeyPair,
+        latch: Arc<FreezeLatch>,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("dir");
+            let device = DeviceKeyPair::load_or_generate(dir.path(), None)
+                .expect("key")
+                .0;
+            let latch = Arc::new(FreezeLatch::new());
+            Self { dir, device, latch }
+        }
+
+        fn db(&self) -> PathBuf {
+            self.dir.path().join("icy.db")
+        }
+
+        async fn start(&self) -> (SqliteStore, ReceiptTasks) {
+            let store = SqliteStore::open(&self.db()).await.expect("open");
+            let record = ReceiptRecord::new(self.dir.path(), &self.db()).expect("record");
+            start(store, &self.device, &self.latch, None, record)
+                .await
+                .expect("start")
+        }
+
+        async fn stop(&self, running: (SqliteStore, ReceiptTasks)) {
+            let (store, mut tasks) = running;
+            tasks.finish().await;
+            store.close().await;
+        }
+
+        async fn verify(&self, copy: Option<LocalResult<Vec<Head>>>) -> (i32, String) {
+            let keys = vec![self.device.verifying_key()];
+            exit(verify(&self.db(), self.dir.path(), keys, copy, &[], false).await)
+        }
+    }
+
+    fn exit(result: LocalResult<String>) -> (i32, String) {
+        match result {
+            Ok(text) => (0, text),
+            Err(LocalError::Exit { code, stderr }) => (code, stderr),
+            Err(err) => (1, err.to_string()),
+        }
+    }
+
+    async fn freeze(store: &SqliteStore) {
+        store
+            .record_freeze(&FreezeScope::Global, true, "local", Utc::now())
+            .await
+            .expect("freeze");
+    }
+
+    /// What someone who can write `icy.db`, and nothing else, can do.
+    async fn change(db: &Path, sql: &[&'static str]) {
+        let store = SqliteStore::open(db).await.expect("open");
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "DROP TRIGGER trg_receipts_no_delete",
+        ]
+        .iter()
+        .chain(sql)
+        {
+            sqlx::query(*sql).execute(store.pool()).await.expect(sql);
+        }
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn freezes_get_receipts_and_verify_reads_a_log_in_use() {
-        let dir = tempfile::tempdir().expect("dir");
-        let db = dir.path().join("icy.db");
-        let device = DeviceKeyPair::generate("dev");
-        let latch = Arc::new(FreezeLatch::new());
-        let store = SqliteStore::open(&db).await.expect("open");
-        let (store, tasks) = start(store, &device, &latch, None).await.expect("start");
-        latch
-            .apply_local(
-                FreezeScope::Global,
-                true,
-                FreezeSource::LocalCli,
-                Utc::now(),
-            )
-            .expect("freeze");
-        latch
-            .apply_local(
-                FreezeScope::Global,
-                false,
-                FreezeSource::LocalCli,
-                Utc::now(),
-            )
-            .expect("thaw");
+        let icy = Setup::new();
+        let (store, tasks) = icy.start().await;
+        for active in [true, false] {
+            icy.latch
+                .apply_local(
+                    FreezeScope::Global,
+                    active,
+                    FreezeSource::LocalCli,
+                    Utc::now(),
+                )
+                .expect("freeze");
+        }
         tokio::time::timeout(Duration::from_secs(10), async {
             while store
                 .last_receipt()
@@ -795,30 +1006,127 @@ mod tests {
         .await
         .expect("both receipts");
 
-        let keys = || vec![device.verifying_key()];
-        let text = verify(&db, keys(), None, &[], false).await.expect("whole");
-        assert!(
-            text.starts_with("No changes found in 3 receipts."),
-            "{text}"
-        );
-        assert!(text.contains("No outside copy is set up"));
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.starts_with("No changes found in 3 receipts."));
+        assert!(text.contains("No outside copy is set up."));
+        assert!(text.contains("Only an outside copy shows that."));
 
         let head = store.last_receipt().await.expect("last").expect("head");
-        let ok = verify(&db, keys(), Some(Ok(vec![head.clone()])), &[], false).await;
-        assert!(ok.expect("whole").contains("reaches receipt 3 of 3"));
+        let (code, text) = icy.verify(Some(Ok(vec![head.clone()]))).await;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("reaches receipt 3 of 3"));
+        assert!(!text.contains("Only an outside copy shows that."));
 
-        let exit = |result: LocalResult<String>| match result {
-            Err(LocalError::Exit { code, stderr }) => (code, stderr),
-            other => panic!("expected an exit code, got {other:?}"),
-        };
         let later = Head { seq: 9, ..head };
-        let (code, text) = exit(verify(&db, keys(), Some(Ok(vec![later])), &[], false).await);
+        let (code, text) = icy.verify(Some(Ok(vec![later]))).await;
         assert_eq!(code, 1);
-        assert!(text.contains("ends at receipt 3, but the outside copy has receipt 9"));
-        let unread = Some(Err(copy_error("offline")));
-        assert_eq!(exit(verify(&db, keys(), unread, &[], false).await).0, 2);
+        assert!(
+            text.contains("ends at receipt 3, but a copy kept outside it has receipt 9"),
+            "{text}"
+        );
+        assert_eq!(icy.verify(Some(Err(copy_error("offline")))).await.0, 2);
         let stranger = vec![DeviceKeyPair::generate("x").verifying_key()];
-        assert_eq!(exit(verify(&db, stranger, None, &[], false).await).0, 1);
+        let result = verify(&icy.db(), icy.dir.path(), stranger, None, &[], false).await;
+        assert_eq!(exit(result).0, 1);
+        drop(tasks);
+    }
+
+    #[tokio::test]
+    async fn deleting_every_receipt_shows_before_and_after_a_restart() {
+        let icy = Setup::new();
+        let running = icy.start().await;
+        freeze(&running.0).await;
+        icy.stop(running).await;
+        icy.stop(icy.start().await).await;
+        assert_eq!(icy.verify(None).await.0, 0);
+
+        change(
+            &icy.db(),
+            &["DELETE FROM receipt_details", "DELETE FROM receipts"],
+        )
+        .await;
+        assert_eq!(icy.verify(None).await.0, 1);
+        // icy begins a new chain. That must not hide it, however often it starts.
+        for _ in 0..2 {
+            icy.stop(icy.start().await).await;
+            let (code, text) = icy.verify(None).await;
+            assert_eq!(code, 1);
+            assert!(text.contains("deleted or replaced"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_or_older_log_shows_without_an_outside_copy() {
+        let icy = Setup::new();
+        let running = icy.start().await;
+        for _ in 0..3 {
+            freeze(&running.0).await;
+        }
+        icy.stop(running).await;
+        change(
+            &icy.db(),
+            &[
+                "DELETE FROM receipt_details WHERE seq > 2",
+                "DELETE FROM receipts WHERE seq > 2",
+            ],
+        )
+        .await;
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(text.contains("ends at receipt 2, but a copy kept outside it has receipt 4"));
+        // The log grows past the lost receipt again.
+        let running = icy.start().await;
+        for _ in 0..3 {
+            freeze(&running.0).await;
+        }
+        icy.stop(running).await;
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(text.contains("Receipt 4 differs from a copy"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_note_shows() {
+        let icy = Setup::new();
+        icy.stop(icy.start().await).await;
+        let folder = icy.dir.path().join("receipts");
+        let file = std::fs::read_dir(folder).expect("notes").next();
+        let file = file.expect("a note").expect("a note").path();
+        let text = std::fs::read_to_string(&file).expect("read");
+        std::fs::write(&file, text.replace("opened", "closed")).expect("write");
+        let (code, text) = icy.verify(None).await;
+        assert_eq!(code, 1);
+        assert!(text.contains("icy's note"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_copied_log_can_be_checked_elsewhere() {
+        let icy = Setup::new();
+        let (store, tasks) = icy.start().await;
+        freeze(&store).await;
+        let to = icy.dir.path().join("copy");
+        copy_log(&icy.db(), icy.dir.path(), &to)
+            .await
+            .expect("copy");
+        assert!(copy_log(&icy.db(), icy.dir.path(), &to).await.is_err());
+        let names = std::fs::read_dir(&to).expect("folder");
+        let mut names: Vec<_> = names.map(|file| file.expect("file").file_name()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["device.json", "icy.db", "receipts"],
+            "no private key"
+        );
+
+        let keys = trusted_keys(&to, &[]).expect("public key");
+        let result = verify(&to.join("icy.db"), &to, keys, None, &[], false).await;
+        let (code, text) = exit(result);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("found in 2 receipts") && text.contains("own note"),
+            "{text}"
+        );
         drop(tasks);
     }
 }

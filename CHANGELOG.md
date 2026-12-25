@@ -11,7 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Signed receipts for every decision, call, result, answer and freeze, and `icy audit verify` to check that nobody changed the log. If icy can't write a call's receipt, it doesn't send the call. See `docs/receipts.md`.
+- `icy audit copy` copies the log to a folder, also while icy runs, so you can check it on another computer.
 - `[receipts]` in `icy.toml`, off by default: copies the newest receipt's number and hash to a private GitHub repository, so a cut or rewritten log shows.
+
+### Changed
+- icy now stops cleanly when systemd or launchd stops its service, as with Ctrl-C. It waits up to 10 seconds for open connections.
 
 ## [0.1.0]
 

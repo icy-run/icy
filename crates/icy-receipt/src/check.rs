@@ -136,13 +136,13 @@ impl ChainChecker {
         }
 
         if let Some(copies) = self.copied.get_mut(&seq) {
-            let before = copies.len();
-            copies.retain(|copy| copy.chain != body.chain || copy.hash != receipt.hash);
-            let matched = copies.len() < before;
-            copies.retain(|copy| copy.chain != body.chain);
-            if copies.len() + usize::from(matched) < before {
-                problems.add(format!("Receipt {seq} differs from its outside copy."));
+            let differs = |copy: &Head| copy.chain == body.chain && copy.hash != receipt.hash;
+            if copies.iter().any(differs) {
+                problems.add(format!(
+                    "Receipt {seq} differs from a copy kept outside the log."
+                ));
             }
+            copies.retain(|copy| copy.chain != body.chain);
         }
 
         self.head = Some(Head {
@@ -171,15 +171,16 @@ impl ChainChecker {
             let last = self.head.as_ref().map_or(0, |head| head.seq);
             if copied > last {
                 problems.add(format!(
-                    "The log ends at receipt {last}, but the outside copy has receipt {copied}."
+                    "The log ends at receipt {last}, but a copy kept outside it has receipt \
+                     {copied}."
                 ));
             }
         }
         for (other, last) in others {
             if !known.contains(&other) {
                 problems.add(format!(
-                    "The outside copy has an earlier log, {other}, with {last} receipts. This log \
-                     isn't it, so it was deleted or replaced."
+                    "A copy kept outside this log is from an earlier one, {other}, with {last} \
+                     receipts. That log was deleted or replaced."
                 ));
             }
         }

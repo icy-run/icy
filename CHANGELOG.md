@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Before you upgrade
 - **Stop icy, then copy `icy.db`.** The new version adds two tables, and an older icy won't open the file afterwards. Copy your `~/.icy` folder too: it remembers more about freezes. To go back, stop icy, put both copies back and start the older version. Freezes since the copy was made won't be in it, so if a freeze was on, run `icy freeze` again before `icy up`.
 - **An icy built before 0.1.0 can't be upgraded.** Its `icy.toml` and `icy.db` are written in another way. This version says so and adds nothing to them, so keep them, run `icy init` in another folder and write your rules there. Add your agents again, and freeze again if a freeze was on. If you already ran 0.1.0 on that `icy.db`, it opens, and `icy up` and `icy doctor` warn that the old agents, freezes and log in it aren't used. `icy hook` replaces `icy ask`, and `icy observe` is gone. Take both out of your agent's hooks before you upgrade, or Claude Code blocks every tool call they cover.

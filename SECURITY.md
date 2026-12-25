@@ -7,7 +7,8 @@
 | Version | Supported |
 | :--- | :--- |
 | `main` (active development) | Yes |
-| `0.1.x` (upcoming public release) | Yes |
+| `0.2.x` | Yes |
+| `0.1.x` | No, please upgrade |
 
 ## Reporting a Vulnerability
 

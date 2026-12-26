@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod money;
 pub mod scope;
 pub mod shell_ast;
+mod shell_limits;
 pub mod url_guard;
 #[cfg(windows)]
 mod win_fs;

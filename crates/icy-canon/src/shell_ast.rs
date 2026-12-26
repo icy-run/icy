@@ -11,6 +11,9 @@
 //! - Dynamic `eval`, `source`/`.`, and arbitrary interpreter one-liners (`python -c`, `node -e`,
 //!   `perl -e`, `ruby -e`, `php -r`, `lua -e`)
 //!
+//! The parser reads Bash, but `/bin/sh` may be dash, and some tools use zsh. Text that those read in
+//! another way is judged both ways or raised to `EscalateAsk`.
+//!
 //! Security invariants:
 //! - Fails closed (`ShellRisk::EscalateDeny`) on any unparseable/malformed shell syntax, null
 //!   bytes, empty commands, excessive recursion depth, or combinatorial brace-expansion bombs.
@@ -21,13 +24,13 @@ use std::io::Cursor;
 use std::sync::LazyLock;
 
 use brush_parser::ast::{
-    AndOr, AssignmentValue, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    ExtendedTestExpr, IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline,
-    ProcessSubstitutionKind, RedirectList, SimpleCommand, Word,
+    AndOr, AssignmentName, AssignmentValue, BinaryPredicate, Command, CommandPrefixOrSuffixItem,
+    CompoundCommand, CompoundList, ExtendedTestExpr, IoFileRedirectKind, IoFileRedirectTarget,
+    IoRedirect, Pipeline, ProcessSubstitutionKind, RedirectList, SimpleCommand, Word,
 };
 use brush_parser::word::{
     self, BraceExpressionMember, BraceExpressionOrText, DoubleQuotedTextKind, Parameter,
-    ParameterExpr, WordPiece, WordPieceWithSource,
+    ParameterExpr, ParameterTransformOp, WordPiece, WordPieceWithSource,
 };
 use brush_parser::{Parser, ParserOptions};
 use icy_types::Verdict;
@@ -35,10 +38,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::shell_limits::{MAX_PARSE_COST, parse_cost, too_many_braces};
+
 /// Maximum recursive parse depth for nested `$(...)`, backticks, and `sh -c` payloads.
 const MAX_RECURSION_DEPTH: usize = 6;
 /// Maximum number of expanded words produced from a single brace expression before fail-closed.
 const MAX_BRACE_EXPANSIONS: usize = 64;
+/// Most command arguments that are read in one tool call.
+const MAX_COMMANDS: usize = 16;
 
 /// Monotone risk classification returned by [`analyze_shell_command`].
 #[derive(
@@ -385,6 +392,13 @@ pub fn analyze_shell_tool_call(
     canonical_args: &Value,
 ) -> Option<ShellAstAnalysis> {
     let riskiest = |commands: Vec<String>| {
+        if commands.len() > MAX_COMMANDS {
+            return Some(unparsed_analysis(ShellFinding::new(
+                "too_many_commands",
+                ShellRisk::EscalateDeny,
+                format!("more than {MAX_COMMANDS} commands in one tool call"),
+            )));
+        }
         commands
             .iter()
             .map(|command| analyze_shell_command(command))
@@ -481,6 +495,8 @@ struct AnalyzerState {
     options: ParserOptions,
     /// Folder reached with `cd` so far, relative to where the command starts. Empty at first.
     working_dir: String,
+    /// Parsing work so far, nested commands included.
+    parse_cost: u64,
 }
 
 impl AnalyzerState {
@@ -499,6 +515,7 @@ impl AnalyzerState {
             findings: Vec::new(),
             options: ParserOptions::default(),
             working_dir: String::new(),
+            parse_cost: 0,
         }
     }
 
@@ -545,6 +562,18 @@ impl AnalyzerState {
         }
         if script.contains('\0') {
             self.fail_parse("null byte in nested shell payload");
+            return;
+        }
+
+        match parse_cost(script, &self.options.tokenizer_options()) {
+            Ok(cost) => self.parse_cost = self.parse_cost.saturating_add(cost),
+            Err(err) => {
+                self.fail_parse(err);
+                return;
+            }
+        }
+        if self.parse_cost > MAX_PARSE_COST {
+            self.fail_parse("the command is nested too deeply to check");
             return;
         }
 
@@ -785,6 +814,7 @@ impl AnalyzerState {
             }
             CompoundCommand::Arithmetic(arith) => {
                 self.inspect_arithmetic_expr(&arith.expr.value, depth, in_substitution);
+                self.judge_arithmetic_as_commands(&arith.expr.value, depth);
             }
             CompoundCommand::ExtendedTest(test_cmd) => {
                 self.walk_extended_test(&test_cmd.expr, depth, in_substitution);
@@ -792,7 +822,88 @@ impl AnalyzerState {
         }
     }
 
+    /// For dash, `((...))` is two subshells that run what is inside.
+    fn judge_arithmetic_as_commands(&mut self, expr: &str, depth: usize) {
+        static COUNTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+            // One word that isn't a command's name, such as `i++` or `i+=1`.
+            Regex::new(r"^\s*(?:\w+(?:\+\+|--)|(?:\+\+|--)\w+|\w+[-+*/%]?=\w+)\s*$")
+                .expect("valid counter regex")
+        });
+        if COUNTER_RE.is_match(expr) {
+            return;
+        }
+        self.reads_two_ways("((...))", "runs what is inside as a command");
+
+        let mut as_commands = Self::new(expr);
+        as_commands.parse_cost = self.parse_cost;
+        as_commands.working_dir.clone_from(&self.working_dir);
+        as_commands.parse_and_walk_script(expr, depth + 1, true);
+        self.parse_cost = as_commands.parse_cost;
+        // Real arithmetic often isn't valid as commands. The owner is asked then.
+        if as_commands.parsed_ok {
+            self.escalate(as_commands.risk);
+            self.commands.extend(as_commands.commands);
+            self.findings.extend(as_commands.findings);
+        }
+    }
+
+    fn reads_two_ways(&mut self, what: &str, other: &str) {
+        self.add_finding(
+            "shells_read_this_differently",
+            ShellRisk::EscalateAsk,
+            format!("'{what}' means different things to different shells: one {other}"),
+        );
+    }
+
+    /// Bash runs a command in an array index, even one inside single quotes, when it later evaluates
+    /// the text as a number or a variable's name.
+    fn check_index_in_text(&mut self, text: &str) {
+        if let Some((_, index)) = text.split_once('[')
+            && (index.contains("$(") || index.contains("${") || index.contains('`'))
+        {
+            self.add_finding(
+                "command_in_array_index",
+                ShellRisk::EscalateAsk,
+                format!("'{text}' can run a command in its array index"),
+            );
+        }
+    }
+
+    fn walk_assignment_name(&mut self, name: &AssignmentName, depth: usize, in_substitution: bool) {
+        if let AssignmentName::ArrayElementName(_, index) = name {
+            self.inspect_arithmetic_expr(index, depth, in_substitution);
+        }
+    }
+
+    /// For dash, `[[` is a command that doesn't exist, and `||`, `|`, `<` and `>` keep their usual
+    /// meaning.
+    fn check_test_as_commands(&mut self, expr: &ExtendedTestExpr) {
+        let starts_command = |mut expr: &ExtendedTestExpr| loop {
+            match expr {
+                ExtendedTestExpr::And(first, _) | ExtendedTestExpr::Or(first, _) => expr = first,
+                ExtendedTestExpr::Not(inner) | ExtendedTestExpr::Parenthesized(inner) => {
+                    expr = inner;
+                }
+                // It starts with an option such as `-f`, which is no command.
+                ExtendedTestExpr::UnaryTest(..) => return false,
+                ExtendedTestExpr::BinaryTest(..) => return true,
+            }
+        };
+        match expr {
+            ExtendedTestExpr::Or(_, second) if starts_command(second) => {
+                self.reads_two_ways("[[ ... || ... ]]", "runs the part after '||' as a command");
+            }
+            ExtendedTestExpr::BinaryTest(BinaryPredicate::StringMatchesRegex, _, pattern)
+                if pattern.value.contains(['|', ';', '&', '<', '>', '\n']) =>
+            {
+                self.reads_two_ways("[[ ... =~ ... ]]", "runs part of the pattern as a command");
+            }
+            _ => {}
+        }
+    }
+
     fn walk_extended_test(&mut self, expr: &ExtendedTestExpr, depth: usize, in_substitution: bool) {
+        self.check_test_as_commands(expr);
         match expr {
             ExtendedTestExpr::And(l, r) | ExtendedTestExpr::Or(l, r) => {
                 self.walk_extended_test(l, depth, in_substitution);
@@ -802,11 +913,26 @@ impl AnalyzerState {
                 self.walk_extended_test(inner, depth, in_substitution);
             }
             ExtendedTestExpr::UnaryTest(_, word) => {
-                self.walk_word(word, depth, in_substitution, false);
+                let word = self.walk_word(word, depth, in_substitution, false);
+                self.check_index_in_text(&word.unquoted);
             }
-            ExtendedTestExpr::BinaryTest(_, l, r) => {
-                self.walk_word(l, depth, in_substitution, false);
-                self.walk_word(r, depth, in_substitution, false);
+            ExtendedTestExpr::BinaryTest(predicate, l, r) => {
+                let left = self.walk_word(l, depth, in_substitution, false);
+                let right = self.walk_word(r, depth, in_substitution, false);
+                if !matches!(predicate, BinaryPredicate::StringMatchesRegex) {
+                    self.check_index_in_text(&left.unquoted);
+                    self.check_index_in_text(&right.unquoted);
+                }
+                // For dash, these are redirects.
+                match predicate {
+                    BinaryPredicate::LeftSortsBeforeRight => {
+                        self.record_redirect(None, ShellRedirectKind::Read, right.unquoted);
+                    }
+                    BinaryPredicate::LeftSortsAfterRight => {
+                        self.record_redirect(None, ShellRedirectKind::Write, right.unquoted);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -821,6 +947,7 @@ impl AnalyzerState {
             for item in &prefix.0 {
                 match item {
                     CommandPrefixOrSuffixItem::AssignmentWord(assign, raw_word) => {
+                        self.walk_assignment_name(&assign.name, depth, in_substitution);
                         let var_name = assign.name.base_name().to_owned();
                         if is_sensitive_env_override(&var_name) {
                             self.add_finding(
@@ -834,14 +961,16 @@ impl AnalyzerState {
                         env_assignments.push(var_name);
                         match &assign.value {
                             AssignmentValue::Scalar(val_word) => {
-                                self.walk_word(val_word, depth, in_substitution, false);
+                                let value = self.walk_word(val_word, depth, in_substitution, false);
+                                self.check_index_in_text(&value.unquoted);
                             }
                             AssignmentValue::Array(elems) => {
                                 for (k, v) in elems {
                                     if let Some(kw) = k {
                                         self.walk_word(kw, depth, in_substitution, false);
                                     }
-                                    self.walk_word(v, depth, in_substitution, false);
+                                    let value = self.walk_word(v, depth, in_substitution, false);
+                                    self.check_index_in_text(&value.unquoted);
                                 }
                             }
                         }
@@ -869,7 +998,19 @@ impl AnalyzerState {
         }
 
         if let Some(suffix) = &simple.suffix {
+            let mut after_both_redirect = false;
             for item in &suffix.0 {
+                match item {
+                    CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::OutputAndError(..)) => {
+                        after_both_redirect = true;
+                    }
+                    CommandPrefixOrSuffixItem::IoRedirect(_) => {}
+                    _ if after_both_redirect => {
+                        after_both_redirect = false;
+                        self.reads_two_ways("&>", "runs the words after the file as a command");
+                    }
+                    _ => {}
+                }
                 match item {
                     CommandPrefixOrSuffixItem::Word(w) => {
                         let info = self.walk_word(w, depth, in_substitution, false);
@@ -877,6 +1018,7 @@ impl AnalyzerState {
                         args.push(info.unquoted);
                     }
                     CommandPrefixOrSuffixItem::AssignmentWord(assign, raw_word) => {
+                        self.walk_assignment_name(&assign.name, depth, in_substitution);
                         match &assign.value {
                             AssignmentValue::Scalar(val_word) => {
                                 self.walk_word(val_word, depth, in_substitution, false);
@@ -990,7 +1132,54 @@ impl AnalyzerState {
             );
         }
 
+        if matches!(
+            basename,
+            "let"
+                | "test"
+                | "["
+                | "declare"
+                | "typeset"
+                | "local"
+                | "readonly"
+                | "export"
+                | "unset"
+                | "read"
+                | "printf"
+                | "mapfile"
+                | "readarray"
+                | "wait"
+                | "getopts"
+        ) {
+            for arg in args {
+                self.check_index_in_text(arg);
+            }
+        }
+
         match basename {
+            "trap" => {
+                if let Some(action) = args.iter().find(|arg| *arg != "--")
+                    && !action.is_empty()
+                    && !action.starts_with('-')
+                {
+                    self.parse_and_walk_script(action, depth + 1, in_substitution);
+                }
+                self.escalate(ShellRisk::Mutating);
+            }
+            "alias" | "enable" | "hash" | "complete" | "compgen" | "mapfile" | "readarray"
+                if args.iter().any(|arg| {
+                    if basename == "alias" {
+                        arg.contains('=')
+                    } else {
+                        arg.starts_with("-C") || arg.starts_with("-f") || arg.starts_with("-p")
+                    }
+                }) =>
+            {
+                self.add_finding(
+                    "command_hidden_in_builtin",
+                    ShellRisk::EscalateAsk,
+                    format!("'{basename}' can change which command runs"),
+                );
+            }
             "cd" | "pushd" => {
                 if let Some((dir, _)) = unwrap_command_after_flags(args) {
                     self.working_dir = join_path(&self.working_dir, dir);
@@ -1483,6 +1672,12 @@ impl AnalyzerState {
                 if doc.requires_expansion {
                     self.walk_heredoc_body(&doc.doc.value, depth, in_substitution);
                 }
+                if doc.here_end.value.contains(['$', '`']) {
+                    self.reads_two_ways(
+                        &format!("<<{}", doc.here_end.value),
+                        "ends the text at another line",
+                    );
+                }
                 self.redirects.push(ShellRedirect {
                     fd: *fd,
                     kind: ShellRedirectKind::HereDoc,
@@ -1592,6 +1787,11 @@ impl AnalyzerState {
         let raw = word_node.value.as_str();
         let mut info = AnalyzedWord::new(raw);
 
+        if too_many_braces(raw) {
+            self.fail_parse("too many nested braces to check");
+            return info;
+        }
+
         // 1. Check brace expansions via brush-parser's dedicated brace parser.
         if raw.contains('{') && raw.contains('}') {
             match word::parse_brace_expansions(raw, &self.options) {
@@ -1642,6 +1842,14 @@ impl AnalyzerState {
         // 2. Parse word pieces (quotes, parameter expansions, command substitutions, backticks).
         match word::parse(raw, &self.options) {
             Ok(pieces) => {
+                // Bash takes `*(...)` as a pattern. For zsh, `*(e:...:)` runs a command.
+                let is_pattern_group = |piece: &WordPieceWithSource| {
+                    matches!(&piece.piece, WordPiece::Text(text)
+                        if ["?(", "*(", "+(", "@(", "!("].iter().any(|open| text.contains(open)))
+                };
+                if pieces.iter().any(is_pattern_group) {
+                    self.reads_two_ways(raw, "may run what is in the brackets");
+                }
                 self.walk_word_pieces(
                     &pieces,
                     raw,
@@ -1712,6 +1920,13 @@ impl AnalyzerState {
                             format!("ANSI-C escape obfuscation '{raw_slice}' detected"),
                         );
                     }
+                    if raw_slice
+                        .strip_prefix("$'")
+                        .and_then(|rest| rest.strip_suffix('\''))
+                        .is_some_and(|inner| inner.contains('\''))
+                    {
+                        self.reads_two_ways(raw_slice, "ends the quoted text earlier");
+                    }
                     info.unquoted.push_str(t);
                 }
                 WordPiece::EscapeSequence(t) => {
@@ -1738,6 +1953,14 @@ impl AnalyzerState {
                 },
                 WordPiece::DoubleQuotedSequence(inner)
                 | WordPiece::GettextDoubleQuotedSequence(inner) => {
+                    for part in inner {
+                        let text = source.get(part.start_index..part.end_index).unwrap_or("'");
+                        if matches!(part.piece, WordPiece::ParameterExpansion(_))
+                            && text.contains('\'')
+                        {
+                            self.reads_two_ways(text, "takes the single quote as plain text");
+                        }
+                    }
                     self.walk_word_pieces(
                         inner,
                         source,
@@ -1786,6 +2009,12 @@ impl AnalyzerState {
                 WordPiece::ArithmeticExpression(arith) => {
                     info.has_dynamic_expansion = true;
                     info.unquoted.push_str(&format!("$(({}))", arith.value));
+                    let starts_with_dollar_bracket = source
+                        .get(piece_with_src.start_index..)
+                        .is_some_and(|text| text.starts_with("$["));
+                    if starts_with_dollar_bracket {
+                        self.reads_two_ways("$[...]", "takes it as plain text");
+                    }
                     self.inspect_arithmetic_expr(&arith.value, depth, in_substitution);
                 }
             }
@@ -1793,6 +2022,19 @@ impl AnalyzerState {
     }
 
     fn walk_parameter_expr(&mut self, expr: &ParameterExpr, depth: usize, in_substitution: bool) {
+        if matches!(
+            expr,
+            ParameterExpr::Transform {
+                op: ParameterTransformOp::PromptExpand,
+                ..
+            }
+        ) {
+            self.add_finding(
+                "variable_run_as_prompt",
+                ShellRisk::EscalateAsk,
+                "'${...@P}' runs the commands in a variable's text",
+            );
+        }
         let (param_opt, indirect, nested_word): (Option<&Parameter>, bool, Option<&str>) =
             match expr {
                 ParameterExpr::Parameter {
@@ -1910,9 +2152,11 @@ impl AnalyzerState {
 
         if let Some(param) = param_opt {
             match param {
-                Parameter::Named(name)
-                | Parameter::NamedWithIndex { name, .. }
-                | Parameter::NamedWithAllIndices { name, .. } => {
+                Parameter::NamedWithIndex { name, index } => {
+                    self.record_env_var(name);
+                    self.inspect_arithmetic_expr(index, depth, in_substitution);
+                }
+                Parameter::Named(name) | Parameter::NamedWithAllIndices { name, .. } => {
                     self.record_env_var(name);
                 }
                 Parameter::Positional(n) => {
@@ -2611,6 +2855,7 @@ fn is_sensitive_env_override(name: &str) -> bool {
             | "ENV"
             | "IFS"
             | "PROMPT_COMMAND"
+            | "PS4"
             | "PYTHONPATH"
             | "NODE_OPTIONS"
             | "PERL5OPT"

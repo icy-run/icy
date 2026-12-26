@@ -44,6 +44,7 @@ pub mod service;
 pub mod slack;
 pub mod telegram;
 pub mod telemetry;
+pub mod tools_size;
 pub mod upstream;
 
 pub use icy_approve::{ApprovalError, ApprovalLease, LeaseMatch, LeaseStore};
@@ -66,7 +67,7 @@ pub use icy_vault::{
 
 pub use crate::cli::{
     Cli, CliFreezeScope, CliHeadKind, Command, DreamCommand, IncidentCommand, InitOutput,
-    LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
+    LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand, ToolsCommand,
     build_incident_filter, execute_cli, format_init_output, generate_agent_token, run_auditd_once,
     run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init, run_init_with_options,
     run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn, run_pin_refresh,
@@ -163,6 +164,14 @@ pub use crate::service::{
     run_service_install, run_service_status, run_service_uninstall, service_file_path,
 };
 pub use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
+pub use crate::tools_size::{
+    DEFAULT_TOOLS_SIZE_THRESHOLD_TOKENS, DEFAULT_TOOLS_SIZE_TOP, EscapeStats, FLAG_CONTROL_CHARS,
+    FLAG_HIDDEN_BIDI_CHARS, FLAG_OVERSIZED, FLAG_PROMPT_INJECTION_MARKERS, MAX_JSON_DEPTH,
+    MAX_SCHEMA_FILE_BYTES, MAX_TOOLS_ANALYZED, MAX_TOOLS_SIZE_TOP, TOOLS_SIZE_ADVISORY_NOTICE,
+    TOOLS_SIZE_SCHEMA_VERSION, TOOLS_SIZE_WARNING_EXIT_CODE, ToolSizeEntry, ToolsSizeOptions,
+    ToolsSizeOutput, ToolsSizeReport, ToolsSizeSource, UpstreamSizeSummary, escape_untrusted_name,
+    format_tools_size_text, run_tools_size, run_tools_size_cli,
+};
 pub use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, DiscoveredTool, McpListedTool, PinRefreshReport, PinSyncReport,
     RugPullRecord, UpstreamManager,

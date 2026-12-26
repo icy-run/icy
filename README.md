@@ -320,6 +320,7 @@ Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older 
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
 | `icy pin refresh` | Accept changed tool descriptions |
+| `icy tools size` | Measure pinned or local-file MCP tool schema sizes ([docs](./docs/tools-size.md)) |
 | `icy login` | Create this device's key and a link to pair it with app.icy.run |
 | `icy service install` | Start icy when you log in (systemd or launchd) |
 

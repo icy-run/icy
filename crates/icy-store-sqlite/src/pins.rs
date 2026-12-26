@@ -250,4 +250,92 @@ impl SqliteStore {
 
         rows.iter().map(decode_pin_row).collect()
     }
+
+    /// Lists up to `limit` persisted MCP tool schema pins strictly read-only with an explicit
+    /// allowlisted column list (never `SELECT *`), optionally filtered by exact `upstream` name,
+    /// and enforces a per-row `<= 16 MiB` SQL-side cap on `schema_json` before allocating it in
+    /// Rust.
+    ///
+    /// Returns `(pins, truncated, unknown_columns_count)` where `unknown_columns_count` counts
+    /// any non-allowlisted columns on `tool_schema_pins` without ever storing or logging their
+    /// names.
+    pub async fn list_tool_pins_bounded(
+        &self,
+        upstream: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ToolSchemaPin>, bool, u64), StoreError> {
+        const MAX_PIN_SCHEMA_JSON_BYTES: i64 = 16 * 1_048_576;
+        const ALLOWLISTED_PIN_COLUMNS: &[&str] = &[
+            "namespaced_tool",
+            "upstream",
+            "tool",
+            "schema_sha256",
+            "schema_json",
+            "pinned_at",
+            "updated_at",
+        ];
+
+        let table_info = sqlx::query("PRAGMA table_info(tool_schema_pins)")
+            .fetch_all(&self.pool)
+            .await?;
+        if table_info.is_empty() {
+            return Ok((Vec::new(), false, 0));
+        }
+
+        let mut unknown_columns_count = 0u64;
+        for col in &table_info {
+            let name: String = col.try_get("name")?;
+            if !ALLOWLISTED_PIN_COLUMNS.contains(&name.as_str()) {
+                unknown_columns_count = unknown_columns_count.saturating_add(1);
+            }
+        }
+
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = if let Some(up) = upstream {
+            sqlx::query(
+                "SELECT upstream, tool, namespaced_tool, schema_sha256, \
+                        CASE WHEN length(CAST(schema_json AS BLOB)) > ?2 THEN NULL ELSE schema_json END AS schema_json, \
+                        length(CAST(schema_json AS BLOB)) AS schema_json_bytes, \
+                        pinned_at, updated_at \
+                 FROM tool_schema_pins \
+                 WHERE upstream = ?1 \
+                 ORDER BY namespaced_tool ASC \
+                 LIMIT ?3",
+            )
+            .bind(up)
+            .bind(MAX_PIN_SCHEMA_JSON_BYTES)
+            .bind(fetch_limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT upstream, tool, namespaced_tool, schema_sha256, \
+                        CASE WHEN length(CAST(schema_json AS BLOB)) > ?1 THEN NULL ELSE schema_json END AS schema_json, \
+                        length(CAST(schema_json AS BLOB)) AS schema_json_bytes, \
+                        pinned_at, updated_at \
+                 FROM tool_schema_pins \
+                 ORDER BY namespaced_tool ASC \
+                 LIMIT ?2",
+            )
+            .bind(MAX_PIN_SCHEMA_JSON_BYTES)
+            .bind(fetch_limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let truncated = rows.len() > limit;
+        let mut pins = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.iter().take(limit) {
+            let schema_json_bytes: i64 = row.try_get("schema_json_bytes")?;
+            let schema_json_opt: Option<String> = row.try_get("schema_json")?;
+            if schema_json_bytes > MAX_PIN_SCHEMA_JSON_BYTES || schema_json_opt.is_none() {
+                return Err(StoreError::CorruptData(format!(
+                    "tool_schema_pins row schema_json exceeds maximum allowed size of {MAX_PIN_SCHEMA_JSON_BYTES} bytes ({schema_json_bytes} bytes)"
+                )));
+            }
+            pins.push(decode_pin_row(row)?);
+        }
+
+        Ok((pins, truncated, unknown_columns_count))
+    }
 }

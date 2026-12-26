@@ -316,6 +316,7 @@ Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older 
 | `icy audit verify` | Check that nobody changed the log. See [signed receipts](docs/receipts.md) |
 | `icy audit copy` | Copy the log to a folder, to back it up or check it on another computer |
 | `icy audit accept-restore` | Tell icy that you put back a backup of the log |
+| `icy incident export` | Export a strictly redacted, read-only incident JSON bundle ([docs](docs/incident-export.md)) |
 | `icy doctor` | Check your setup without changing anything |
 | `icy selftest` | Run the built-in security checks |
 | `icy pin refresh` | Accept changed tool descriptions |

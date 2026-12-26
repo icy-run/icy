@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use chrono::{DateTime, Utc};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use icy_canon::{Ring0Canonicalizer, UrlGuard, UrlGuardPolicy, hex_encode_32};
 use icy_config::compile_and_verify_file;
-use icy_store_sqlite::SqliteStore;
+use icy_store_sqlite::{IncidentFilter, SqliteStore};
 use icy_types::{AuditRow, FreezeScope, Verdict};
 use rand::Rng;
+use uuid::Uuid;
 
 use crate::decider::decider_from_settings;
 use crate::discord::DiscordChannel;
@@ -30,6 +31,10 @@ use crate::error::{LocalError, LocalResult};
 use crate::freeze::{FREEZE_STATE_FILENAME, FreezeLatch, FreezeSource};
 use crate::gateway::{Gateway, GatewayOptions};
 use crate::hook::{DEFAULT_HOOK_GATEWAY_URL, HookOptions, evaluate_hook_stdin};
+use crate::incident::{
+    DEFAULT_INCIDENT_MAX_BYTES, DEFAULT_INCIDENT_MAX_ROWS, IncidentExportOptions,
+    run_incident_export,
+};
 use crate::ingress::{sha256_token_bytes, sha256_token_hex};
 use crate::keys::{
     ADMIN_TOKEN_FILENAME, DeviceKeyPair, build_pairing_url, default_icy_home_dir, load_admin_token,
@@ -303,6 +308,12 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::receipts::AuditCommand,
     },
+    /// Export strictly redacted, read-only incident bundles for offline triage.
+    Incident {
+        /// Incident subcommand.
+        #[command(subcommand)]
+        command: IncidentCommand,
+    },
     /// Manage upstream MCP tool schema SHA-256 pins.
     Pin {
         /// Pin subcommand.
@@ -553,6 +564,54 @@ pub enum LogCommand {
     },
 }
 
+/// Subcommands under `icy incident`.
+#[derive(Debug, Subcommand)]
+pub enum IncidentCommand {
+    /// Export a strictly redacted, allowlisted incident bundle from a read-only SQLite DB.
+    ///
+    /// By default, agent, upstream, tool, rule, and host names are emitted ONLY as keyed HMAC
+    /// labels; pass `--include-names` explicitly to include sanitized plain names.
+    #[command(group(
+        ArgGroup::new("selector")
+            .required(true)
+            .multiple(false)
+            .args(["session", "call_id", "since"])
+    ))]
+    Export {
+        /// Path to the local SQLite database (opened strictly read-only).
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Export rows belonging to a specific session_id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Export rows for a single call_id UUID.
+        #[arg(long)]
+        call_id: Option<String>,
+        /// Export rows created at or after this RFC3339 UTC timestamp.
+        #[arg(long)]
+        since: Option<String>,
+        /// Optional output file path (written atomically with 0600 permissions; symlinks refused).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        /// Maximum rows per table (1..=5000).
+        #[arg(long, default_value_t = DEFAULT_INCIDENT_MAX_ROWS)]
+        max_rows: usize,
+        /// Maximum serialized bundle size in bytes (1..=10485760; fails closed if exceeded).
+        #[arg(long, default_value_t = DEFAULT_INCIDENT_MAX_BYTES)]
+        max_bytes: usize,
+        /// Directory holding `device.key.pem` for stable device-keyed HMAC labels.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Include pinned tool digest metadata (never includes raw schema JSON).
+        #[arg(long)]
+        include_pin_digests: bool,
+        /// Explicitly include escaped plain agent, upstream, tool, rule, and host names
+        /// alongside keyed HMAC labels (omitted by default to avoid leaking client names).
+        #[arg(long)]
+        include_names: bool,
+    },
+}
+
 /// Subcommands under `icy pin`.
 #[derive(Debug, Subcommand)]
 pub enum PinCommand {
@@ -737,6 +796,33 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             LogCommand::Local { db, limit, json } => run_log_local(&db, limit, json).await,
         },
         Command::Audit { command } => crate::receipts::run(command).await,
+        Command::Incident { command } => match command {
+            IncidentCommand::Export {
+                db,
+                session,
+                call_id,
+                since,
+                output,
+                max_rows,
+                max_bytes,
+                key_dir,
+                include_pin_digests,
+                include_names,
+            } => {
+                let filter = build_incident_filter(session, call_id, since)?;
+                let opts = IncidentExportOptions {
+                    db_path: db,
+                    filter,
+                    output_path: output,
+                    max_rows,
+                    max_bytes,
+                    key_dir,
+                    include_pin_digests,
+                    include_names,
+                };
+                run_incident_export(&opts).await
+            }
+        },
         Command::Pin { command } => match command {
             PinCommand::Refresh {
                 config,
@@ -1473,6 +1559,38 @@ pub async fn run_mcp_admin(
 ) -> LocalResult<()> {
     let server = McpAdminServer::open(config_path, db_path, draft_path).await?;
     server.serve_stdio().await
+}
+
+/// Converts `icy incident export` selector flags into a validated [`IncidentFilter`].
+pub fn build_incident_filter(
+    session: Option<String>,
+    call_id: Option<String>,
+    since: Option<String>,
+) -> LocalResult<IncidentFilter> {
+    match (session, call_id, since) {
+        (Some(sid), None, None) => {
+            if sid.trim().is_empty() {
+                return Err(LocalError::Cli("--session must not be empty".to_owned()));
+            }
+            Ok(IncidentFilter::Session(sid))
+        }
+        (None, Some(cid_raw), None) => {
+            let cid = Uuid::parse_str(cid_raw.trim())
+                .map_err(|e| LocalError::Cli(format!("invalid --call-id UUID '{cid_raw}': {e}")))?;
+            Ok(IncidentFilter::CallId(cid))
+        }
+        (None, None, Some(since_raw)) => {
+            let parsed = DateTime::parse_from_rfc3339(since_raw.trim()).map_err(|e| {
+                LocalError::Cli(format!(
+                    "invalid --since RFC3339 timestamp '{since_raw}': {e}"
+                ))
+            })?;
+            Ok(IncidentFilter::Since(parsed.with_timezone(&Utc)))
+        }
+        _ => Err(LocalError::Cli(
+            "specify exactly one of --session, --call-id, or --since".to_owned(),
+        )),
+    }
 }
 
 /// Converts CLI freeze flags into a validated [`FreezeScope`].

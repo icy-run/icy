@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `icy incident export` writes a redacted JSON record of a session (`--session`), a single call (`--call-id`), or calls since a time (`--since`) from `icy.db`, opened read-only. Agent, tool server, tool, rule and host names are replaced with keyed hashes unless you pass `--include-names`, and tool schema pin digests are included only with `--include-pin-digests`. See `docs/incident-export.md`.
 - `icy tools size` measures the byte size, estimated token count, and advisory warning flags of tool descriptions and schemas from `icy.db` or a local JSON file (`--schema-file`), with optional `--json` output. It works offline and read-only, never prints the raw descriptions or schemas, and exits with code 2 under `--fail-on-warning` when a tool triggers a flag. See `docs/tools-size.md`.
 
 ## [0.2.1]

@@ -602,7 +602,11 @@ impl AnalyzerState {
             self.walk_pipeline(&item.0.first, depth, in_substitution);
             for next in &item.0.additional {
                 match next {
-                    AndOr::And(p) | AndOr::Or(p) => self.walk_pipeline(p, depth, in_substitution),
+                    AndOr::And(p) => self.walk_pipeline(p, depth, in_substitution),
+                    AndOr::Or(p) => {
+                        self.check_test_after_success(p);
+                        self.walk_pipeline(p, depth, in_substitution);
+                    }
                 }
             }
         }
@@ -610,6 +614,9 @@ impl AnalyzerState {
 
     fn walk_pipeline(&mut self, pipeline: &Pipeline, depth: usize, in_substitution: bool) {
         let mut stage_summaries: Vec<StageSummary> = Vec::with_capacity(pipeline.seq.len());
+        if pipeline.bang {
+            self.check_test_after_success(pipeline);
+        }
 
         for cmd in &pipeline.seq {
             let start_idx = self.commands.len();
@@ -875,22 +882,35 @@ impl AnalyzerState {
         }
     }
 
+    /// For dash, `[[` fails, so what follows `&&` inside the test doesn't run. It does run after `!`,
+    /// which turns the failure around, and after `||`, where `[[` may be skipped.
+    fn check_test_after_success(&mut self, pipeline: &Pipeline) {
+        fn has_and(expr: &ExtendedTestExpr) -> bool {
+            match expr {
+                ExtendedTestExpr::And(first, second) => {
+                    test_starts_command(second) || has_and(first) || has_and(second)
+                }
+                ExtendedTestExpr::Or(first, second) => has_and(first) || has_and(second),
+                ExtendedTestExpr::Not(inner) | ExtendedTestExpr::Parenthesized(inner) => {
+                    has_and(inner)
+                }
+                ExtendedTestExpr::UnaryTest(..) | ExtendedTestExpr::BinaryTest(..) => false,
+            }
+        }
+        for cmd in &pipeline.seq {
+            if let Command::Compound(CompoundCommand::ExtendedTest(test), _) = cmd
+                && has_and(&test.expr)
+            {
+                self.reads_two_ways("[[ ... && ... ]]", "runs the part after '&&' as a command");
+            }
+        }
+    }
+
     /// For dash, `[[` is a command that doesn't exist, and `||`, `|`, `<` and `>` keep their usual
     /// meaning.
     fn check_test_as_commands(&mut self, expr: &ExtendedTestExpr) {
-        let starts_command = |mut expr: &ExtendedTestExpr| loop {
-            match expr {
-                ExtendedTestExpr::And(first, _) | ExtendedTestExpr::Or(first, _) => expr = first,
-                ExtendedTestExpr::Not(inner) | ExtendedTestExpr::Parenthesized(inner) => {
-                    expr = inner;
-                }
-                // It starts with an option such as `-f`, which is no command.
-                ExtendedTestExpr::UnaryTest(..) => return false,
-                ExtendedTestExpr::BinaryTest(..) => return true,
-            }
-        };
         match expr {
-            ExtendedTestExpr::Or(_, second) if starts_command(second) => {
+            ExtendedTestExpr::Or(_, second) if test_starts_command(second) => {
                 self.reads_two_ways("[[ ... || ... ]]", "runs the part after '||' as a command");
             }
             ExtendedTestExpr::BinaryTest(BinaryPredicate::StringMatchesRegex, _, pattern)
@@ -2842,6 +2862,19 @@ fn sed_substitutes_with_e(script: &str) -> bool {
         rest.take_while(|c| c.is_ascii_alphanumeric())
             .any(|&flag| flag == 'e')
     })
+}
+
+/// Whether this part of a `[[ ... ]]` test starts with a word that could be a command's name.
+fn test_starts_command(mut expr: &ExtendedTestExpr) -> bool {
+    loop {
+        match expr {
+            ExtendedTestExpr::And(first, _) | ExtendedTestExpr::Or(first, _) => expr = first,
+            ExtendedTestExpr::Not(inner) | ExtendedTestExpr::Parenthesized(inner) => expr = inner,
+            // It starts with an option such as `-f`, which is no command.
+            ExtendedTestExpr::UnaryTest(..) => return false,
+            ExtendedTestExpr::BinaryTest(..) => return true,
+        }
+    }
 }
 
 fn is_sensitive_env_override(name: &str) -> bool {

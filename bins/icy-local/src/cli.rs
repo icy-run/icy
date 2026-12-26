@@ -46,6 +46,10 @@ use crate::service::{
 };
 use crate::slack::SlackChannel;
 use crate::telegram::TelegramChannel;
+use crate::tools_size::{
+    DEFAULT_TOOLS_SIZE_THRESHOLD_TOKENS, DEFAULT_TOOLS_SIZE_TOP, ToolsSizeOptions, ToolsSizeSource,
+    run_tools_size_cli,
+};
 use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, UpstreamManager, is_explicit_loopback_upstream_url,
 };
@@ -304,6 +308,12 @@ pub enum Command {
         /// Pin subcommand.
         #[command(subcommand)]
         command: PinCommand,
+    },
+    /// Inspect offline MCP tool schema and description sizes (advisory only).
+    Tools {
+        /// Tools subcommand.
+        #[command(subcommand)]
+        command: ToolsCommand,
     },
     /// Run the strictly read-only / draft-only local management MCP server over stdio.
     McpAdmin {
@@ -566,6 +576,35 @@ pub enum PinCommand {
     },
 }
 
+/// Subcommands under `icy tools`.
+#[derive(Debug, Subcommand)]
+pub enum ToolsCommand {
+    /// Measure pinned or local-file MCP tool description and schema sizes (offline, advisory only).
+    Size {
+        /// Path to local SQLite database (`tool_schema_pins`, opened read-only; defaults to `icy.db`).
+        #[arg(long, conflicts_with = "schema_file")]
+        db: Option<PathBuf>,
+        /// Path to a local JSON tool-schema file (regular non-symlink file, <= 16 MiB).
+        #[arg(long, conflicts_with = "db")]
+        schema_file: Option<PathBuf>,
+        /// Optional exact upstream name filter.
+        #[arg(long)]
+        upstream: Option<String>,
+        /// Maximum number of largest tools to display (1..=500).
+        #[arg(long, default_value_t = DEFAULT_TOOLS_SIZE_TOP)]
+        top: usize,
+        /// Advisory token-estimate threshold (`ceil(bytes / 4)`) that triggers the `oversized` flag.
+        #[arg(long, default_value_t = DEFAULT_TOOLS_SIZE_THRESHOLD_TOKENS)]
+        threshold_tokens: usize,
+        /// Exit non-zero (code 2) if any analyzed tool triggers an advisory warning flag.
+        #[arg(long)]
+        fail_on_warning: bool,
+        /// Emit deterministic machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Structured output returned by [`run_init_with_options`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitOutput {
@@ -711,6 +750,33 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                     None => None,
                 };
                 run_pin_refresh(&config, &db, gateway_url.as_deref(), admin_token.as_deref()).await
+            }
+        },
+        Command::Tools { command } => match command {
+            ToolsCommand::Size {
+                db,
+                schema_file,
+                upstream,
+                top,
+                threshold_tokens,
+                fail_on_warning,
+                json,
+            } => {
+                let source = match schema_file {
+                    Some(path) => ToolsSizeSource::SchemaFile(path),
+                    None => {
+                        ToolsSizeSource::SqliteDb(db.unwrap_or_else(|| PathBuf::from("icy.db")))
+                    }
+                };
+                run_tools_size_cli(&ToolsSizeOptions {
+                    source,
+                    upstream,
+                    top,
+                    threshold_tokens,
+                    fail_on_warning,
+                    json,
+                })
+                .await
             }
         },
         Command::McpAdmin { config, db, draft } => {

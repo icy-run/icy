@@ -226,6 +226,32 @@ impl SqliteStore {
         check_maker(path, &tables)
     }
 
+    /// Opens an existing SQLite database in immutable read-only mode (`immutable=1`), without
+    /// creating `-wal`/`-shm` sidecar files or acquiring locks.
+    ///
+    /// Callers MUST only use this when no active non-empty `-wal` sidecar exists alongside
+    /// `path`, because SQLite ignores `-wal` files when `immutable=1` is enabled.
+    pub async fn open_readonly_immutable(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path.as_ref())
+            .create_if_missing(false)
+            .read_only(true)
+            .immutable(true)
+            .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+
+        Ok(Self {
+            pool,
+            receipts: None,
+            answers: held::Answers::default(),
+        })
+    }
+
     /// Runs read-only `PRAGMA journal_mode` and `PRAGMA integrity_check` diagnostics.
     pub async fn check_wal_integrity(&self) -> Result<(String, bool), StoreError> {
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")

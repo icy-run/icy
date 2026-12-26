@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `icy tools size` measures the byte size, estimated token count, and advisory warning flags of tool descriptions and schemas from `icy.db` or a local JSON file (`--schema-file`), with optional `--json` output. It works offline and read-only, never prints the raw descriptions or schemas, and exits with code 2 under `--fail-on-warning` when a tool triggers a flag. See `docs/tools-size.md`.
+
 ## [0.2.1]
 
 ### Changed

@@ -26,6 +26,7 @@ pub mod freeze;
 pub mod gateway;
 mod held;
 pub mod hook;
+pub mod incident;
 pub mod ingress;
 pub mod keys;
 pub mod mcp;
@@ -36,6 +37,7 @@ mod receipt_record;
 pub mod receipts;
 pub mod relay;
 mod requests;
+pub mod sanitize;
 pub mod selftest;
 pub mod server;
 pub mod service;
@@ -53,7 +55,7 @@ pub use icy_intent::{
 };
 pub use icy_pdp::PdpError;
 pub use icy_store_sqlite::{
-    DryRunHit, DryRunImpactRow, IndexedAuditRow, RecentRunSummary, StoreError,
+    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, StoreError,
 };
 pub use icy_types::{
     CanaryEvent, DecisionStatus, FreezeScope, RedactedAuditEvent, SealedHandle, Verdict,
@@ -63,11 +65,12 @@ pub use icy_vault::{
 };
 
 pub use crate::cli::{
-    Cli, CliFreezeScope, CliHeadKind, Command, DreamCommand, InitOutput, LogCommand, LoginOutput,
-    MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand, execute_cli, format_init_output,
-    generate_agent_token, run_auditd_once, run_doctor, run_dream_list, run_dream_run,
-    run_freeze_command, run_init, run_init_with_options, run_log_local, run_login, run_mcp_admin,
-    run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_up,
+    Cli, CliFreezeScope, CliHeadKind, Command, DreamCommand, IncidentCommand, InitOutput,
+    LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
+    build_incident_filter, execute_cli, format_init_output, generate_agent_token, run_auditd_once,
+    run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init, run_init_with_options,
+    run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn, run_pin_refresh,
+    run_selftest, run_up,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -90,6 +93,12 @@ pub use crate::gateway::{
 pub use crate::hook::{
     DEFAULT_HOOK_GATEWAY_URL, DEFAULT_HOOK_TIMEOUT, HOOK_EXIT_ALLOW, HOOK_EXIT_BLOCKED,
     HOOK_UNREACHABLE_STDERR, HookDecision, HookOptions, evaluate_hook_stdin, parse_hook_payload,
+};
+pub use crate::incident::{
+    DEFAULT_INCIDENT_MAX_BYTES, DEFAULT_INCIDENT_MAX_ROWS, ExportedAuditRow, ExportedCanaryMeta,
+    ExportedDryRunHit, ExportedEventMeta, ExportedEventRow, ExportedOutcomeRow, ExportedPinMeta,
+    HARD_MAX_INCIDENT_BYTES, HARD_MAX_INCIDENT_ROWS, INCIDENT_BUNDLE_SCHEMA_VERSION,
+    IncidentBundleV1, IncidentExportOptions, build_incident_bundle, run_incident_export,
 };
 #[cfg(unix)]
 pub use crate::ingress::bind_unix_listener;
@@ -132,6 +141,11 @@ pub use crate::policy_sync::{apply_policy_sync_frame, apply_policy_sync_frame_wi
 pub use crate::relay::{
     RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, decode_cloud_frame,
     encode_device_frame, reconnect_backoff_ms, validate_relay_url,
+};
+pub use crate::sanitize::{
+    ExportHashKey, MAX_ESCAPED_NAME_CHARS, RedactedValue, SanitizeStats, allowlist_canary_encoding,
+    allowlist_error_code, allowlist_reason_code, escape_untrusted, redact_target_or_path,
+    write_private_json_atomic,
 };
 pub use crate::selftest::{
     ReleaseProofReport, SelfTestCase, format_selftest_report, run_selftest_suite,

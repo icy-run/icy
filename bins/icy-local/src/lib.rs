@@ -31,11 +31,13 @@ pub mod ingress;
 pub mod keys;
 pub mod mcp;
 pub mod mcp_admin;
+pub mod pin_diff;
 pub mod pin_update;
 pub mod policy_sync;
 mod receipt_record;
 pub mod receipts;
 pub mod relay;
+pub mod replay;
 mod requests;
 pub mod sanitize;
 pub mod selftest;
@@ -56,7 +58,8 @@ pub use icy_intent::{
 };
 pub use icy_pdp::PdpError;
 pub use icy_store_sqlite::{
-    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, StoreError,
+    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, ReplayFilter,
+    StoreError,
 };
 pub use icy_types::{
     CanaryEvent, DecisionStatus, FreezeScope, RedactedAuditEvent, SealedHandle, Verdict,
@@ -66,12 +69,12 @@ pub use icy_vault::{
 };
 
 pub use crate::cli::{
-    Cli, CliFreezeScope, CliHeadKind, Command, DreamCommand, IncidentCommand, InitOutput,
-    LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand, ToolsCommand,
-    build_incident_filter, execute_cli, format_init_output, generate_agent_token, run_auditd_once,
-    run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init, run_init_with_options,
-    run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn, run_pin_refresh,
-    run_selftest, run_up,
+    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, IncidentCommand,
+    InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
+    ToolsCommand, build_incident_filter, execute_cli, format_init_output, generate_agent_token,
+    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init,
+    run_init_with_options, run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn,
+    run_pin_refresh, run_selftest, run_up,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -133,6 +136,15 @@ pub use crate::mcp_admin::{
     MCP_ADMIN_PROTOCOL_VERSION, MCP_ADMIN_SERVER_NAME, McpAdminServer, SqliteDryRunImpactProvider,
     StaticDryRunImpactProvider, ensure_distinct_draft_path,
 };
+pub use crate::pin_diff::{
+    DEFAULT_PIN_DIFF_MAX_TOOLS, HARD_MAX_PIN_DIFF_TOOLS, MAX_PIN_DIFF_FILE_BYTES,
+    PIN_DIFF_ADVISORY_NOTICE, PIN_DIFF_SCHEMA_VERSION, PIN_FLAG_ADDITIONAL_PROPERTIES_LOOSENED,
+    PIN_FLAG_CONTROL_CHARS, PIN_FLAG_DESCRIPTION_GREW_OVER_2X, PIN_FLAG_HIDDEN_BIDI_CHARS,
+    PIN_FLAG_NEW_FREE_TEXT_FIELD, PIN_FLAG_PROMPT_INJECTION_MARKERS,
+    PIN_FLAG_REQUIRED_FIELD_REMOVED, PinAddedTool, PinChangedTool, PinDiffBaseline, PinDiffOptions,
+    PinDiffReportV1, PinPropertyTypeChange, PinRemovedTool, UpstreamPinDiff, compute_pin_diff,
+    format_pin_diff_text, run_pin_diff,
+};
 pub use crate::pin_update::{
     DEFAULT_PIN_DIFF_TTL_SECS, DOMAIN_PIN_APPROVAL_DECISION, PendingPinUpdate, PinUpdateRegistry,
     build_pin_diff_request, compute_tool_bundle_sha256, pin_approval_decision_signing_bytes,
@@ -142,6 +154,12 @@ pub use crate::policy_sync::{apply_policy_sync_frame, apply_policy_sync_frame_wi
 pub use crate::relay::{
     RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, decode_cloud_frame,
     encode_device_frame, reconnect_backoff_ms, validate_relay_url,
+};
+pub use crate::replay::{
+    DEFAULT_REPLAY_MAX_ROWS, HARD_MAX_REPLAY_ROWS, MAX_REPLAY_ESCAPED_NAME_CHARS,
+    REPLAY_SCHEMA_VERSION, REPLAY_SCOPE_NOTICE, ReplayCanaryMeta, ReplayDryRunHit, ReplayEntryV1,
+    ReplayEscapeStats, ReplayHashKey, ReplayOptions, ReplayOutcomeMeta, ReplayRedactedTarget,
+    ReplayReportV1, build_replay_report, compute_replay, format_replay_text, run_replay,
 };
 pub use crate::sanitize::{
     ExportHashKey, MAX_ESCAPED_NAME_CHARS, RedactedValue, SanitizeStats, allowlist_canary_encoding,

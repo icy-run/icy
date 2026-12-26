@@ -24,6 +24,7 @@ mod open_calls;
 mod outcomes;
 mod pins;
 mod receipts;
+mod replay;
 mod requests;
 mod shape;
 mod spend;
@@ -55,6 +56,10 @@ pub use crate::incident::{
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
 pub use crate::receipts::{ErasableReceipt, Followed, ReceiptReport};
+pub use crate::replay::{
+    ReplayAuditRowRaw, ReplayDryRunHitRaw, ReplayEventRowRaw, ReplayFilter, ReplayOutcomeRowRaw,
+    ReplayRawSlice,
+};
 pub use crate::requests::CallRequest;
 pub use crate::spend::{SpendOutcome, SpendRecord};
 pub use crate::taint::ArtifactKind;

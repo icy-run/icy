@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use icy_canon::{Ring0Canonicalizer, UrlGuard, UrlGuardPolicy, hex_encode_32};
 use icy_config::compile_and_verify_file;
-use icy_store_sqlite::{IncidentFilter, SqliteStore};
+use icy_store_sqlite::{IncidentFilter, ReplayFilter, SqliteStore};
 use icy_types::{AuditRow, FreezeScope, Verdict};
 use rand::Rng;
 use uuid::Uuid;
@@ -41,6 +41,8 @@ use crate::keys::{
     load_or_create_admin_token, parse_verifying_key_hex,
 };
 use crate::mcp_admin::McpAdminServer;
+use crate::pin_diff::{DEFAULT_PIN_DIFF_MAX_TOOLS, PinDiffBaseline, PinDiffOptions, run_pin_diff};
+use crate::replay::{DEFAULT_REPLAY_MAX_ROWS, ReplayOptions, run_replay};
 use crate::server::{
     AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
     ServerConfig, bind_and_serve,
@@ -320,6 +322,42 @@ pub enum Command {
         #[command(subcommand)]
         command: PinCommand,
     },
+    /// Read-only chronological replay of local audit decisions (redacted by default).
+    Replay {
+        /// Path to local SQLite database (opened strictly read-only).
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Filter by session ID or task ID.
+        #[arg(long)]
+        session: Option<String>,
+        /// Filter by exact agent ID.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Filter to a single call UUID.
+        #[arg(long)]
+        call_id: Option<Uuid>,
+        /// Filter calls at or after this RFC 3339 UTC timestamp.
+        #[arg(long)]
+        since: Option<DateTime<Utc>>,
+        /// Filter calls at or before this RFC 3339 UTC timestamp.
+        #[arg(long)]
+        until: Option<DateTime<Utc>>,
+        /// Filter by final verdict (`allow`, `ask`, or `deny`).
+        #[arg(long, value_enum)]
+        verdict: Option<CliVerdict>,
+        /// Maximum rows returned (1..=5000).
+        #[arg(long, default_value_t = DEFAULT_REPLAY_MAX_ROWS)]
+        max_rows: usize,
+        /// Optional device key directory for deterministic keyed HMAC labels (never creates files).
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Explicitly include escaped plain agent, upstream, tool, rule, and host names.
+        #[arg(long)]
+        include_names: bool,
+        /// Emit deterministic machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect offline MCP tool schema and description sizes (advisory only).
     Tools {
         /// Tools subcommand.
@@ -564,6 +602,24 @@ pub enum LogCommand {
     },
 }
 
+/// Verdict filter accepted by `icy replay --verdict`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliVerdict {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl From<CliVerdict> for Verdict {
+    fn from(v: CliVerdict) -> Self {
+        match v {
+            CliVerdict::Allow => Self::Allow,
+            CliVerdict::Ask => Self::Ask,
+            CliVerdict::Deny => Self::Deny,
+        }
+    }
+}
+
 /// Subcommands under `icy incident`.
 #[derive(Debug, Subcommand)]
 pub enum IncidentCommand {
@@ -632,6 +688,27 @@ pub enum PinCommand {
         /// Admin password for `--gateway-url`. If unset, the one icy created is used.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
+    },
+    /// Offline structural diff between pinned tool schemas (or a baseline file) and a candidate file.
+    Diff {
+        /// Path to local SQLite database (`tool_schema_pins`, opened read-only; defaults to `icy.db`).
+        #[arg(long, conflicts_with = "baseline_file")]
+        db: Option<PathBuf>,
+        /// Optional local JSON baseline schema file (regular non-symlink <= 16 MiB).
+        #[arg(long, conflicts_with = "db")]
+        baseline_file: Option<PathBuf>,
+        /// Local JSON candidate schema file to compare against baseline (regular non-symlink <= 16 MiB).
+        #[arg(long, alias = "against")]
+        candidate_file: PathBuf,
+        /// Optional exact upstream name filter.
+        #[arg(long)]
+        upstream: Option<String>,
+        /// Maximum tools analyzed per side (1..=10000).
+        #[arg(long, default_value_t = DEFAULT_PIN_DIFF_MAX_TOOLS)]
+        max_tools: usize,
+        /// Emit deterministic machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -837,7 +914,60 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                 };
                 run_pin_refresh(&config, &db, gateway_url.as_deref(), admin_token.as_deref()).await
             }
+            PinCommand::Diff {
+                db,
+                baseline_file,
+                candidate_file,
+                upstream,
+                max_tools,
+                json,
+            } => {
+                let baseline = match baseline_file {
+                    Some(path) => PinDiffBaseline::SchemaFile(path),
+                    None => {
+                        PinDiffBaseline::SqliteDb(db.unwrap_or_else(|| PathBuf::from("icy.db")))
+                    }
+                };
+                run_pin_diff(&PinDiffOptions {
+                    baseline,
+                    candidate_file,
+                    upstream,
+                    max_tools,
+                    json,
+                })
+                .await
+            }
         },
+        Command::Replay {
+            db,
+            session,
+            agent,
+            call_id,
+            since,
+            until,
+            verdict,
+            max_rows,
+            key_dir,
+            include_names,
+            json,
+        } => {
+            run_replay(&ReplayOptions {
+                db_path: db,
+                filter: ReplayFilter {
+                    session_or_task: session,
+                    agent_id: agent,
+                    call_id,
+                    since,
+                    until,
+                    verdict: verdict.map(Into::into),
+                },
+                max_rows,
+                key_dir,
+                include_names,
+                json,
+            })
+            .await
+        }
         Command::Tools { command } => match command {
             ToolsCommand::Size {
                 db,

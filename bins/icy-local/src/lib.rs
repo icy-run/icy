@@ -166,12 +166,11 @@ pub use crate::service::{
 pub use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
 pub use crate::tools_size::{
     DEFAULT_TOOLS_SIZE_THRESHOLD_TOKENS, DEFAULT_TOOLS_SIZE_TOP, EscapeStats, FLAG_CONTROL_CHARS,
-    FLAG_HIDDEN_BIDI_CHARS, FLAG_OVERSIZED, FLAG_PROMPT_INJECTION_MARKERS, MAX_ESCAPED_NAME_CHARS,
-    MAX_JSON_DEPTH, MAX_SCHEMA_FILE_BYTES, MAX_TOOLS_ANALYZED, MAX_TOOLS_SIZE_TOP,
-    TOOLS_SIZE_ADVISORY_NOTICE, TOOLS_SIZE_SCHEMA_VERSION, TOOLS_SIZE_WARNING_EXIT_CODE,
-    ToolSizeEntry, ToolsSizeOptions, ToolsSizeOutput, ToolsSizeReport, ToolsSizeSource,
-    UpstreamSizeSummary, escape_untrusted_name, format_tools_size_text, run_tools_size,
-    run_tools_size_cli,
+    FLAG_HIDDEN_BIDI_CHARS, FLAG_OVERSIZED, FLAG_PROMPT_INJECTION_MARKERS, MAX_JSON_DEPTH,
+    MAX_SCHEMA_FILE_BYTES, MAX_TOOLS_ANALYZED, MAX_TOOLS_SIZE_TOP, TOOLS_SIZE_ADVISORY_NOTICE,
+    TOOLS_SIZE_SCHEMA_VERSION, TOOLS_SIZE_WARNING_EXIT_CODE, ToolSizeEntry, ToolsSizeOptions,
+    ToolsSizeOutput, ToolsSizeReport, ToolsSizeSource, UpstreamSizeSummary, escape_untrusted_name,
+    format_tools_size_text, run_tools_size, run_tools_size_cli,
 };
 pub use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, DiscoveredTool, McpListedTool, PinRefreshReport, PinSyncReport,

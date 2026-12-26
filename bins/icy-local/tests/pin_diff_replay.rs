@@ -29,15 +29,18 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use chrono::{Duration, Utc};
 use clap::Parser;
 use icy_canon::ToolDefinition;
+use icy_local::replay::{
+    allowlist_canary_encoding, allowlist_error_code, allowlist_reason_code, escape_untrusted,
+    redact_target_or_path,
+};
 use icy_local::{
     Cli, DecisionStatus, DeviceKeyPair, DryRunHit, MAX_PIN_DIFF_FILE_BYTES,
     PIN_DIFF_SCHEMA_VERSION, PIN_FLAG_ADDITIONAL_PROPERTIES_LOOSENED, PIN_FLAG_CONTROL_CHARS,
     PIN_FLAG_DESCRIPTION_GREW_OVER_2X, PIN_FLAG_HIDDEN_BIDI_CHARS, PIN_FLAG_NEW_FREE_TEXT_FIELD,
     PIN_FLAG_PROMPT_INJECTION_MARKERS, PIN_FLAG_REQUIRED_FIELD_REMOVED, PinDiffBaseline,
     PinDiffOptions, PinDiffReportV1, REPLAY_SCHEMA_VERSION, REPLAY_SCOPE_NOTICE, ReplayFilter,
-    ReplayHashKey, ReplayOptions, ReplayReportV1, Verdict, allowlist_canary_encoding,
-    allowlist_error_code, allowlist_reason_code, compute_pin_diff, escape_untrusted, execute_cli,
-    redact_target_or_path, run_log_local, run_pin_diff, run_replay,
+    ReplayHashKey, ReplayOptions, ReplayReportV1, Verdict, compute_pin_diff, execute_cli,
+    run_log_local, run_pin_diff, run_replay,
 };
 use icy_store_sqlite::{CallOutcome, EventRecord, SqliteStore};
 use icy_types::{AuditRow, CanaryEvent, SensitivityLevel, TaintState, TrustLevel};

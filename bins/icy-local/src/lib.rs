@@ -26,6 +26,7 @@ pub mod freeze;
 pub mod gateway;
 mod held;
 pub mod hook;
+pub mod incident;
 pub mod ingress;
 pub mod keys;
 pub mod mcp;
@@ -38,12 +39,14 @@ pub mod receipts;
 pub mod relay;
 pub mod replay;
 mod requests;
+pub mod sanitize;
 pub mod selftest;
 pub mod server;
 pub mod service;
 pub mod slack;
 pub mod telegram;
 pub mod telemetry;
+pub mod tools_size;
 pub mod upstream;
 
 pub use icy_approve::{ApprovalError, ApprovalLease, LeaseMatch, LeaseStore};
@@ -55,7 +58,8 @@ pub use icy_intent::{
 };
 pub use icy_pdp::PdpError;
 pub use icy_store_sqlite::{
-    DryRunHit, DryRunImpactRow, IndexedAuditRow, RecentRunSummary, ReplayFilter, StoreError,
+    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, ReplayFilter,
+    StoreError,
 };
 pub use icy_types::{
     CanaryEvent, DecisionStatus, FreezeScope, RedactedAuditEvent, SealedHandle, Verdict,
@@ -65,11 +69,12 @@ pub use icy_vault::{
 };
 
 pub use crate::cli::{
-    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, InitOutput, LogCommand,
-    LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand, execute_cli,
-    format_init_output, generate_agent_token, run_auditd_once, run_doctor, run_dream_list,
-    run_dream_run, run_freeze_command, run_init, run_init_with_options, run_log_local, run_login,
-    run_mcp_admin, run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_up,
+    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, IncidentCommand,
+    InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
+    ToolsCommand, build_incident_filter, execute_cli, format_init_output, generate_agent_token,
+    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init,
+    run_init_with_options, run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn,
+    run_pin_refresh, run_selftest, run_up,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -92,6 +97,12 @@ pub use crate::gateway::{
 pub use crate::hook::{
     DEFAULT_HOOK_GATEWAY_URL, DEFAULT_HOOK_TIMEOUT, HOOK_EXIT_ALLOW, HOOK_EXIT_BLOCKED,
     HOOK_UNREACHABLE_STDERR, HookDecision, HookOptions, evaluate_hook_stdin, parse_hook_payload,
+};
+pub use crate::incident::{
+    DEFAULT_INCIDENT_MAX_BYTES, DEFAULT_INCIDENT_MAX_ROWS, ExportedAuditRow, ExportedCanaryMeta,
+    ExportedDryRunHit, ExportedEventMeta, ExportedEventRow, ExportedOutcomeRow, ExportedPinMeta,
+    HARD_MAX_INCIDENT_BYTES, HARD_MAX_INCIDENT_ROWS, INCIDENT_BUNDLE_SCHEMA_VERSION,
+    IncidentBundleV1, IncidentExportOptions, build_incident_bundle, run_incident_export,
 };
 #[cfg(unix)]
 pub use crate::ingress::bind_unix_listener;
@@ -148,9 +159,12 @@ pub use crate::replay::{
     DEFAULT_REPLAY_MAX_ROWS, HARD_MAX_REPLAY_ROWS, MAX_REPLAY_ESCAPED_NAME_CHARS,
     REPLAY_SCHEMA_VERSION, REPLAY_SCOPE_NOTICE, ReplayCanaryMeta, ReplayDryRunHit, ReplayEntryV1,
     ReplayEscapeStats, ReplayHashKey, ReplayOptions, ReplayOutcomeMeta, ReplayRedactedTarget,
-    ReplayReportV1, allowlist_canary_encoding, allowlist_error_code, allowlist_reason_code,
-    build_replay_report, compute_replay, escape_untrusted, format_replay_text,
-    redact_target_or_path, run_replay,
+    ReplayReportV1, build_replay_report, compute_replay, format_replay_text, run_replay,
+};
+pub use crate::sanitize::{
+    ExportHashKey, MAX_ESCAPED_NAME_CHARS, RedactedValue, SanitizeStats, allowlist_canary_encoding,
+    allowlist_error_code, allowlist_reason_code, escape_untrusted, redact_target_or_path,
+    write_private_json_atomic,
 };
 pub use crate::selftest::{
     ReleaseProofReport, SelfTestCase, format_selftest_report, run_selftest_suite,
@@ -168,6 +182,15 @@ pub use crate::service::{
     run_service_install, run_service_status, run_service_uninstall, service_file_path,
 };
 pub use crate::telemetry::{TelemetryExporter, TelemetryExporterOptions, TelemetryTaskHandle};
+pub use crate::tools_size::{
+    DEFAULT_TOOLS_SIZE_THRESHOLD_TOKENS, DEFAULT_TOOLS_SIZE_TOP, EscapeStats, FLAG_CONTROL_CHARS,
+    FLAG_HIDDEN_BIDI_CHARS, FLAG_OVERSIZED, FLAG_PROMPT_INJECTION_MARKERS, MAX_ESCAPED_NAME_CHARS,
+    MAX_JSON_DEPTH, MAX_SCHEMA_FILE_BYTES, MAX_TOOLS_ANALYZED, MAX_TOOLS_SIZE_TOP,
+    TOOLS_SIZE_ADVISORY_NOTICE, TOOLS_SIZE_SCHEMA_VERSION, TOOLS_SIZE_WARNING_EXIT_CODE,
+    ToolSizeEntry, ToolsSizeOptions, ToolsSizeOutput, ToolsSizeReport, ToolsSizeSource,
+    UpstreamSizeSummary, escape_untrusted_name, format_tools_size_text, run_tools_size,
+    run_tools_size_cli,
+};
 pub use crate::upstream::{
     DEFAULT_UPSTREAM_TIMEOUT, DiscoveredTool, McpListedTool, PinRefreshReport, PinSyncReport,
     RugPullRecord, UpstreamManager,

@@ -253,10 +253,12 @@ impl SqliteStore {
 
     /// Lists up to `limit` persisted MCP tool schema pins strictly read-only with an explicit
     /// allowlisted column list (never `SELECT *`), optionally filtered by exact `upstream` name,
-    /// and enforces a per-row `<= 16 MiB` SQL-side cap on `schema_json` before allocating in Rust.
+    /// and enforces a per-row `<= 16 MiB` SQL-side cap on `schema_json` before allocating it in
+    /// Rust.
     ///
-    /// Returns `(pins, truncated, unknown_columns_count)` where `unknown_columns_count` silently
-    /// counts any non-allowlisted columns on `tool_schema_pins` without storing or logging names.
+    /// Returns `(pins, truncated, unknown_columns_count)` where `unknown_columns_count` counts
+    /// any non-allowlisted columns on `tool_schema_pins` without ever storing or logging their
+    /// names.
     pub async fn list_tool_pins_bounded(
         &self,
         upstream: Option<&str>,

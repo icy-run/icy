@@ -19,6 +19,7 @@ mod error;
 mod events;
 mod hardening;
 mod held;
+mod incident;
 mod open_calls;
 mod outcomes;
 mod pins;
@@ -48,6 +49,10 @@ pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
 pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
+pub use crate::incident::{
+    IncidentAuditRowRaw, IncidentDryRunHitRaw, IncidentEventRowRaw, IncidentFilter,
+    IncidentOutcomeRowRaw, IncidentPinRowRaw, IncidentRawSlice,
+};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
 pub use crate::receipts::{ErasableReceipt, Followed, ReceiptReport};

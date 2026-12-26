@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1]
+
 ### Changed
 - Shell commands that other shells read differently from Bash are now judged both ways or need your yes. This covers `((...))`, some `[[ ... ]]` tests, `&>` with more words after it, `$[...]`, some `$'...'` strings, patterns such as `@(...)`, and commands in array indexes. Simple counters such as `((i++))` stay as they were.
 - `trap` is judged by the command it sets. `alias`, `complete -C` and similar need your yes.

@@ -19,6 +19,7 @@ mod error;
 mod events;
 mod hardening;
 mod held;
+mod incident;
 mod open_calls;
 mod outcomes;
 mod pins;
@@ -47,6 +48,10 @@ pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
 pub use crate::hardening::AgentTokenRecord;
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
+pub use crate::incident::{
+    IncidentAuditRowRaw, IncidentDryRunHitRaw, IncidentEventRowRaw, IncidentFilter,
+    IncidentOutcomeRowRaw, IncidentPinRowRaw, IncidentRawSlice,
+};
 pub use crate::outcomes::{CallOutcome, CallOutcomeRecord};
 pub use crate::pins::{PinStatus, ToolSchemaPin};
 pub use crate::receipts::{ErasableReceipt, Followed, ReceiptReport};
@@ -224,6 +229,32 @@ impl SqliteStore {
     pub async fn check_maker(&self, path: &Path) -> Result<bool, StoreError> {
         let tables: Vec<String> = sqlx::query_scalar(TABLES).fetch_all(&self.pool).await?;
         check_maker(path, &tables)
+    }
+
+    /// Opens an existing SQLite database in immutable read-only mode (`immutable=1`), without
+    /// creating `-wal`/`-shm` sidecar files or acquiring locks.
+    ///
+    /// Callers MUST only use this when no active non-empty `-wal` sidecar exists alongside
+    /// `path`, because SQLite ignores `-wal` files when `immutable=1` is enabled.
+    pub async fn open_readonly_immutable(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path.as_ref())
+            .create_if_missing(false)
+            .read_only(true)
+            .immutable(true)
+            .busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        let options = distrust_file(options);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+
+        Ok(Self {
+            pool,
+            receipts: None,
+            answers: held::Answers::default(),
+        })
     }
 
     /// Runs read-only `PRAGMA journal_mode` and `PRAGMA integrity_check` diagnostics.

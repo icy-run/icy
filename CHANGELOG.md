@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `icy incident export` writes a redacted JSON record of a session (`--session`), a single call (`--call-id`), or calls since a time (`--since`) from `icy.db`, opened read-only. Agent, tool server, tool, rule and host names are replaced with keyed hashes unless you pass `--include-names`, and tool schema pin digests are included only with `--include-pin-digests`. See `docs/incident-export.md`.
+
 ## [0.2.1]
 
 ### Changed

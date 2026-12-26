@@ -564,6 +564,13 @@ fn open_regular_schema_file(path: &Path) -> LocalResult<(File, u64)> {
                 path.display()
             )));
         }
+        // Windows can't open a directory as a file, so name the problem before opening.
+        if !link_meta.is_file() {
+            return Err(LocalError::Cli(format!(
+                "schema file {} is not a regular file",
+                path.display()
+            )));
+        }
         File::open(path).map_err(|e| {
             LocalError::Cli(format!(
                 "failed to open schema file {}: {e}",

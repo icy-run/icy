@@ -117,6 +117,8 @@ fn commands_hidden_in_an_index_or_a_builtin_are_seen() {
             "echo \"${a[`mkdir x`]}\"",
             "let 'a[$(mkdir x)]=1'",
             "test -v 'a[$(mkdir x)]'",
+            "test -v $y'[$(mkdir x)]'",
+            "test -v '[ a[$(mkdir x)]'",
             "[ -v 'a[$(mkdir x)]' ]",
             "[[ 'a[$(mkdir x)]' -eq 0 ]]",
             "printf -v 'a[$(mkdir x)]' x",
@@ -143,6 +145,8 @@ fn commands_hidden_in_an_index_or_a_builtin_are_seen() {
             "trap - EXIT",
             "alias",
             "[ -f a ]",
+            "printf \"[${x}]\\n\"",
+            "printf \"done [${x}]\\n\"",
         ],
     );
 }

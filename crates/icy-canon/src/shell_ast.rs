@@ -865,7 +865,12 @@ impl AnalyzerState {
     /// Bash runs a command in an array index, even one inside single quotes, when it later evaluates
     /// the text as a number or a variable's name.
     fn check_index_in_text(&mut self, text: &str) {
-        if let Some((_, index)) = text.split_once('[')
+        // An index follows a name, so `[${x}]` alone isn't one.
+        let index = text.match_indices('[').find_map(|(at, _)| {
+            let after_name = text[..at].ends_with(|c: char| !c.is_whitespace());
+            after_name.then(|| &text[at..])
+        });
+        if let Some(index) = index
             && (index.contains("$(") || index.contains("${") || index.contains('`'))
         {
             self.add_finding(
